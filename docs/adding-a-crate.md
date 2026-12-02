@@ -48,15 +48,16 @@ Suppose you want to integrate an async crate (for example, another `laravel-rust
    - Declare the upstream crate and `bridge-my-async-feature` under `[workspace.dependencies]`.
 2. **`rust/core/my-async-feature/Cargo.toml` and `rust/core/my-async-feature/src/lib.rs`**
    - Write the async Rust adapter with `serde::{Deserialize, Serialize}` request/response DTOs and `#[tokio::test]` tests.
-3. **`rust/sidecar/Cargo.toml` and `rust/sidecar/src/protocol.rs`**
+3. **`rust/sidecar/Cargo.toml`, `rust/sidecar/src/modules/my_async_feature.rs`, and `rust/sidecar/src/main.rs`**
    - Depend on `bridge-my-async-feature.workspace = true`.
-   - Add the long-lived service field to `ModuleRegistry`.
-   - Add one match arm `("my-async-feature", "run") => ...` inside `ModuleRegistry::dispatch()` and advertise `"my-async-feature"` in `("system", "health")`.
+   - Implement the `SidecarModule` trait (`name()`, `actions()`, `handle(...)`) in `rust/sidecar/src/modules/my_async_feature.rs` and export it from `rust/sidecar/src/modules/mod.rs`.
+   - Register it in `rust/sidecar/src/main.rs` with `.register(MyAsyncFeatureModule::new(...))`. `system.health` automatically advertises the new module and its actions.
 4. **PHP contract, DTOs, and sidecar client (`src/`)**
    - `src/Contracts/MyAsyncFeature.php`: typed PHP interface.
    - `src/Data/...`: readonly request/response value objects.
-   - `src/Sidecar/RustMyAsyncFeature.php`: inject the shared `SidecarTransport` and call `$this->transport->call('my-async-feature', 'run', [...])`.
-5. **`src/RustBridgeServiceProvider.php`**
-   - Bind `MyAsyncFeature::class` to `RustMyAsyncFeature` using the shared `SidecarTransport` singleton.
+   - `src/Sidecar/RustMyAsyncFeature.php`: inject `SidecarTransportInterface` (gains auth token + optional circuit breaker automatically) and call `$this->transport->call('my-async-feature', 'run', [...])`.
+5. **`src/RustBridgeServiceProvider.php` and `src/BridgeManager.php`**
+   - Bind `MyAsyncFeature::class` to `RustMyAsyncFeature` using `SidecarTransportInterface::class`.
+   - Optionally expose a convenience accessor on `BridgeManager` (and `RustBridge` facade).
 6. **`tests/Feature/MyAsyncFeatureTest.php`**
    - Verify end-to-end RPC execution against the compiled sidecar binary.

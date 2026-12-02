@@ -6,6 +6,11 @@ namespace Olgun\RustBridge\Exceptions;
 
 final class SidecarTransportException extends RustBridgeException
 {
+    public function isTransportFailure(): bool
+    {
+        return (bool) ($this->context()['transport_failure'] ?? false);
+    }
+
     public static function connectionFailed(string $endpoint, string $reason): self
     {
         return new self(
@@ -19,6 +24,7 @@ final class SidecarTransportException extends RustBridgeException
             [
                 'endpoint' => $endpoint,
                 'reason' => $reason,
+                'transport_failure' => true,
             ],
         );
     }
@@ -38,6 +44,25 @@ final class SidecarTransportException extends RustBridgeException
                 'timeout_seconds' => $timeoutSeconds,
                 'module' => $module,
                 'action' => $action,
+                'transport_failure' => true,
+            ],
+        );
+    }
+
+    public static function circuitOpen(string $module, string $action, float $retryAfterSeconds): self
+    {
+        return new self(
+            sprintf(
+                'Rust sidecar circuit breaker is open for %s.%s; failing fast for %.2fs before probing recovery.',
+                $module,
+                $action,
+                $retryAfterSeconds,
+            ),
+            [
+                'module' => $module,
+                'action' => $action,
+                'retry_after_seconds' => round($retryAfterSeconds, 3),
+                'transport_failure' => true,
             ],
         );
     }
@@ -49,6 +74,7 @@ final class SidecarTransportException extends RustBridgeException
             [
                 'endpoint' => $endpoint,
                 'reason' => $reason,
+                'transport_failure' => true,
             ],
         );
     }
@@ -61,6 +87,7 @@ final class SidecarTransportException extends RustBridgeException
                 'module' => $module,
                 'action' => $action,
                 'error_code' => $errorCode,
+                'transport_failure' => false,
             ],
         );
     }

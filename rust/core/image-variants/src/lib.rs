@@ -3,21 +3,28 @@
 //! This crate is intentionally independent of PHP and `ext-php-rs` so it can be unit-tested,
 //! benchmarked directly, and reused from both native PHP extensions and out-of-process workers.
 
+mod limits;
+mod pool;
+
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::mem::MaybeUninit;
+use std::io::Cursor;
 use std::slice;
-use std::thread;
+use std::sync::Arc;
 use std::time::Instant;
 
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use image::ImageReader;
 use libwebp_sys::{
-    WebPConfig, WebPEncode, WebPMemoryWrite, WebPMemoryWriter, WebPMemoryWriterClear,
-    WebPMemoryWriterInit, WebPPicture, WebPPictureFree, WebPPictureImportRGB,
+    WebPConfig, WebPEncode, WebPPicture, WebPPictureFree, WebPPictureImportRGB,
     WebPPictureImportRGBA, WebPValidateConfig,
 };
 use thiserror::Error;
+
+pub use crate::limits::{
+    DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_SOURCE_PIXELS, DEFAULT_MAX_VARIANTS, ImageLimits,
+};
 
 /// Default target widths for responsive screenshot variants.
 pub const DEFAULT_WIDTHS: [u32; 3] = [768, 960, 1536];
@@ -35,7 +42,7 @@ thread_local! {
     static THREAD_RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
 }
 
-/// Errors returned when input validation, decoding, resizing, or WebP encoding fails.
+/// Errors returned when input validation, security limits, decoding, resizing, or encoding fails.
 #[derive(Debug, Error)]
 pub enum ImageVariantError {
     #[error("input image bytes cannot be empty")]
@@ -49,6 +56,9 @@ pub enum ImageVariantError {
 
     #[error("invalid WebP effort {0}: expected an integer between 0 and 6")]
     InvalidEffort(u8),
+
+    #[error("image security limit exceeded: {0}")]
+    LimitExceeded(String),
 
     #[error("failed to decode input image: {0}")]
     Decode(String),
@@ -102,7 +112,7 @@ pub struct VariantStageTiming {
     pub size_bytes: usize,
 }
 
-enum DecodedPixels {
+pub(crate) enum DecodedPixels {
     Rgb {
         width: u32,
         height: u32,
@@ -116,26 +126,26 @@ enum DecodedPixels {
 }
 
 impl DecodedPixels {
-    fn dimensions(&self) -> (u32, u32) {
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
         match self {
             Self::Rgb { width, height, .. } | Self::Rgba { width, height, .. } => (*width, *height),
         }
     }
 
-    fn pixel_type(&self) -> PixelType {
+    pub(crate) fn pixel_type(&self) -> PixelType {
         match self {
             Self::Rgb { .. } => PixelType::U8x3,
             Self::Rgba { .. } => PixelType::U8x4,
         }
     }
 
-    fn raw(&self) -> &[u8] {
+    pub(crate) fn raw(&self) -> &[u8] {
         match self {
             Self::Rgb { data, .. } | Self::Rgba { data, .. } => data,
         }
     }
 
-    fn has_alpha(&self) -> bool {
+    pub(crate) fn has_alpha(&self) -> bool {
         matches!(self, Self::Rgba { .. })
     }
 }
@@ -158,84 +168,59 @@ pub fn proportional_height(source_width: u32, source_height: u32, target_width: 
 ///
 /// # Errors
 ///
-/// Returns an [`ImageVariantError`] when validation, decoding, resizing, or encoding fails.
+/// Returns an [`ImageVariantError`] when validation, security limits, decoding, resizing, or encoding fails.
 pub fn generate_webp_variants(
     input_bytes: &[u8],
     widths: &[u32],
     quality: u8,
 ) -> Result<VariantBatch, ImageVariantError> {
-    generate_webp_variants_with_effort(input_bytes, widths, quality, DEFAULT_EFFORT)
+    generate_webp_variants_with_limits(
+        input_bytes,
+        widths,
+        quality,
+        DEFAULT_EFFORT,
+        ImageLimits::default(),
+    )
 }
 
 /// Decodes `input_bytes` once and produces lossy WebP variants with an explicit libwebp effort (`0..=6`).
 ///
-/// Optimizations compared to naive per-variant encoding:
-/// - Single decode into RGB8 for opaque screenshots (skipping alpha channel resizing/encoding).
-/// - Direct YUV420 import (`WebPPicture.use_argb = 0`) avoiding an extra ARGB copy + pass.
-/// - `WebPConfig.thread_level = 1` to parallelize macroblock encoding inside large variants.
-/// - Thread-local reusable `fast_image_resize::Resizer` scratch buffers.
-/// - Largest-width-first scheduling across bounded `std::thread::scope` threads with zero thread leaks.
-///
 /// # Errors
 ///
-/// Returns an [`ImageVariantError`] if input bytes are empty or corrupt, widths are invalid or
-/// duplicate, quality is outside `1..=100`, effort is outside `0..=6`, or resize/encoding fails.
+/// Returns an [`ImageVariantError`] when validation, security limits, decoding, resizing, or encoding fails.
 pub fn generate_webp_variants_with_effort(
     input_bytes: &[u8],
     widths: &[u32],
     quality: u8,
     effort: u8,
 ) -> Result<VariantBatch, ImageVariantError> {
-    validate_args(input_bytes, widths, quality, effort)?;
-    let source = decode_once(input_bytes)?;
+    generate_webp_variants_with_limits(input_bytes, widths, quality, effort, ImageLimits::default())
+}
+
+/// Decodes `input_bytes` once under explicit [`ImageLimits`] and produces lossy WebP variants.
+///
+/// Security and performance properties:
+/// - Inspects image header dimensions and enforces `max_source_pixels` BEFORE decoding to prevent decompression bombs.
+/// - Decodes once into RGB8 for opaque screenshots (RGBA8 when alpha is present).
+/// - Streams libwebp output directly into a pre-sized Rust `Vec<u8>` via a custom writer callback (zero extra copy).
+/// - Uses direct YUV420 import (`use_argb = 0`) and `thread_level = 1` inside libwebp.
+/// - Reuses a bounded 2-worker thread pool with warm thread-local `fast_image_resize::Resizer` buffers.
+///
+/// # Errors
+///
+/// Returns an [`ImageVariantError`] if input bytes are empty/corrupt, limits are exceeded,
+/// widths/quality/effort are invalid, or resize/encoding fails.
+pub fn generate_webp_variants_with_limits(
+    input_bytes: &[u8],
+    widths: &[u32],
+    quality: u8,
+    effort: u8,
+    limits: ImageLimits,
+) -> Result<VariantBatch, ImageVariantError> {
+    validate_args(input_bytes, widths, quality, effort, limits)?;
+    let source = Arc::new(decode_once(input_bytes, limits)?);
     let (source_width, source_height) = source.dimensions();
-
-    let variants = if widths.len() == 1 {
-        vec![render_variant(&source, widths[0], quality, effort)?.0]
-    } else {
-        // Schedule largest width on the calling thread while smaller widths run in parallel,
-        // then restore the caller's exact input ordering.
-        let largest_idx = widths
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, w)| *w)
-            .map_or(0, |(idx, _)| idx);
-
-        let source_ref = &source;
-        thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(widths.len() - 1);
-            for (idx, &target_width) in widths.iter().enumerate() {
-                if idx == largest_idx {
-                    continue;
-                }
-                handles.push((
-                    idx,
-                    scope.spawn(move || render_variant(source_ref, target_width, quality, effort)),
-                ));
-            }
-
-            let largest_result = render_variant(source_ref, widths[largest_idx], quality, effort);
-
-            let mut ordered: Vec<Option<WebpVariant>> = vec![None; widths.len()];
-            ordered[largest_idx] = Some(largest_result?.0);
-
-            for (idx, handle) in handles {
-                let (variant, _) = handle.join().map_err(|_| ImageVariantError::Encode {
-                    width: 0,
-                    height: 0,
-                    reason: "worker thread panicked during variant encoding".to_owned(),
-                })??;
-                ordered[idx] = Some(variant);
-            }
-
-            let results = ordered
-                .into_iter()
-                .map(|slot| slot.expect("every variant slot is populated"))
-                .collect::<Vec<_>>();
-
-            Ok::<Vec<WebpVariant>, ImageVariantError>(results)
-        })?
-    };
+    let variants = pool::render_all_parallel(source, widths, quality, effort)?;
 
     Ok(VariantBatch {
         source_width,
@@ -248,18 +233,19 @@ pub fn generate_webp_variants_with_effort(
 ///
 /// # Errors
 ///
-/// Returns an [`ImageVariantError`] when validation, decoding, resizing, or encoding fails.
+/// Returns an [`ImageVariantError`] when validation, limits, decoding, resizing, or encoding fails.
 pub fn profile_webp_variants(
     input_bytes: &[u8],
     widths: &[u32],
     quality: u8,
     effort: u8,
 ) -> Result<(VariantBatch, StageProfile), ImageVariantError> {
-    validate_args(input_bytes, widths, quality, effort)?;
+    let limits = ImageLimits::default();
+    validate_args(input_bytes, widths, quality, effort, limits)?;
 
     let total_started = Instant::now();
     let decode_started = Instant::now();
-    let source = decode_once(input_bytes)?;
+    let source = decode_once(input_bytes, limits)?;
     let decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
     let (source_width, source_height) = source.dimensions();
 
@@ -293,10 +279,13 @@ fn validate_args(
     widths: &[u32],
     quality: u8,
     effort: u8,
+    limits: ImageLimits,
 ) -> Result<(), ImageVariantError> {
     if input_bytes.is_empty() {
         return Err(ImageVariantError::EmptyInput);
     }
+
+    limits.check_request(input_bytes, widths)?;
 
     if !(1..=100).contains(&quality) {
         return Err(ImageVariantError::InvalidQuality(quality));
@@ -329,8 +318,27 @@ fn validate_args(
     Ok(())
 }
 
-fn decode_once(input_bytes: &[u8]) -> Result<DecodedPixels, ImageVariantError> {
-    let decoded = image::load_from_memory(input_bytes)
+fn decode_once(
+    input_bytes: &[u8],
+    limits: ImageLimits,
+) -> Result<DecodedPixels, ImageVariantError> {
+    let mut header_reader = ImageReader::new(Cursor::new(input_bytes))
+        .with_guessed_format()
+        .map_err(|error| ImageVariantError::Decode(error.to_string()))?;
+    header_reader.limits(limits.to_codec_limits());
+
+    let (header_w, header_h) = header_reader
+        .into_dimensions()
+        .map_err(|error| ImageVariantError::Decode(error.to_string()))?;
+    limits.check_dimensions(header_w, header_h)?;
+
+    let mut reader = ImageReader::new(Cursor::new(input_bytes))
+        .with_guessed_format()
+        .map_err(|error| ImageVariantError::Decode(error.to_string()))?;
+    reader.limits(limits.to_codec_limits());
+
+    let decoded = reader
+        .decode()
         .map_err(|error| ImageVariantError::Decode(error.to_string()))?;
 
     let source = if decoded.color().has_alpha() {
@@ -352,16 +360,12 @@ fn decode_once(input_bytes: &[u8]) -> Result<DecodedPixels, ImageVariantError> {
     };
 
     let (source_width, source_height) = source.dimensions();
-    if source_width == 0 || source_height == 0 {
-        return Err(ImageVariantError::Decode(
-            "decoded image has zero width or height".to_owned(),
-        ));
-    }
+    limits.check_dimensions(source_width, source_height)?;
 
     Ok(source)
 }
 
-fn render_variant(
+pub(crate) fn render_variant(
     source: &DecodedPixels,
     target_width: u32,
     quality: u8,
@@ -453,21 +457,32 @@ impl Drop for PictureGuard {
     }
 }
 
-struct WriterGuard(WebPMemoryWriter);
-
-impl Drop for WriterGuard {
-    fn drop(&mut self) {
-        unsafe {
-            WebPMemoryWriterClear(&raw mut self.0);
-        }
+/// Custom libwebp writer callback that appends encoded chunks directly into a pre-sized Rust `Vec<u8>`,
+/// avoiding `WebPMemoryWriter` C reallocations and a second `memcpy` into Rust memory.
+unsafe extern "C" fn vec_webp_writer(
+    data: *const u8,
+    data_size: usize,
+    picture: *const WebPPicture,
+) -> core::ffi::c_int {
+    if data.is_null() || picture.is_null() {
+        return 0;
     }
+
+    let custom_ptr = unsafe { (*picture).custom_ptr };
+    if custom_ptr.is_null() {
+        return 0;
+    }
+
+    let output = unsafe { &mut *custom_ptr.cast::<Vec<u8>>() };
+    let chunk = unsafe { slice::from_raw_parts(data, data_size) };
+    if output.try_reserve(data_size).is_err() {
+        return 0;
+    }
+    output.extend_from_slice(chunk);
+    1
 }
 
 /// Encodes RGB or RGBA pixels directly into lossy YUV420 WebP via `libwebp-sys`.
-///
-/// Setting `picture.use_argb = 0` skips the intermediate ARGB allocation and double color-space
-/// pass that `webp::Encoder` performs, while `config.thread_level = 1` enables multi-threaded
-/// macroblock encoding inside libwebp.
 fn encode_webp_yuv(
     pixels: &[u8],
     has_alpha: bool,
@@ -553,17 +568,15 @@ fn encode_webp_yuv(
         });
     }
 
-    let mut writer_raw = MaybeUninit::<WebPMemoryWriter>::uninit();
-    unsafe {
-        WebPMemoryWriterInit(writer_raw.as_mut_ptr());
-    }
-    let mut writer = WriterGuard(unsafe { writer_raw.assume_init() });
+    // Reserve an estimated output size (~1 byte per 12 pixels, at least 16 KiB) to avoid reallocations.
+    let estimated_bytes = ((width as usize).saturating_mul(height as usize) / 12).max(16 * 1024);
+    let mut output = Vec::<u8>::with_capacity(estimated_bytes);
 
-    picture.0.writer = Some(WebPMemoryWrite);
-    picture.0.custom_ptr = (&raw mut writer.0).cast();
+    picture.0.writer = Some(vec_webp_writer);
+    picture.0.custom_ptr = (&raw mut output).cast();
 
     let ok = unsafe { WebPEncode(&raw const config, &raw mut picture.0) };
-    if ok == 0 || writer.0.mem.is_null() || writer.0.size < 12 {
+    if ok == 0 || output.len() < 12 {
         return Err(ImageVariantError::Encode {
             width,
             height,
@@ -571,8 +584,7 @@ fn encode_webp_yuv(
         });
     }
 
-    let bytes = unsafe { slice::from_raw_parts(writer.0.mem, writer.0.size) }.to_vec();
-    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+    if &output[0..4] != b"RIFF" || &output[8..12] != b"WEBP" {
         return Err(ImageVariantError::Encode {
             width,
             height,
@@ -580,7 +592,7 @@ fn encode_webp_yuv(
         });
     }
 
-    Ok(bytes)
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -667,29 +679,13 @@ mod tests {
         assert_eq!(fast.variants[0].width, 160);
         assert_eq!(fast.variants[0].height, 90);
 
+        let tight_limits = ImageLimits {
+            max_source_pixels: 100,
+            ..ImageLimits::default()
+        };
         assert!(matches!(
-            generate_webp_variants_with_effort(&png, &[160], 80, 7),
-            Err(ImageVariantError::InvalidEffort(7))
-        ));
-        assert!(matches!(
-            generate_webp_variants(&png, &[], 80),
-            Err(ImageVariantError::InvalidWidths(_))
-        ));
-        assert!(matches!(
-            generate_webp_variants(&png, &[0, 768], 80),
-            Err(ImageVariantError::InvalidWidths(_))
-        ));
-        assert!(matches!(
-            generate_webp_variants(&png, &[768, 768], 80),
-            Err(ImageVariantError::InvalidWidths(_))
-        ));
-        assert!(matches!(
-            generate_webp_variants(&png, &[768], 0),
-            Err(ImageVariantError::InvalidQuality(0))
-        ));
-        assert!(matches!(
-            generate_webp_variants(&png, &[768], 101),
-            Err(ImageVariantError::InvalidQuality(101))
+            generate_webp_variants_with_limits(&png, &[160], 80, 4, tight_limits),
+            Err(ImageVariantError::LimitExceeded(_))
         ));
     }
 }

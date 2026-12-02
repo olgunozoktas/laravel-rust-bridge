@@ -189,6 +189,33 @@ final class CatalogAggregator
 }
 ```
 
+### Inspecting Runtime Status & Security Settings
+
+Run the bundled Artisan command to inspect native extension ABI compatibility, image security limits, circuit breaker state, and live sidecar modules:
+
+```bash
+php artisan rust-bridge:status
+php artisan rust-bridge:status --no-probe
+```
+
+You can also use the `RustBridge` facade (`Olgun\RustBridge\Facades\RustBridge`) or inject `BridgeManager` to select an explicit driver (`RustBridge::images('native')`), register a custom image driver (`RustBridge::extendImageDriver(...)`), or inspect diagnostics programmatically (`RustBridge::diagnostics()`).
+
+### Production Security Hardening
+
+Enable shared-secret authentication, SSRF protection, and the PHP circuit breaker in production:
+
+```bash
+export RUST_BRIDGE_SIDECAR_TOKEN="replace-with-high-entropy-secret"
+
+./target/release/laravel-rust-bridge-sidecar \
+  --listen unix:///run/laravel-rust-bridge/sidecar.sock \
+  --auth-token-env RUST_BRIDGE_SIDECAR_TOKEN \
+  --block-private-networks \
+  --allowed-hosts api.example.com,*.trusted.example
+```
+
+See [docs/architecture-and-security.md](docs/architecture-and-security.md) for the full design pattern overview and security controls (decompression-bomb protection, SSRF DNS/redirect guards, bounded frame reading, Unix `0600` sockets, and circuit breaking).
+
 ### Massive Async Fan-Out (100,000 Concurrent 1-Second Jobs)
 
 The package also includes `ConcurrentTaskRunner` (`bridge-async-fanout`) to demonstrate how a third Rust crate plugs into the shared `SidecarTransport` and runs 100,000 concurrent async waits in ~1.1s and ~44 MB RSS:
@@ -273,6 +300,7 @@ php -d extension=../target/release/liblaravel_rust_bridge.dylib vendor/bin/pest
 
 ## Documentation
 
+- [Architecture, Design Patterns & Security](docs/architecture-and-security.md)
 - [Architecture Decision Record (ADR 0001)](docs/adr/0001-dual-transport-and-laravel-rust-integration.md)
 - [Building and Installing the Extension & Sidecar](docs/building-the-extension.md)
 - [Integrating a Third Rust Crate](docs/adding-a-crate.md)

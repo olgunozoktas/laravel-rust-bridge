@@ -1,13 +1,13 @@
-//! Shared NDJSON RPC framing and module dispatch router for the sidecar daemon.
-//!
-//! Adding a new out-of-process Rust crate requires:
-//! 1. Adding the crate field (if stateful) to [`ModuleRegistry`]
-//! 2. Adding a match arm in [`ModuleRegistry::dispatch`]
+//! Shared NDJSON RPC framing, authentication enforcement, and dynamic plugin registry.
 
-use bridge_async_fanout::{FanoutError, run_simulated_io_jobs};
-use bridge_laravel_http::{HttpBatchItem, HttpBridgeError, LaravelHttpBridge};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::auth::AuthGuard;
+use crate::module::SidecarModule;
 
 /// Protocol contract version verified by PHP's `SidecarTransport`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -18,6 +18,8 @@ pub struct RpcRequest {
     pub id: String,
     pub module: String,
     pub action: String,
+    #[serde(default)]
+    pub auth_token: Option<String>,
     #[serde(default)]
     pub payload: Value,
 }
@@ -65,127 +67,73 @@ impl RpcResponse {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct SendBatchPayload {
-    requests: Vec<HttpBatchItem>,
-    #[serde(default)]
-    max_concurrency: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SimulatedJobsPayload {
-    count: usize,
-    #[serde(default = "default_delay_ms")]
-    delay_ms: u64,
-}
-
-fn default_delay_ms() -> u64 {
-    1_000
-}
-
-/// Registry of long-lived out-of-process Rust modules running on the shared Tokio runtime.
-#[derive(Clone, Debug)]
+/// Dynamic plugin registry holding all registered [`SidecarModule`] instances.
 pub struct ModuleRegistry {
-    http: LaravelHttpBridge,
+    modules: BTreeMap<&'static str, Arc<dyn SidecarModule>>,
+    auth: AuthGuard,
+    security_summary: Value,
 }
 
 impl ModuleRegistry {
     #[must_use]
-    pub fn new(http: LaravelHttpBridge) -> Self {
-        Self { http }
+    pub fn new(auth: AuthGuard, security_summary: Value) -> Self {
+        Self {
+            modules: BTreeMap::new(),
+            auth,
+            security_summary,
+        }
     }
 
-    /// Dispatches a decoded RPC request to the matching module action.
+    /// Registers a [`SidecarModule`] under its declared name.
+    pub fn register<M: SidecarModule + 'static>(mut self, module: M) -> Self {
+        self.modules.insert(module.name(), Arc::new(module));
+        self
+    }
+
+    /// Authenticates and dispatches a decoded RPC request to the matching registered module.
     pub async fn dispatch(&self, request: RpcRequest) -> RpcResponse {
         let id = request.id;
 
-        match (request.module.as_str(), request.action.as_str()) {
-            ("system", "health") => RpcResponse::ok(
+        if !self.auth.verify(request.auth_token.as_deref()) {
+            return RpcResponse::err(id, "UNAUTHORIZED", "missing or invalid sidecar auth token");
+        }
+
+        if request.module == "system" && request.action == "health" {
+            let module_names: Vec<&str> = self.modules.keys().copied().collect();
+            let actions: BTreeMap<&str, &[&str]> = self
+                .modules
+                .iter()
+                .map(|(&name, module)| (name, module.actions()))
+                .collect();
+
+            return RpcResponse::ok(
                 id,
                 json!({
                     "status": "ok",
                     "protocol_version": PROTOCOL_VERSION,
                     "sidecar_version": env!("CARGO_PKG_VERSION"),
-                    "modules": ["laravel-http", "async-fanout"],
+                    "auth_enabled": self.auth.is_enabled(),
+                    "modules": module_names,
+                    "actions": actions,
+                    "security": self.security_summary,
                 }),
-            ),
-            ("laravel-http", "send_batch") => {
-                let parsed: SendBatchPayload = match serde_json::from_value(request.payload) {
-                    Ok(payload) => payload,
-                    Err(error) => {
-                        return RpcResponse::err(
-                            id,
-                            "INVALID_PAYLOAD",
-                            format!("failed to parse send_batch payload: {error}"),
-                        );
-                    }
-                };
-
-                match self
-                    .http
-                    .send_batch(parsed.requests, parsed.max_concurrency)
-                    .await
-                {
-                    Ok(output) => match serde_json::to_value(output) {
-                        Ok(value) => RpcResponse::ok(id, value),
-                        Err(error) => RpcResponse::err(
-                            id,
-                            "SERIALIZATION_ERROR",
-                            format!("failed to serialize batch output: {error}"),
-                        ),
-                    },
-                    Err(error) => RpcResponse::err(id, http_error_code(&error), error.to_string()),
-                }
-            }
-            ("async-fanout", "run_simulated_jobs") => {
-                let parsed: SimulatedJobsPayload = match serde_json::from_value(request.payload) {
-                    Ok(payload) => payload,
-                    Err(error) => {
-                        return RpcResponse::err(
-                            id,
-                            "INVALID_PAYLOAD",
-                            format!("failed to parse run_simulated_jobs payload: {error}"),
-                        );
-                    }
-                };
-
-                match run_simulated_io_jobs(parsed.count, parsed.delay_ms).await {
-                    Ok(report) => match serde_json::to_value(report) {
-                        Ok(value) => RpcResponse::ok(id, value),
-                        Err(error) => RpcResponse::err(
-                            id,
-                            "SERIALIZATION_ERROR",
-                            format!("failed to serialize fanout report: {error}"),
-                        ),
-                    },
-                    Err(error) => {
-                        RpcResponse::err(id, fanout_error_code(&error), error.to_string())
-                    }
-                }
-            }
-            (module, action) => RpcResponse::err(
-                id,
-                "UNKNOWN_ACTION",
-                format!("unsupported module/action `{module}.{action}`"),
-            ),
+            );
         }
-    }
-}
 
-fn http_error_code(error: &HttpBridgeError) -> &'static str {
-    match error {
-        HttpBridgeError::EmptyBatch
-        | HttpBridgeError::EmptyKey
-        | HttpBridgeError::DuplicateKey(_)
-        | HttpBridgeError::InvalidMethod { .. }
-        | HttpBridgeError::EmptyUrl { .. }
-        | HttpBridgeError::InvalidConcurrency(_) => "INVALID_INPUT",
-    }
-}
+        let Some(module) = self.modules.get(request.module.as_str()) else {
+            return RpcResponse::err(
+                id,
+                "UNKNOWN_MODULE",
+                format!("unsupported module `{}`", request.module),
+            );
+        };
 
-fn fanout_error_code(error: &FanoutError) -> &'static str {
-    match error {
-        FanoutError::InvalidCount(_) | FanoutError::InvalidDelay(_) => "INVALID_INPUT",
-        FanoutError::TaskJoin(_) => "RUNTIME_ERROR",
+        match module
+            .handle(request.action.as_str(), request.payload)
+            .await
+        {
+            Ok(value) => RpcResponse::ok(id, value),
+            Err(error) => RpcResponse::err(id, error.code, error.message),
+        }
     }
 }

@@ -10,9 +10,17 @@ use Olgun\RustBridge\Data\ImageVariant;
 use Olgun\RustBridge\Data\ImageVariantBatch;
 use Olgun\RustBridge\Exceptions\InvalidImageInputException;
 use Olgun\RustBridge\Exceptions\RustBridgeException;
+use Olgun\RustBridge\Support\ImageInputValidator;
 
 final class GdImageVariantGenerator implements ImageVariantGenerator
 {
+    private readonly ImageInputValidator $validator;
+
+    public function __construct(?ImageInputValidator $validator = null)
+    {
+        $this->validator = $validator ?? new ImageInputValidator;
+    }
+
     public function generateWebpVariants(
         string $imageBytes,
         array $widths = self::DEFAULT_WIDTHS,
@@ -20,7 +28,9 @@ final class GdImageVariantGenerator implements ImageVariantGenerator
         int $effort = self::DEFAULT_EFFORT,
     ): ImageVariantBatch {
         $this->assertGdWebpSupport();
-        $this->validateInputs($imageBytes, $widths, $quality, $effort);
+        $this->validator->validateParameters($imageBytes, $widths, $quality, $effort);
+        // Check header dimensions before GD allocates a full pixel bitmap (decompression-bomb guard).
+        $this->validator->validateImageHeader($imageBytes);
 
         // Decode input bytes once and reuse the source GdImage across every target width.
         $source = @imagecreatefromstring($imageBytes);
@@ -145,47 +155,6 @@ final class GdImageVariantGenerator implements ImageVariantGenerator
             throw new RustBridgeException(
                 'PHP GD is loaded, but it was compiled without WebP support.',
             );
-        }
-    }
-
-    /**
-     * @param  list<int>  $widths
-     */
-    private function validateInputs(string $imageBytes, array $widths, int $quality, int $effort): void
-    {
-        if ($imageBytes === '') {
-            throw new InvalidImageInputException('Input image bytes cannot be empty.');
-        }
-
-        if ($quality < 1 || $quality > 100) {
-            throw new InvalidImageInputException(
-                sprintf('Invalid WebP quality %d: expected an integer between 1 and 100.', $quality),
-            );
-        }
-
-        if ($effort < 0 || $effort > 6) {
-            throw new InvalidImageInputException(
-                sprintf('Invalid WebP effort %d: expected an integer between 0 and 6.', $effort),
-            );
-        }
-
-        if ($widths === []) {
-            throw new InvalidImageInputException('At least one target width is required.');
-        }
-
-        $seen = [];
-        foreach ($widths as $width) {
-            if ($width <= 0 || $width > self::MAX_DIMENSION) {
-                throw new InvalidImageInputException(
-                    sprintf('Target width %d must be between 1 and %d.', $width, self::MAX_DIMENSION),
-                );
-            }
-
-            if (isset($seen[$width])) {
-                throw new InvalidImageInputException(sprintf('Duplicate target width %d.', $width));
-            }
-
-            $seen[$width] = true;
         }
     }
 }

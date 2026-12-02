@@ -6,12 +6,13 @@ namespace Olgun\RustBridge\Sidecar;
 
 use InvalidArgumentException;
 use Olgun\RustBridge\Contracts\ConcurrentTaskRunner;
+use Olgun\RustBridge\Contracts\SidecarTransportInterface;
 use Olgun\RustBridge\Data\ConcurrentTaskReport;
 
 final class TokioConcurrentTaskRunner implements ConcurrentTaskRunner
 {
     public function __construct(
-        private readonly SidecarTransport $transport,
+        private readonly SidecarTransportInterface $transport,
     ) {}
 
     public function runSimulatedIoJobs(int $count, int $delayMs = 1000): ConcurrentTaskReport

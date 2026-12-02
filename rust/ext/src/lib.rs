@@ -103,6 +103,7 @@ fn map_image_error(error: ImageVariantError) -> PhpException {
         | ImageVariantError::InvalidWidths(_)
         | ImageVariantError::InvalidQuality(_)
         | ImageVariantError::InvalidEffort(_)
+        | ImageVariantError::LimitExceeded(_)
         | ImageVariantError::Decode(_) => {
             PhpException::from_message(format!("INVALID_INPUT: {error}"))
         }

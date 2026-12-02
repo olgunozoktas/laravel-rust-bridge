@@ -35,7 +35,11 @@ class GenerateScreenshotVariantsJob implements ShouldQueue
         public readonly array $widths = ImageVariantGenerator::DEFAULT_WIDTHS,
         public readonly int $quality = ImageVariantGenerator::DEFAULT_QUALITY,
         public readonly ?string $screenshotId = null,
-    ) {}
+        public readonly int $effort = ImageVariantGenerator::DEFAULT_EFFORT,
+    ) {
+        self::assertSafeRelativePath($this->sourcePath, 'sourcePath');
+        self::assertSafeRelativePath($this->outputDirectory, 'outputDirectory', allowEmpty: true);
+    }
 
     /**
      * Horizon dashboard tags for filtering and metrics.
@@ -74,6 +78,7 @@ class GenerateScreenshotVariantsJob implements ShouldQueue
             imageBytes: $bytes,
             widths: $this->widths,
             quality: $this->quality,
+            effort: $this->effort,
         );
 
         $prefix = trim($this->outputDirectory, '/');
@@ -84,6 +89,25 @@ class GenerateScreenshotVariantsJob implements ShouldQueue
                 : sprintf('%s/variant-%d.webp', $prefix, $variant->width);
 
             $storage->put($targetPath, $variant->bytes);
+        }
+    }
+
+    private static function assertSafeRelativePath(string $path, string $field, bool $allowEmpty = false): void
+    {
+        if (! $allowEmpty && trim($path) === '') {
+            throw new InvalidImageInputException(sprintf('%s cannot be empty.', $field));
+        }
+
+        if (str_contains($path, "\0") || str_contains($path, '\\')) {
+            throw new InvalidImageInputException(sprintf('%s contains invalid path characters.', $field));
+        }
+
+        foreach (explode('/', $path) as $segment) {
+            if ($segment === '..') {
+                throw new InvalidImageInputException(
+                    sprintf('%s cannot contain parent directory traversal ("..").', $field),
+                );
+            }
         }
     }
 }

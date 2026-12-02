@@ -6,6 +6,7 @@ namespace Olgun\RustBridge\Sidecar;
 
 use InvalidArgumentException;
 use Olgun\RustBridge\Contracts\ConcurrentHttpClient;
+use Olgun\RustBridge\Contracts\SidecarTransportInterface;
 use Olgun\RustBridge\Data\HttpBatchRequest;
 use Olgun\RustBridge\Data\HttpBatchResponse;
 use Olgun\RustBridge\Data\HttpBatchResult;
@@ -13,7 +14,7 @@ use Olgun\RustBridge\Data\HttpBatchResult;
 final class LaravelRustHttpClient implements ConcurrentHttpClient
 {
     public function __construct(
-        private readonly SidecarTransport $transport,
+        private readonly SidecarTransportInterface $transport,
         private readonly int $defaultMaxConcurrency = 16,
     ) {}
 
@@ -21,6 +22,12 @@ final class LaravelRustHttpClient implements ConcurrentHttpClient
     {
         if ($requests === []) {
             throw new InvalidArgumentException('At least one HttpBatchRequest is required.');
+        }
+
+        if (count($requests) > 1024) {
+            throw new InvalidArgumentException(
+                sprintf('Batch contains %d requests, exceeding maximum of 1024.', count($requests)),
+            );
         }
 
         $seenKeys = [];
@@ -33,6 +40,21 @@ final class LaravelRustHttpClient implements ConcurrentHttpClient
 
             if (isset($seenKeys[$request->key])) {
                 throw new InvalidArgumentException(sprintf('Duplicate request key "%s" in batch.', $request->key));
+            }
+
+            $scheme = strtolower((string) parse_url($request->url, PHP_URL_SCHEME));
+            if ($scheme !== 'http' && $scheme !== 'https') {
+                throw new InvalidArgumentException(
+                    sprintf('Request "%s" URL must use http or https scheme.', $request->key),
+                );
+            }
+
+            foreach ($request->headers as $name => $value) {
+                if (preg_match('/[\r\n\0]/', $name) === 1 || preg_match('/[\r\n\0]/', $value) === 1) {
+                    throw new InvalidArgumentException(
+                        sprintf('Request "%s" header "%s" contains invalid control characters.', $request->key, $name),
+                    );
+                }
             }
 
             $seenKeys[$request->key] = true;

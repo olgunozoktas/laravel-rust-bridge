@@ -5,9 +5,10 @@ declare(strict_types=1);
 namespace Olgun\RustBridge\Sidecar;
 
 use JsonException;
+use Olgun\RustBridge\Contracts\SidecarTransportInterface;
 use Olgun\RustBridge\Exceptions\SidecarTransportException;
 
-final class SidecarTransport
+final class SidecarTransport implements SidecarTransportInterface
 {
     /** @var resource|null */
     private $stream = null;
@@ -19,6 +20,7 @@ final class SidecarTransport
         private readonly float $connectTimeoutSeconds = 2.0,
         private readonly float $readTimeoutSeconds = 30.0,
         private readonly bool $persistent = true,
+        private readonly ?string $authToken = null,
     ) {}
 
     public function __destruct()
@@ -36,15 +38,22 @@ final class SidecarTransport
      */
     public function call(string $module, string $action, array $payload = []): array
     {
-        $requestId = sprintf('req-%d-%s', ++$this->sequence, bin2hex(random_bytes(4)));
+        // Sequential per-connection ID avoids a CSPRNG syscall on every hot RPC call.
+        $requestId = 'r'.(++$this->sequence);
+
+        $envelope = [
+            'id' => $requestId,
+            'module' => $module,
+            'action' => $action,
+            'payload' => $payload === [] ? (object) [] : $payload,
+        ];
+
+        if ($this->authToken !== null && $this->authToken !== '') {
+            $envelope['auth_token'] = $this->authToken;
+        }
 
         try {
-            $frame = json_encode([
-                'id' => $requestId,
-                'module' => $module,
-                'action' => $action,
-                'payload' => $payload === [] ? (object) [] : $payload,
-            ], JSON_THROW_ON_ERROR)."\n";
+            $frame = json_encode($envelope, JSON_THROW_ON_ERROR)."\n";
         } catch (JsonException $exception) {
             throw SidecarTransportException::protocolError(
                 $this->endpoint,
@@ -55,7 +64,7 @@ final class SidecarTransport
         $reusedConnection = $this->stream !== null;
         $rawLine = $this->exchange($frame, $module, $action);
 
-        // If a reused persistent socket had been closed by the sidecar, reconnect once transparently.
+        // If a reused persistent socket was recycled by the sidecar, reconnect once transparently.
         if ($rawLine === null && $reusedConnection) {
             $this->disconnect();
             $rawLine = $this->exchange($frame, $module, $action);
@@ -132,16 +141,23 @@ final class SidecarTransport
         $stream = $this->connect();
 
         $totalLength = strlen($frame);
-        $writtenTotal = 0;
+        $written = @fwrite($stream, $frame);
+        if ($written === false || $written === 0) {
+            $this->disconnect();
 
+            return null;
+        }
+
+        // Only allocate slices via substr() on the rare partial-write slow path.
+        $writtenTotal = $written;
         while ($writtenTotal < $totalLength) {
-            $written = @fwrite($stream, substr($frame, $writtenTotal));
-            if ($written === false || $written === 0) {
+            $chunkWritten = @fwrite($stream, substr($frame, $writtenTotal));
+            if ($chunkWritten === false || $chunkWritten === 0) {
                 $this->disconnect();
 
                 return null;
             }
-            $writtenTotal += $written;
+            $writtenTotal += $chunkWritten;
         }
 
         @fflush($stream);
