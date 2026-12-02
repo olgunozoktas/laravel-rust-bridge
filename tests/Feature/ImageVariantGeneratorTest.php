@@ -66,7 +66,7 @@ it('generates identical dimensions via native ext-php-rs extension when loaded',
     $batch = $generator->generateWebpVariants($this->syntheticPng(1920, 1080));
 
     expect($batch->backend)->toBe('native')
-        ->and($batch->extensionVersion)->toBe('0.2.0')
+        ->and($batch->extensionVersion)->toBe('0.3.0')
         ->and($batch->sourceWidth)->toBe(1920)
         ->and($batch->sourceHeight)->toBe(1080)
         ->and($batch->widths())->toBe([768, 960, 1536]);

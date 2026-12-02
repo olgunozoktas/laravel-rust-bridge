@@ -4,6 +4,25 @@ All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- **Multi-PHP (`8.2–8.6`) and Multi-Laravel (`11 / 12 / 13`) support:**
+  - Broadened `composer.json` to `php ^8.2` and `illuminate/contracts` / `illuminate/support` `^11.0|^12.0|^13.0` (matching `ext-php-rs 0.16.5` `ZEND_MODULE_API` support from PHP `8.2` through `8.6`, while Tokio sidecars work across all PHP versions without recompilation).
+  - Removed PHP 8.3-only typed class constants from `examples/` so all package and example PHP code runs on PHP `8.2+`.
+  - Added `PHP` and `PHP_CONFIG` `cargo::rerun-if-env-changed` triggers to `examples/image-variants/rust/ext/build.rs`.
+  - Added active `PHP runtime` reporting to `php artisan rust-bridge:status`.
+- **Documentation Hub, Mermaid Diagrams, and Bundled Agent Skill:**
+  - Added `docs/README.md` (documentation hub) and `docs/ext-php-rs-vs-sidecar.md` (in-depth comparison of native `ext-php-rs` extensions vs Tokio sidecar modules with architecture, decision tree, sequence, and pipeline Mermaid diagrams).
+  - Added Mermaid diagrams across `README.md`, `docs/architecture-and-security.md`, and `examples/*/README.md`.
+  - Bundled the project-specific extension builder skill at `.claude/skills/laravel-rust-bridge/` (`SKILL.md`, `references/ext-php-rs-optimization.md`, `references/sidecar-optimization.md`).
+
+### Changed
+
+- Moved `example-app/` into `examples/laravel-app/` (`examples/laravel-app/README.md`) so the repository root holds only the pure bridge core.
+- Rewrote `README.md` for faster comprehension with an upfront `ext-php-rs` vs Tokio sidecar comparison, PHP/Laravel compatibility matrix, examples showcase, and `/docs` index.
+
 ## [0.2.0] - 2026-12-02
 
 ### Changed (Breaking)
