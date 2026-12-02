@@ -41,7 +41,7 @@ $benchBinary = isset($options['bench-bin']) && is_string($options['bench-bin'])
     : $root.'/target/release/laravel-rust-bridge-bench';
 
 if ($extensionPath === null || ! is_file($extensionPath)) {
-    fwrite(STDERR, "Native extension binary not found. Build it with:\n  cargo build --release -p laravel-rust-bridge-ext\n");
+    fwrite(STDERR, "Native extension binary not found. Build it with:\n  cargo build --release -p laravel-rust-image-variants-ext\n");
     exit(1);
 }
 
@@ -207,8 +207,8 @@ echo sprintf(
 function detectExtensionBinary(string $root): ?string
 {
     $candidates = [
-        $root.'/target/release/liblaravel_rust_bridge.so',
-        $root.'/target/release/liblaravel_rust_bridge.dylib',
+        $root.'/target/release/liblaravel_rust_image_variants.so',
+        $root.'/target/release/liblaravel_rust_image_variants.dylib',
     ];
 
     foreach ($candidates as $candidate) {

@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Olgun\RustBridge\Tests;
 
+use Olgun\RustBridge\Examples\AsyncFanout\AsyncFanoutServiceProvider;
+use Olgun\RustBridge\Examples\ImageVariants\ImageVariantsServiceProvider;
+use Olgun\RustBridge\Examples\LaravelHttp\LaravelHttpServiceProvider;
 use Olgun\RustBridge\RustBridgeServiceProvider;
 use Orchestra\Testbench\TestCase as BaseTestCase;
 
@@ -16,6 +19,9 @@ abstract class TestCase extends BaseTestCase
     {
         return [
             RustBridgeServiceProvider::class,
+            ImageVariantsServiceProvider::class,
+            LaravelHttpServiceProvider::class,
+            AsyncFanoutServiceProvider::class,
         ];
     }
 

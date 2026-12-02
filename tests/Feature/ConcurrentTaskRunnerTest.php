@@ -2,16 +2,16 @@
 
 declare(strict_types=1);
 
-use Olgun\RustBridge\Contracts\ConcurrentTaskRunner;
+use Olgun\RustBridge\Examples\AsyncFanout\Contracts\ConcurrentTaskRunner;
 use Olgun\RustBridge\Sidecar\SidecarTransport;
 use Olgun\RustBridge\Tests\Support\ProcessHelper;
 
 it('runs 25,000 concurrent async jobs through the Tokio sidecar from Laravel DI', function (): void {
     $root = dirname(__DIR__, 2);
-    $sidecarBinary = $root.'/target/release/laravel-rust-bridge-sidecar';
+    $sidecarBinary = $root.'/target/release/laravel-rust-async-fanout-sidecar';
 
     if (! is_file($sidecarBinary)) {
-        $this->markTestSkipped('Build the sidecar first with `cargo build --release -p laravel-rust-bridge-sidecar`.');
+        $this->markTestSkipped('Build the sidecar first with `cargo build --release -p laravel-rust-async-fanout-sidecar`.');
     }
 
     $sidecar = ProcessHelper::startAndWaitReady([

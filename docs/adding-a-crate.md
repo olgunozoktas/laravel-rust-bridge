@@ -1,63 +1,49 @@
-# Integrating a Third Rust Crate
+# Integrating a New Rust Crate
 
-This package separates domain logic, transport/FFI wiring, and Laravel contracts so you can add a new Rust crate with minimal boilerplate.
+> **Building a standalone third-party Composer package?**
+> You do **not** need to fork `laravel-rust-bridge`. Follow [docs/building-a-third-party-package.md](building-a-third-party-package.md) and [docs/protocol-v1.md](protocol-v1.md).
 
-First, decide which execution model fits the crate:
+Because `src/` and `rust/sidecar/` are strictly pure bridge core, every domain crate lives as a standalone extension (either in your own repository or under `examples/<your-module>/` inside this workspace).
 
-- **In-process native extension (`ext-php-rs`)**: Choose this for synchronous, CPU-bound work on in-memory bytes or structured data (image transforms, compression, hashing, parsing, HTML sanitization).
-- **Long-lived Tokio sidecar (`laravel-rust-bridge-sidecar`)**: Choose this for async I/O crates, persistent connection pools, HTTP/gRPC clients, or first-party `laravel-rust` modules that require a Tokio runtime.
+Choose the execution model that fits your crate:
 
----
-
-## Path A: Adding an In-Process Native Crate (`ext-php-rs`)
-
-Suppose you want to integrate a Rust HTML sanitizer or PDF/CSV parser crate (`my-crate`).
-
-### Files to add or change
-
-1. **`Cargo.toml` (workspace root)**
-   - Add `"rust/core/my-feature"` to `[workspace].members`.
-   - Declare `my-crate` and `bridge-my-feature = { path = "rust/core/my-feature" }` under `[workspace.dependencies]`.
-2. **`rust/core/my-feature/Cargo.toml` and `rust/core/my-feature/src/lib.rs`**
-   - Wrap `my-crate` behind a pure Rust API with typed input/output structs and `thiserror` errors.
-   - Keep this crate free of `ext-php-rs` so it can be unit-tested and benchmarked directly.
-3. **`rust/ext/Cargo.toml` and `rust/ext/src/lib.rs`**
-   - Depend on `bridge-my-feature.workspace = true`.
-   - Add a thin `#[php_function]` adapter (use `BinarySlice<'_, u8>` / `Binary<u8>` for binary payloads).
-   - Register it in `get_module(...)` with `.function(wrap_function!(...))`.
-   - Bump `ABI_VERSION` if you change existing function signatures (additive functions can keep or bump `ABI_VERSION` together with `config/rust_bridge.php`).
-4. **PHP contract, value objects, and adapters (`src/`)**
-   - `src/Contracts/MyFeature.php`: typed interface exposed to Laravel apps.
-   - `src/Native/NativeMyFeature.php`: calls the `ext-php-rs` function through `NativeExtensionDetector`.
-   - `src/Php/PhpMyFeature.php` (optional fallback): pure PHP implementation for `auto` mode.
-5. **`src/RustBridgeServiceProvider.php`**
-   - Bind `MyFeature::class` using `BackendMode::fromConfig(...)` and the shared `NativeExtensionDetector`.
-6. **`tests/Feature/MyFeatureTest.php`**
-   - Test both fallback and native paths, invalid input errors, and container resolution.
+- **In-process native extension (`ext-php-rs`)**: Use this for synchronous, CPU-bound work on in-memory bytes or structured data. Reference template: `examples/image-variants/`.
+- **Long-lived Tokio sidecar (`laravel_rust_bridge_sidecar`)**: Use this for async I/O, persistent connection pools, or first-party `laravel-rust` crates. Reference templates: `examples/laravel-http/` and `examples/async-fanout/`.
 
 ---
 
-## Path B: Adding an Out-of-Process Async Crate (Tokio Sidecar)
+## Path A: Adding a Standalone Native Extension (`ext-php-rs`)
 
-Suppose you want to integrate an async crate (for example, another `laravel-rust` module or an async search/webhook client).
+Copy `examples/image-variants/` as your blueprint:
 
-### Files to add or change
+1. **Pure-Rust domain crate (`examples/<feature>/rust/core/`)**
+   - Wrap the upstream Rust crate behind a pure-Rust API with typed input/output structs and `thiserror` errors.
+   - Keep this crate free of `ext-php-rs` so you can unit-test and benchmark it directly.
+2. **Thin `ext-php-rs` binding crate (`examples/<feature>/rust/ext/`)**
+   - Export `<ext>_version()`, `<ext>_abi_version()`, and your feature `#[php_function]` entry points.
+   - Wrap every FFI call in `std::panic::catch_unwind`.
+   - Declare `crate-type = ["cdylib"]` and add `build.rs` with `-undefined dynamic_lookup` on macOS.
+3. **PHP contract, adapters, and ServiceProvider (`examples/<feature>/src/`)**
+   - Define your typed PHP interface (`Contracts/...`), native adapter (`Native/...`), and optional PHP fallback (`Php/...`).
+   - Write a Laravel `ServiceProvider` that calls `RustBridge::registerNativeModule(new NativeModuleDefinition(...))` in `boot()`.
+4. **Tests**
+   - Test `auto`, `native`, and `php` modes using `RustBridge::overrideDetector(...)`, invalid input guards, and native extension execution.
 
-1. **`Cargo.toml` (workspace root)**
-   - Add `"rust/core/my-async-feature"` to `[workspace].members`.
-   - Declare the upstream crate and `bridge-my-async-feature` under `[workspace.dependencies]`.
-2. **`rust/core/my-async-feature/Cargo.toml` and `rust/core/my-async-feature/src/lib.rs`**
-   - Write the async Rust adapter with `serde::{Deserialize, Serialize}` request/response DTOs and `#[tokio::test]` tests.
-3. **`rust/sidecar/Cargo.toml`, `rust/sidecar/src/modules/my_async_feature.rs`, and `rust/sidecar/src/main.rs`**
-   - Depend on `bridge-my-async-feature.workspace = true`.
-   - Implement the `SidecarModule` trait (`name()`, `actions()`, `handle(...)`) in `rust/sidecar/src/modules/my_async_feature.rs` and export it from `rust/sidecar/src/modules/mod.rs`.
-   - Register it in `rust/sidecar/src/main.rs` with `.register(MyAsyncFeatureModule::new(...))`. `system.health` automatically advertises the new module and its actions.
-4. **PHP contract, DTOs, and sidecar client (`src/`)**
-   - `src/Contracts/MyAsyncFeature.php`: typed PHP interface.
-   - `src/Data/...`: readonly request/response value objects.
-   - `src/Sidecar/RustMyAsyncFeature.php`: inject `SidecarTransportInterface` (gains auth token + optional circuit breaker automatically) and call `$this->transport->call('my-async-feature', 'run', [...])`.
-5. **`src/RustBridgeServiceProvider.php` and `src/BridgeManager.php`**
-   - Bind `MyAsyncFeature::class` to `RustMyAsyncFeature` using `SidecarTransportInterface::class`.
-   - Optionally expose a convenience accessor on `BridgeManager` (and `RustBridge` facade).
-6. **`tests/Feature/MyAsyncFeatureTest.php`**
-   - Verify end-to-end RPC execution against the compiled sidecar binary.
+---
+
+## Path B: Adding a Standalone Tokio Sidecar Extension
+
+Copy `examples/laravel-http/` or `examples/async-fanout/` as your blueprint:
+
+1. **Pure-Rust async crate (`examples/<feature>/rust/core/`)**
+   - Implement your async logic with `serde::{Deserialize, Serialize}` DTOs and `#[tokio::test]` tests.
+2. **Standalone sidecar binary (`examples/<feature>/rust/sidecar/`)**
+   - Depend on `laravel-rust-bridge-sidecar` (the pure library in `rust/sidecar/`).
+   - Implement `SidecarModule` (`name()`, `actions()`, `handle(...)`) in `src/module.rs`.
+   - Register it in `src/main.rs` and call `serve_with_config(&config, registry).await`.
+   - Your binary automatically inherits constant-time auth, fail-closed non-loopback TCP protection, atomic `0600` Unix sockets, bounded frame reads, connection limits, idle timeout, and `system.health`.
+3. **PHP contract, DTOs, client, and ServiceProvider (`examples/<feature>/src/`)**
+   - Inject `SidecarTransportInterface` into your PHP client and call `$this->transport->call('<module>', '<action>', [...])`.
+   - Register the sidecar endpoint (or use `'default'`) and register the module via `RustBridge::registerSidecarModule(new SidecarModuleDefinition(...))` in `boot()`.
+4. **Tests**
+   - Spawn the compiled sidecar binary on `tcp://127.0.0.1:0` and verify end-to-end typed RPC responses and error paths.

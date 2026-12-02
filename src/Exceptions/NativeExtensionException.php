@@ -13,10 +13,10 @@ final class NativeExtensionException extends RustBridgeException
         return new self(
             sprintf(
                 'Native Rust extension "%s" is not loaded in PHP %s (backend mode is "native"). '
-                .'Build the extension with `cargo build --release -p laravel-rust-bridge-ext` and enable it in php.ini, '
-                .'or set `rust_bridge.native.backend` to "auto" to allow the PHP fallback.',
+                .'Build and enable "%s" in php.ini, or set backend mode to "auto" to allow a PHP fallback.',
                 $extension,
                 PHP_VERSION,
+                $extension,
             ),
             [
                 'extension' => $extension,
@@ -51,8 +51,8 @@ final class NativeExtensionException extends RustBridgeException
     ): self {
         return new self(
             sprintf(
-                'Native Rust extension "%s" (version %s) reports ABI version %d, but this package requires ABI version %d. '
-                .'Rebuild and reinstall the native extension from the matching package version, or set `rust_bridge.native.backend` to "auto".',
+                'Native Rust extension "%s" (version %s) reports ABI version %d, but this module requires ABI version %d. '
+                .'Rebuild and reinstall the native extension from the matching release, or set backend mode to "auto".',
                 $extension,
                 $extensionVersion ?? 'unknown',
                 $actualAbiVersion,
@@ -85,10 +85,26 @@ final class NativeExtensionException extends RustBridgeException
     public static function processingFailed(string $reason, ?Throwable $previous = null): self
     {
         return new self(
-            sprintf('Native Rust image processing failed: %s', $reason),
+            sprintf('Native Rust processing failed: %s', $reason),
             ['reason' => $reason],
             0,
             $previous,
+        );
+    }
+
+    public static function missingFallback(string $moduleName, string $extension): self
+    {
+        return new self(
+            sprintf(
+                'Native module "%s" has no pure PHP fallback registered and native extension "%s" is unavailable.',
+                $moduleName,
+                $extension,
+            ),
+            [
+                'module' => $moduleName,
+                'extension' => $extension,
+                'reason' => 'no_php_fallback',
+            ],
         );
     }
 }

@@ -5,16 +5,20 @@ declare(strict_types=1);
 namespace Olgun\RustBridge\Native;
 
 use Closure;
+use Olgun\RustBridge\Data\NativeExtensionSpec;
 use Olgun\RustBridge\Exceptions\NativeExtensionException;
 
+/**
+ * Inspects and ABI-verifies any compiled native Rust PHP extension (ext-php-rs).
+ */
 final class NativeExtensionDetector
 {
     /** @var list<string> */
-    private const array REQUIRED_FUNCTIONS = [
-        'laravel_rust_bridge_version',
-        'laravel_rust_bridge_abi_version',
-        'laravel_rust_bridge_generate_webp_variants',
-    ];
+    private readonly array $requiredFunctions;
+
+    private readonly ?string $versionFunction;
+
+    private readonly ?string $abiVersionFunction;
 
     private ?NativeExtensionStatus $cachedStatus = null;
 
@@ -23,15 +27,56 @@ final class NativeExtensionDetector
      * @param  (Closure(string): bool)|null  $functionExistsProbe
      * @param  (Closure(): int)|null  $abiVersionProbe
      * @param  (Closure(): string)|null  $versionProbe
+     * @param  list<string>  $requiredFunctions
      */
     public function __construct(
-        private readonly string $extensionName = 'laravel_rust_bridge',
+        private readonly string $extensionName,
         private readonly int $expectedAbiVersion = 1,
         private readonly ?Closure $extensionLoadedProbe = null,
         private readonly ?Closure $functionExistsProbe = null,
         private readonly ?Closure $abiVersionProbe = null,
         private readonly ?Closure $versionProbe = null,
-    ) {}
+        array $requiredFunctions = [],
+        ?string $versionFunction = null,
+        ?string $abiVersionFunction = null,
+    ) {
+        $this->requiredFunctions = array_values(array_unique($requiredFunctions));
+        $this->versionFunction = $versionFunction !== null && $versionFunction !== '' ? $versionFunction : null;
+        $this->abiVersionFunction = $abiVersionFunction !== null && $abiVersionFunction !== '' ? $abiVersionFunction : null;
+    }
+
+    /**
+     * Builds a detector from a reusable NativeExtensionSpec.
+     *
+     * @param  (Closure(string): bool)|null  $extensionLoadedProbe
+     * @param  (Closure(string): bool)|null  $functionExistsProbe
+     * @param  (Closure(): int)|null  $abiVersionProbe
+     * @param  (Closure(): string)|null  $versionProbe
+     */
+    public static function fromSpec(
+        NativeExtensionSpec $spec,
+        ?Closure $extensionLoadedProbe = null,
+        ?Closure $functionExistsProbe = null,
+        ?Closure $abiVersionProbe = null,
+        ?Closure $versionProbe = null,
+    ): self {
+        return new self(
+            extensionName: $spec->extensionName,
+            expectedAbiVersion: $spec->expectedAbiVersion,
+            extensionLoadedProbe: $extensionLoadedProbe,
+            functionExistsProbe: $functionExistsProbe,
+            abiVersionProbe: $abiVersionProbe,
+            versionProbe: $versionProbe,
+            requiredFunctions: $spec->allRequiredFunctions(),
+            versionFunction: $spec->versionFunction,
+            abiVersionFunction: $spec->abiVersionFunction,
+        );
+    }
+
+    public function extensionName(): string
+    {
+        return $this->extensionName;
+    }
 
     public function inspect(): NativeExtensionStatus
     {
@@ -51,13 +96,13 @@ final class NativeExtensionDetector
             );
         }
 
-        foreach (self::REQUIRED_FUNCTIONS as $function) {
+        foreach ($this->requiredFunctions as $function) {
             if (! $this->hasFunction($function)) {
                 return $this->cachedStatus = new NativeExtensionStatus(
                     extension: $this->extensionName,
                     loaded: true,
                     compatible: false,
-                    version: $this->hasFunction('laravel_rust_bridge_version') ? $this->readVersion() : null,
+                    version: $this->canReadVersion() ? $this->readVersion() : null,
                     abiVersion: null,
                     expectedAbiVersion: $this->expectedAbiVersion,
                     reason: 'missing_symbol:'.$function,
@@ -65,7 +110,20 @@ final class NativeExtensionDetector
             }
         }
 
-        $version = $this->readVersion();
+        $version = $this->canReadVersion() ? $this->readVersion() : null;
+
+        if (! $this->canReadAbiVersion()) {
+            return $this->cachedStatus = new NativeExtensionStatus(
+                extension: $this->extensionName,
+                loaded: true,
+                compatible: true,
+                version: $version,
+                abiVersion: null,
+                expectedAbiVersion: $this->expectedAbiVersion,
+                reason: null,
+            );
+        }
+
         $abiVersion = $this->readAbiVersion();
 
         if ($abiVersion !== $this->expectedAbiVersion) {
@@ -138,16 +196,34 @@ final class NativeExtensionDetector
         return function_exists($function);
     }
 
+    private function canReadAbiVersion(): bool
+    {
+        if ($this->abiVersionProbe !== null) {
+            return true;
+        }
+
+        return $this->abiVersionFunction !== null && function_exists($this->abiVersionFunction);
+    }
+
+    private function canReadVersion(): bool
+    {
+        if ($this->versionProbe !== null) {
+            return true;
+        }
+
+        return $this->versionFunction !== null && function_exists($this->versionFunction);
+    }
+
     private function readAbiVersion(): int
     {
         if ($this->abiVersionProbe !== null) {
             return (int) ($this->abiVersionProbe)();
         }
 
-        /** @var int $abi */
-        $abi = \laravel_rust_bridge_abi_version();
+        /** @var callable(): int $fn */
+        $fn = $this->abiVersionFunction;
 
-        return $abi;
+        return (int) $fn();
     }
 
     private function readVersion(): string
@@ -156,9 +232,9 @@ final class NativeExtensionDetector
             return (string) ($this->versionProbe)();
         }
 
-        /** @var string $version */
-        $version = \laravel_rust_bridge_version();
+        /** @var callable(): string $fn */
+        $fn = $this->versionFunction;
 
-        return $version;
+        return (string) $fn();
     }
 }

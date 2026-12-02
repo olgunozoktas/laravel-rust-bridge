@@ -2,18 +2,18 @@
 
 declare(strict_types=1);
 
-use Olgun\RustBridge\Contracts\ConcurrentHttpClient;
-use Olgun\RustBridge\Data\HttpBatchRequest;
+use Olgun\RustBridge\Examples\LaravelHttp\Contracts\ConcurrentHttpClient;
+use Olgun\RustBridge\Examples\LaravelHttp\Data\HttpBatchRequest;
 use Olgun\RustBridge\Exceptions\SidecarTransportException;
 use Olgun\RustBridge\Sidecar\SidecarTransport;
 use Olgun\RustBridge\Tests\Support\ProcessHelper;
 
 it('executes concurrent HTTP requests end-to-end through the first-party laravel-rust sidecar', function (): void {
     $root = dirname(__DIR__, 2);
-    $sidecarBinary = $root.'/target/release/laravel-rust-bridge-sidecar';
+    $sidecarBinary = $root.'/target/release/laravel-rust-http-sidecar';
 
     if (! is_file($sidecarBinary)) {
-        $this->markTestSkipped('Build the sidecar first with `cargo build --release -p laravel-rust-bridge-sidecar`.');
+        $this->markTestSkipped('Build the sidecar first with `cargo build --release -p laravel-rust-http-sidecar`.');
     }
 
     $httpServer = ProcessHelper::startAndWaitReady([

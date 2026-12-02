@@ -6,7 +6,7 @@ namespace App\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Olgun\RustBridge\Contracts\ImageVariantGenerator;
+use Olgun\RustBridge\Examples\ImageVariants\Contracts\ImageVariantGenerator;
 
 final class ScreenshotController
 {
