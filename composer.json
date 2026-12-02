@@ -7,10 +7,11 @@
     "keywords": [
         "laravel",
         "rust",
-        "ext-php-rs",
         "laravel-rust",
-        "webp",
+        "ext-php-rs",
         "tokio",
+        "sidecar",
+        "ffi",
         "php84"
     ],
     "require": {
@@ -22,9 +23,9 @@
         "illuminate/support": "^13.0"
     },
     "suggest": {
-        "ext-gd": "Required for the pure PHP fallback of ImageVariantGenerator when the native Rust extension is unavailable.",
-        "ext-laravel_rust_bridge": "Native PHP 8.4 extension compiled from rust/ext for accelerated WebP variant generation.",
-        "laravel/horizon": "Monitor and scale GenerateScreenshotVariantsJob on Redis queues."
+        "ext-gd": "Required for the pure PHP fallback of the built-in ImageVariantGenerator example when the native Rust extension is unavailable.",
+        "ext-laravel_rust_bridge": "Native PHP 8.4 extension compiled from rust/ext for in-process Rust execution.",
+        "laravel/horizon": "Monitor and scale queued jobs such as the built-in GenerateScreenshotVariantsJob example on Redis queues."
     },
     "require-dev": {
         "orchestra/testbench": "^11.0",
