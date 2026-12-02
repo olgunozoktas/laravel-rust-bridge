@@ -11,14 +11,14 @@ use Olgun\RustBridge\Exceptions\NativeExtensionException;
 interface ImageVariantGenerator
 {
     /** @var list<int> */
-    public const array DEFAULT_WIDTHS = [768, 960, 1536];
+    public const DEFAULT_WIDTHS = [768, 960, 1536];
 
-    public const int DEFAULT_QUALITY = 80;
+    public const DEFAULT_QUALITY = 80;
 
     /** Default libwebp compression effort (method 4 matches PHP GD's fixed default). */
-    public const int DEFAULT_EFFORT = 4;
+    public const DEFAULT_EFFORT = 4;
 
-    public const int MAX_DIMENSION = 16384;
+    public const MAX_DIMENSION = 16384;
 
     /**
      * Decodes the input screenshot once and produces WebP variants for every width in one call.

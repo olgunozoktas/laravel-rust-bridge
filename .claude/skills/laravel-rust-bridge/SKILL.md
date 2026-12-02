@@ -1,11 +1,11 @@
 ---
 name: laravel-rust-bridge
-description: "Use when building, optimizing, securing, or registering Rust extensions or Tokio sidecar modules for Laravel 13 and PHP 8.4 with olgunozoktas/laravel-rust-bridge (ext-php-rs, SidecarModule, RustModuleDefinition, NativeModuleDefinition, SidecarManager)."
+description: "Use when building, optimizing, securing, or registering Rust extensions or Tokio sidecar modules for Laravel 11-13 and PHP 8.2-8.6 with olgunozoktas/laravel-rust-bridge (ext-php-rs, SidecarModule, RustModuleDefinition, NativeModuleDefinition, SidecarManager)."
 ---
 
 # Laravel Rust Bridge Extension Builder
 
-Build fast, memory-safe, SOLID Rust extensions for Laravel 13 and PHP 8.4 without adding domain code to the bridge core (`src/` or `rust/sidecar/`).
+Build fast, memory-safe, SOLID Rust extensions for Laravel 11–13 and PHP 8.2–8.6 without adding domain code to the bridge core (`src/` or `rust/sidecar/`).
 
 ## 1. Choose the transport first
 
@@ -50,11 +50,12 @@ Run each command and check its exit code (`0` = pass; non-zero = stop and fix):
 # Format check
 cargo fmt --all --check
 
-# Release build (Linux PHP 8.4)
-PHP=/usr/bin/php8.4 PHP_CONFIG=/usr/bin/php-config8.4 \
+# Release build (Linux PHP 8.2, 8.3, 8.4, or 8.5)
+PHP_VER=8.4
+PHP="/usr/bin/php${PHP_VER}" PHP_CONFIG="/usr/bin/php-config${PHP_VER}" \
   cargo build --release -p <your-ext-crate>
 
-# Release build (macOS Homebrew PHP 8.4)
+# Release build (macOS Homebrew PHP 8.2-8.5)
 PHP=/opt/homebrew/bin/php PHP_CONFIG=/opt/homebrew/bin/php-config \
   LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib \
   cargo build --release -p <your-ext-crate>

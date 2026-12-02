@@ -24,34 +24,104 @@ A Tokio sidecar is a standalone long-lived Rust binary managed by systemd or Sup
 - **Massive concurrency:** Handles tens or hundreds of thousands of simultaneous async I/O operations without blocking PHP workers.
 - **Strong process isolation:** A sidecar crash or memory spike never terminates PHP-FPM, and upgrades require zero PHP rebuilds or `ZEND_MODULE_API` matching.
 
-```text
-┌──────────────────────────────────────────────────────────────────────┐
-│                       PHP-FPM / Horizon Worker                       │
-│                                                                      │
-│   Controller / Job ──► Typed PHP Contract (DI from Laravel)          │
-│                           │                                          │
-│         ┌─────────────────┴──────────────────────┐                   │
-│         ▼ (In-Process C ABI, ~55 µs)             ▼ (Unix/TCP NDJSON) │
-│  ┌──────────────────────────┐         ┌───────────────────────────┐  │
-│  │ ext-php-rs (.so / .dylib)│         │ SidecarTransportInterface │  │
-│  │ • Direct byte slices     │         │ • Persistent socket       │  │
-│  │ • CPU / SIMD / Rayon     │         │ • Auth + Circuit Breaker  │  │
-│  │ • Optional PHP fallback  │         └─────────────┬─────────────┘  │
-│  └──────────────────────────┘                       │                │
-└─────────────────────────────────────────────────────┼────────────────┘
-                                                      ▼
-                                        ┌───────────────────────────┐
-                                        │ Standalone Tokio Sidecar  │
-                                        │ • Long-lived async runtime│
-                                        │ • Pooled connections      │
-                                        │ • laravel-rust crates     │
-                                        │ • 100k+ concurrent tasks  │
-                                        └───────────────────────────┘
+```mermaid
+flowchart LR
+    subgraph PhpProcess["PHP-FPM / Horizon / CLI Worker Process (PHP 8.2 - 8.6)"]
+        Caller["Controller or Horizon Job"]
+        Contract["Typed PHP Interface (Laravel DI)"]
+        NativeExt["ext-php-rs .so / .dylib (Direct C FFI, ~55 us)"]
+        Fallback["Pure PHP Fallback (auto mode)"]
+        Transport["SidecarTransportInterface (Persistent Socket + Circuit Breaker)"]
+
+        Caller --> Contract
+        Contract -->|"In-Process Path"| NativeExt
+        Contract -.->|"Fallback if missing"| Fallback
+        Contract -->|"Out-of-Process Path"| Transport
+    end
+
+    subgraph RustProcess["Standalone Tokio Sidecar Process (OS-Isolated)"]
+        Server["laravel_rust_bridge_sidecar (Auth + Bounded NDJSON v1)"]
+        Registry["ModuleRegistry (SidecarModule plugins)"]
+        Tokio["Multi-Threaded Tokio Runtime (Pooled HTTP / 100k Tasks)"]
+
+        Server --> Registry
+        Registry --> Tokio
+    end
+
+    Transport -->|"Unix Socket 0600 or Loopback TCP"| Server
 ```
 
 ---
 
-## 2. Side-by-Side Comparison
+## 2. How Each Request Flows (Sequence Diagrams)
+
+### Path A: In-Process `ext-php-rs` Call & Automatic Fallback
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Caller as Controller / Horizon Job
+    participant Bridge as BridgeManager
+    participant Reg as NativeExtensionRegistry
+    participant Ext as ext-php-rs (.so / .dylib)
+    participant PHP as Pure PHP Fallback
+
+    Caller->>Bridge: Resolve ImageVariantGenerator
+    Bridge->>Reg: inspect(NativeExtensionSpec)
+    Note right of Reg: Cached once per process (loaded, symbols, ABI version)
+
+    alt Extension loaded & ABI matches
+        Reg-->>Bridge: compatible = true
+        Bridge-->>Caller: NativeImageVariantGenerator
+        Caller->>Ext: generateWebpVariants(rawBytes, [768, 960, 1536])
+        Note right of Ext: Zero-IPC BinarySlice, catch_unwind guard, 1x decode + 2-worker pool
+        Ext-->>Caller: ImageVariantBatch (~55 us FFI delta)
+    else Missing or ABI mismatch in auto mode
+        Reg-->>Bridge: compatible = false
+        Bridge--)Caller: Dispatch NativeFallbackTriggered (once)
+        Bridge-->>Caller: GdImageVariantGenerator
+        Caller->>PHP: generateWebpVariants(rawBytes, [768, 960, 1536])
+        PHP-->>Caller: ImageVariantBatch (php-gd)
+    else Missing or ABI mismatch in native mode
+        Reg-->>Bridge: compatible = false
+        Bridge-->>Caller: Throw NativeExtensionException (PHP version + ABI detail)
+    end
+```
+
+### Path B: Out-of-Process Tokio Sidecar Call
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Caller as Controller / Horizon Job
+    participant Mgr as SidecarManager
+    participant CB as CircuitBreakerTransport
+    participant Sock as SidecarTransport (Persistent)
+    participant Daemon as laravel_rust_bridge_sidecar
+    participant Mod as SidecarModule (e.g. laravel-http)
+
+    Caller->>Mgr: Resolve ConcurrentHttpClient
+    Mgr-->>Caller: Client wrapping CircuitBreakerTransport
+    Caller->>CB: sendBatch(requests, maxConcurrency)
+
+    alt Circuit is open (recent socket outages)
+        CB-->>Caller: Fast-fail SidecarTransportException
+    else Circuit closed or half-open
+        CB->>Sock: call("laravel-http", "send_batch", payload)
+        Sock->>Daemon: NDJSON Frame + Auth Token (Unix 0600 / TCP)
+        Daemon->>Daemon: AuthGuard constant-time check (3-fail cutoff)
+        Daemon->>Mod: handle("send_batch", payload)
+        Note right of Mod: OutboundHttpPolicy + SafeDnsResolver + laravel-rust 0.1.4 pool
+        Mod-->>Daemon: Typed JSON response
+        Daemon-->>Sock: NDJSON Reply
+        Sock-->>CB: Decoded array
+        CB-->>Caller: HttpBatchResult (readonly DTO)
+    end
+```
+
+---
+
+## 3. Side-by-Side Comparison
 
 | Dimension | Native Extension (`ext-php-rs`) | Tokio Sidecar (`SidecarModule`) |
 | --- | --- | --- |
@@ -63,7 +133,7 @@ A Tokio sidecar is a standalone long-lived Rust binary managed by systemd or Sup
 | **Tokio / async crates** | Awkward (creating a runtime per PHP request is slow; global runtimes complicate `fork()`) | **Native fit** — one multi-threaded Tokio runtime stays warm permanently |
 | **Connection pooling across PHP requests** | Lost per worker or complex to share safely across PHP-FPM `fork()` | **Shared natively** across all PHP-FPM and Horizon workers |
 | **Crash blast radius** | Buggy unsafe C code or unguarded panic can crash the PHP worker (wrap every entry in `catch_unwind`) | Isolated — PHP receives `SidecarTransportException` (and `CircuitBreakerTransport` fails fast) |
-| **PHP version coupling** | Must compile against target PHP `ZEND_MODULE_API` (e.g., PHP 8.4 `20240924`) | **Zero PHP coupling** — upgrade PHP 8.4 → 8.5 without recompiling Rust |
+| **PHP version coupling** | Compile once per PHP minor (`ext-php-rs 0.16.5` supports PHP `8.2`–`8.6`) | **Zero PHP coupling** — upgrade PHP `8.2` → `8.4` → `8.5` without recompiling Rust |
 | **Automatic pure-PHP fallback** | Built in (`auto` / `native` / `php` + `NativeFallbackTriggered` event) | Optional (implement fallback in your PHP service or catch `SidecarTransportException`) |
 | **Deployment model** | Install `.so` + `phpenmod` + restart PHP-FPM & Horizon | Run binary under systemd / Supervisor / Kubernetes sidecar container |
 | **Bridge registration API** | `RustBridge::registerNativeModule(new NativeModuleDefinition(...))` | `RustBridge::registerSidecar(...)` + `RustBridge::registerSidecarModule(new SidecarModuleDefinition(...))` |
@@ -71,22 +141,24 @@ A Tokio sidecar is a standalone long-lived Rust binary managed by systemd or Sup
 
 ---
 
-## 3. Quick Decision Guide
+## 4. Quick Decision Guide
 
-Ask these four questions in order:
+```mermaid
+flowchart TD
+    Start["New Rust Crate Integration"]
+    Q1{"Requires Tokio, async I/O, persistent pools, or laravel-rust?"}
+    Q2{"Processes multi-MB binary buffers or needs <0.5 ms FFI latency?"}
+    Q3{"Need strict crash isolation or zero PHP-version ABI coupling?"}
+    Sidecar["Pick Tokio Sidecar (SidecarModule + laravel_rust_bridge_sidecar)"]
+    Native["Pick Native Extension (ext-php-rs + NativeModuleDefinition)"]
 
-```text
-1. Does the Rust crate need Tokio, async I/O, persistent sockets, or `laravel-rust`?
-   ├── YES ──► Use a TOKIO SIDECAR
-   └── NO
-        │
-2. Does each call pass large binary buffers (images, PDFs, archives) or need <0.5 ms overhead?
-   ├── YES ──► Use an EXT-PHP-RS NATIVE EXTENSION
-   └── NO
-        │
-3. Do you want zero PHP-version ABI coupling or strict process crash isolation (untrusted parsers)?
-   ├── YES ──► Use a TOKIO SIDECAR
-   └── NO  ──► Use an EXT-PHP-RS NATIVE EXTENSION (with optional PHP fallback)
+    Start --> Q1
+    Q1 -->|Yes| Sidecar
+    Q1 -->|No| Q2
+    Q2 -->|Yes| Native
+    Q2 -->|No| Q3
+    Q3 -->|Yes| Sidecar
+    Q3 -->|No| Native
 ```
 
 ### Real-World Workload Mapping
@@ -107,7 +179,7 @@ Ask these four questions in order:
 
 ---
 
-## 4. Measured Performance Reality (2026-12-02)
+## 5. Measured Performance Reality (2026-12-02)
 
 Measured uncontended on macOS `arm64`, PHP `8.4.24`, Rust `1.99.1 --release` (full data in [benchmarks.md](benchmarks.md)):
 
@@ -128,7 +200,7 @@ Measured uncontended on macOS `arm64`, PHP `8.4.24`, Rust `1.99.1 --release` (fu
 
 ---
 
-## 5. Same Bridge, Two Registrations (Side-by-Side Code)
+## 6. Same Bridge, Two Registrations (Side-by-Side Code)
 
 Both models expose a normal typed PHP interface in Laravel's container. Controllers and Horizon jobs never care which transport runs underneath.
 
@@ -182,9 +254,22 @@ RustBridge::registerSidecarModule(new SidecarModuleDefinition(
 
 ---
 
-## 6. Combining Both Models in One Horizon Job
+## 7. Combining Both Models in One Horizon Job
 
 Because both modules resolve as typed PHP services, you can chain them naturally inside a single Laravel job — async I/O in the Tokio sidecar, CPU work in the native extension:
+
+```mermaid
+flowchart LR
+    Job["Horizon Job (FetchAndOptimizeScreenshotsJob)"]
+    Sidecar["Tokio Sidecar (laravel-rust =0.1.4 HTTP Pool)"]
+    Native["ext-php-rs (Single-Decode WebP Pool)"]
+    Disk["Laravel Storage / S3"]
+
+    Job -->|"1. Fetch URLs concurrently"| Sidecar
+    Sidecar -->|"2. Raw PNG bytes"| Job
+    Job -->|"3. Generate 768 / 960 / 1536 WebP"| Native
+    Native -->|"4. Encoded WebP batch"| Disk
+```
 
 ```php
 final class FetchAndOptimizeScreenshotsJob implements ShouldQueue
@@ -210,7 +295,7 @@ final class FetchAndOptimizeScreenshotsJob implements ShouldQueue
 
 ---
 
-## 7. Common Pitfalls to Avoid
+## 8. Common Pitfalls to Avoid
 
 1. **Never spawn a new Tokio runtime on every `ext-php-rs` call.** Thread pool startup destroys latency and breaks PHP-FPM `fork()` safety. Move async crates to a Tokio sidecar instead.
 2. **Never let a Rust panic cross the `ext-php-rs` FFI boundary.** Unwinding across C ABI terminates the entire PHP worker process (`SIGABRT`). Always wrap every `#[php_function]` in `std::panic::catch_unwind`.

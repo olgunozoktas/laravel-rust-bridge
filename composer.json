@@ -1,6 +1,6 @@
 {
     "name": "olgunozoktas/laravel-rust-bridge",
-    "description": "Pure Laravel 13 and PHP 8.4 integration bridge for connecting independent Rust ext-php-rs extensions and Tokio sidecar daemons — including first-party Laravel Rust components.",
+    "description": "Pure Laravel (11/12/13) and PHP (8.2–8.6) integration bridge for connecting independent Rust ext-php-rs extensions and Tokio sidecar daemons — including first-party Laravel Rust components.",
     "type": "library",
     "license": "MIT",
     "homepage": "https://github.com/olgunozoktas/laravel-rust-bridge",
@@ -12,22 +12,22 @@
         "tokio",
         "sidecar",
         "ffi",
-        "php84"
+        "php"
     ],
     "require": {
-        "php": "^8.4",
+        "php": "^8.2",
         "ext-json": "*",
-        "illuminate/contracts": "^13.0",
-        "illuminate/support": "^13.0"
+        "illuminate/contracts": "^11.0|^12.0|^13.0",
+        "illuminate/support": "^11.0|^12.0|^13.0"
     },
     "suggest": {
         "ext-gd": "Required only if you run the pure PHP fallback inside examples/image-variants.",
         "laravel/horizon": "Monitor and scale queued Laravel jobs backed by native Rust extensions."
     },
     "require-dev": {
-        "orchestra/testbench": "^11.0",
-        "pestphp/pest": "^4.0",
-        "phpunit/phpunit": "^12.0"
+        "orchestra/testbench": "^9.0|^10.0|^11.0",
+        "pestphp/pest": "^3.0|^4.0",
+        "phpunit/phpunit": "^11.0|^12.0"
     },
     "autoload": {
         "psr-4": {

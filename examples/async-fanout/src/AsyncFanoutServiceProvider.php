@@ -18,7 +18,7 @@ use Olgun\RustBridge\Modules\SidecarModuleDefinition;
  */
 final class AsyncFanoutServiceProvider extends ServiceProvider
 {
-    public const string MODULE_NAME = 'async-fanout';
+    public const MODULE_NAME = 'async-fanout';
 
     public function boot(BridgeManager $bridge): void
     {

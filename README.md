@@ -1,10 +1,41 @@
 # Laravel Rust Bridge
 
-Use any Rust crate — including first-party **Laravel for Rust** (`laravel-rust`) crates — inside **Laravel 13** and **PHP 8.4** applications through typed PHP interfaces and Laravel dependency injection.
+Use any Rust crate — including first-party **Laravel for Rust** (`laravel-rust`) crates — inside **Laravel 11 / 12 / 13** and **PHP 8.2 / 8.3 / 8.4 / 8.5 / 8.6** applications through typed PHP interfaces and Laravel dependency injection.
 
 `src/` contains **only the pure bridge core** (no image, HTTP, or domain logic). Every Rust feature plugs in as an independent native extension or Tokio sidecar — including the standalone examples in [`examples/`](examples/).
 
-[Quick Start](#quick-start) · [`ext-php-rs` vs Tokio Sidecar](#ext-php-rs-vs-tokio-sidecar) · [Examples](#standalone-examples-examples) · [Build Your Own Extension](#build-your-own-rust-extension-no-fork-needed) · [AI Agent Skill](#ai-agent-skill) · [Benchmarks](#benchmarks) · [Documentation](docs/README.md)
+[Quick Start](#quick-start) · [`ext-php-rs` vs Tokio Sidecar](#ext-php-rs-vs-tokio-sidecar) · [PHP & Laravel Compatibility](#php--laravel-compatibility) · [Examples](#standalone-examples-examples) · [Build Your Own Extension](#build-your-own-rust-extension-no-fork-needed) · [AI Agent Skill](#ai-agent-skill) · [Benchmarks](#benchmarks) · [Documentation](docs/README.md)
+
+---
+
+## Architecture at a Glance
+
+```mermaid
+flowchart LR
+    App["Laravel App (Controllers, Services, Horizon Jobs)"]
+    Bridge["Pure Bridge Core (RustBridge / BridgeManager)"]
+
+    App -->|"Typed PHP Contract (DI)"| Bridge
+
+    subgraph InProcess["Path A: In-Process Native Extension (ext-php-rs)"]
+        Detector["NativeExtensionRegistry (Cached ABI Check)"]
+        RustExt["Compiled Rust .so / .dylib (~55 us FFI, catch_unwind)"]
+        PhpFallback["Pure PHP Fallback + NativeFallbackTriggered"]
+        Detector -->|"Loaded & ABI Match"| RustExt
+        Detector -->|"Missing & auto mode"| PhpFallback
+    end
+
+    subgraph OutOfProcess["Path B: Out-of-Process Tokio Sidecar (NDJSON RPC v1)"]
+        SidecarMgr["SidecarManager (default + Named Connections)"]
+        Breaker["CircuitBreakerTransport + Persistent Socket"]
+        Daemon["Standalone Tokio Sidecar (laravel_rust_bridge_sidecar)"]
+        SidecarMgr --> Breaker
+        Breaker -->|"Unix 0600 or Loopback TCP"| Daemon
+    end
+
+    Bridge -->|"NativeModuleDefinition"| Detector
+    Bridge -->|"SidecarModuleDefinition"| SidecarMgr
+```
 
 ---
 
@@ -13,7 +44,25 @@ Use any Rust crate — including first-party **Laravel for Rust** (`laravel-rust
 This bridge supports **two** Rust execution models behind one unified Laravel API (`RustBridge`). Understanding the difference takes 30 seconds:
 
 - **Native Extension (`ext-php-rs`)** compiles to a `.so` / `.dylib` loaded **inside PHP** (like `ext-gd` or `ext-redis`). Calls pass raw bytes directly over C FFI (~55 µs overhead) with zero sockets or JSON encoding.
-- **Tokio Sidecar (`laravel_rust_bridge_sidecar`)** runs as a **separate long-lived Rust daemon** beside PHP-FPM / Horizon over a persistent Unix socket (`0600`) or loopback TCP (NDJSON RPC v1). One Tokio runtime stays warm across thousands of PHP requests.
+- **Tokio Sidecar (`laravel_rust_bridge_sidecar`)** runs as a **separate long-lived Rust daemon** beside PHP-FPM / Horizon over a persistent Unix socket (`0600`) or loopback TCP (NDJSON RPC v1). One Tokio runtime stays warm across thousands of PHP requests and works with **any PHP version (8.2–8.6) without recompiling**.
+
+```mermaid
+flowchart TD
+    Start["Which Rust Transport Fits Your Crate?"]
+    Q1{"Needs Tokio, async I/O, persistent pools, or laravel-rust?"}
+    Q2{"Passes multi-MB raw bytes or needs <0.5 ms call overhead?"}
+    Q3{"Need crash isolation or zero PHP-version ABI coupling?"}
+    Sidecar["Use Tokio Sidecar (laravel_rust_bridge_sidecar)"]
+    Native["Use Native Extension (ext-php-rs + optional PHP fallback)"]
+
+    Start --> Q1
+    Q1 -->|Yes| Sidecar
+    Q1 -->|No| Q2
+    Q2 -->|Yes| Native
+    Q2 -->|No| Q3
+    Q3 -->|Yes| Sidecar
+    Q3 -->|No| Native
+```
 
 | | Native Extension (`ext-php-rs`) | Tokio Sidecar (`SidecarModule`) |
 | --- | --- | --- |
@@ -32,7 +81,23 @@ This bridge supports **two** Rust execution models behind one unified Laravel AP
 2. Running **synchronous CPU work on bytes/strings** or need **sub-millisecond FFI latency**? → **`ext-php-rs`**.
 3. Need both? Combine them in the same Laravel controller or Horizon job — both inject as normal typed interfaces.
 
-Read the complete deep dive, decision tree, workload catalog, and pitfalls: **[`docs/ext-php-rs-vs-sidecar.md`](docs/ext-php-rs-vs-sidecar.md)**.
+Read the complete deep dive, sequence diagrams, workload catalog, and pitfalls: **[`docs/ext-php-rs-vs-sidecar.md`](docs/ext-php-rs-vs-sidecar.md)**.
+
+---
+
+## PHP & Laravel Compatibility
+
+The pure Composer package (`src/`) requires **PHP `^8.2`** and **Laravel `11 / 12 / 13`**.
+
+| PHP Version | `ZEND_MODULE_API` | Laravel Versions | Bridge Core (`src/`) | Tokio Sidecars | Native `ext-php-rs` (`0.16.5`) |
+| --- | --- | --- | --- | --- | --- |
+| **PHP 8.2** | `20220829` | Laravel 11, 12 | Supported | Supported (no rebuild) | Supported (compile with `php8.2-dev`) |
+| **PHP 8.3** | `20230831` | Laravel 11, 12 | Supported | Supported (no rebuild) | Supported (compile with `php8.3-dev`) |
+| **PHP 8.4** | `20240924` | Laravel 11, 12, 13 | Supported & tested | Supported & benchmarked | Supported, tested & benchmarked |
+| **PHP 8.5** | `20250925` | Laravel 12, 13 | Supported & lint-verified | Supported (no rebuild) | Supported (compile with `php8.5-dev`) |
+| **PHP 8.6** | `20260924` | Future / dev | Supported & lint-verified | Supported (no rebuild) | Supported (compile with `php8.6-dev`) |
+
+> **Why sidecars survive PHP upgrades untouched:** A Tokio sidecar communicates over NDJSON RPC v1 and never links against `libphp`. Upgrading PHP 8.2 → 8.4 → 8.5 requires zero sidecar changes. For `ext-php-rs` extensions, rebuild once per target PHP minor version with `PHP=/usr/bin/php8.X PHP_CONFIG=/usr/bin/php-config8.X cargo build --release`.
 
 ---
 
@@ -229,18 +294,19 @@ This repository ships a dedicated agent skill at **[`.claude/skills/laravel-rust
 
 ## Building the Reference Extensions (Separate from Composer)
 
-Composer installs PHP code only. Build the Rust workspace crates separately for your target host (Linux PHP 8.4 is the primary target; macOS development is verified):
+Composer installs PHP code only. Build the Rust workspace crates separately for your target host and PHP version (PHP `8.2`, `8.3`, `8.4`, `8.5`, or `8.6` on Linux or macOS):
 
 ```bash
-# Linux (PHP 8.4)
-PHP=/usr/bin/php8.4 \
-PHP_CONFIG=/usr/bin/php-config8.4 \
+# Linux — set PHP_VER to 8.2, 8.3, 8.4, or 8.5
+PHP_VER=8.4
+PHP="/usr/bin/php${PHP_VER}" \
+PHP_CONFIG="/usr/bin/php-config${PHP_VER}" \
 cargo build --release \
   -p laravel-rust-image-variants-ext \
   -p laravel-rust-http-sidecar \
   -p laravel-rust-async-fanout-sidecar
 
-# macOS (Homebrew PHP 8.4 + Xcode Command Line Tools)
+# macOS — Homebrew PHP (php@8.2, php@8.3, php@8.4, or php) + Xcode Command Line Tools
 PHP=/opt/homebrew/bin/php \
 PHP_CONFIG=/opt/homebrew/bin/php-config \
 LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib \

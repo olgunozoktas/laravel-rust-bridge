@@ -2,7 +2,7 @@
 
 > If any guide here disagrees with [AGENTS.md](../AGENTS.md), `AGENTS.md` is authoritative.
 
-Welcome to the documentation for **`olgunozoktas/laravel-rust-bridge`** — a pure Laravel 13 + PHP 8.4 bridge for connecting independent Rust native extensions (`ext-php-rs`) and long-lived Tokio sidecar daemons.
+Welcome to the documentation for **`olgunozoktas/laravel-rust-bridge`** — a pure Laravel `11 / 12 / 13` + PHP `8.2–8.6` bridge for connecting independent Rust native extensions (`ext-php-rs`) and long-lived Tokio sidecar daemons.
 
 ---
 
