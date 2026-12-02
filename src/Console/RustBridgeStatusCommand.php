@@ -18,6 +18,10 @@ final class RustBridgeStatusCommand extends Command
         $probe = ! (bool) $this->option('no-probe');
         $diag = $bridge->diagnostics(probeSidecar: $probe);
 
+        $this->components->twoColumnDetail(
+            'PHP runtime',
+            sprintf('%s (%s, %s %s)', PHP_VERSION, PHP_ZTS ? 'ZTS' : 'NTS', PHP_OS_FAMILY, php_uname('m')),
+        );
         $this->components->twoColumnDetail('Default native mode', $diag->configuredMode->value);
         $this->components->twoColumnDetail('Default sidecar endpoint', $diag->sidecarEndpoint);
         $this->components->twoColumnDetail('Default sidecar auth', $diag->sidecarAuthConfigured ? 'configured' : 'disabled');

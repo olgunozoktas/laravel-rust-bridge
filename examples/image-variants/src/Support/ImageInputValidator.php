@@ -12,11 +12,11 @@ use Olgun\RustBridge\Examples\ImageVariants\Exceptions\InvalidImageInputExceptio
  */
 final readonly class ImageInputValidator
 {
-    public const int DEFAULT_MAX_INPUT_BYTES = 33_554_432; // 32 MiB
+    public const DEFAULT_MAX_INPUT_BYTES = 33_554_432; // 32 MiB
 
-    public const int DEFAULT_MAX_SOURCE_PIXELS = 40_000_000; // 40 MP
+    public const DEFAULT_MAX_SOURCE_PIXELS = 40_000_000; // 40 MP
 
-    public const int DEFAULT_MAX_VARIANTS = 16;
+    public const DEFAULT_MAX_VARIANTS = 16;
 
     public function __construct(
         public int $maxInputBytes = self::DEFAULT_MAX_INPUT_BYTES,

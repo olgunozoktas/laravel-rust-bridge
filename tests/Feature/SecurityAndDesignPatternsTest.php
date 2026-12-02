@@ -227,6 +227,7 @@ it('dispatches NativeFallbackTriggered event once and supports overriding regist
 
 it('runs rust-bridge:status Artisan command cleanly', function (): void {
     $this->artisan('rust-bridge:status', ['--no-probe' => true])
+        ->expectsOutputToContain('PHP runtime')
         ->expectsOutputToContain('Default native mode')
         ->expectsOutputToContain('Registered Rust modules')
         ->expectsOutputToContain('image-variants')

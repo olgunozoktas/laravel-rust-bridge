@@ -1,4 +1,4 @@
-//! Thin `ext-php-rs` binding layer for PHP 8.4.
+//! Thin `ext-php-rs` binding layer (PHP 8.2–8.6 via `ext-php-rs 0.16.5`).
 //!
 //! All domain logic lives in separate pure-Rust crates (`bridge-image-variants`, etc.).
 //! This crate only marshals PHP arguments, calls the core crate, and maps results/errors back to PHP.

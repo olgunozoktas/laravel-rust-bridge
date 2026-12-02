@@ -1,6 +1,23 @@
 # Example Extension: `laravel-http` (First-Party `laravel-rust =0.1.4` Tokio Sidecar)
 
-This standalone example demonstrates how an independent **long-lived Tokio sidecar daemon** powered by official first-party **`laravel-rust = "=0.1.4"`** (`laravel-rust-client`) integrates with `olgunozoktas/laravel-rust-bridge` through `RustBridge::registerSidecarModule()`.
+This standalone example demonstrates how an independent **long-lived Tokio sidecar daemon** powered by official first-party **`laravel-rust = "=0.1.4"`** (`laravel-rust-client`) integrates with `olgunozoktas/laravel-rust-bridge` across any PHP `8.2–8.6` / Laravel `11–13` app through `RustBridge::registerSidecarModule()`.
+
+```mermaid
+sequenceDiagram
+    participant PHP as Laravel Service
+    participant Sock as SidecarTransport (Unix / TCP)
+    participant Daemon as laravel-rust-http-sidecar
+    participant Policy as OutboundHttpPolicy + SafeDnsResolver
+    participant APIs as Upstream Services
+
+    PHP->>Sock: sendBatch([req1, req2, req3], maxConcurrency)
+    Sock->>Daemon: NDJSON Frame + Auth Token
+    Daemon->>Policy: Validate schemes, headers, DNS IPs
+    Policy->>APIs: Concurrent pooled requests (laravel-rust 0.1.4)
+    APIs-->>Daemon: Parallel responses
+    Daemon-->>Sock: Typed HttpBatchResult JSON
+    Sock-->>PHP: HttpBatchResult DTO
+```
 
 ## Layout
 
@@ -25,7 +42,7 @@ export RUST_BRIDGE_SIDECAR_TOKEN="replace-with-high-entropy-secret"
   --allowed-hosts api.example.com
 ```
 
-## Register in Laravel 13
+## Register in Laravel (11 / 12 / 13)
 
 Register `Olgun\RustBridge\Examples\LaravelHttp\LaravelHttpServiceProvider::class` in `bootstrap/providers.php`, then inject `ConcurrentHttpClient`:
 

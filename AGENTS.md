@@ -4,6 +4,8 @@ One source per project. `CLAUDE.md` and `GEMINI.md` import this file. This file 
 
 ## Reference Documents
 
+- Documentation hub and reading order: [docs/README.md](docs/README.md)
+- Comparing `ext-php-rs` native extensions vs Tokio sidecar modules: [docs/ext-php-rs-vs-sidecar.md](docs/ext-php-rs-vs-sidecar.md)
 - Architecture, SOLID patterns, and security controls: [docs/architecture-and-security.md](docs/architecture-and-security.md)
 - Dual-transport and `laravel-rust` crate ADR: [docs/adr/0001-dual-transport-and-laravel-rust-integration.md](docs/adr/0001-dual-transport-and-laravel-rust-integration.md)
 - Building and installing the native extension and sidecar: [docs/building-the-extension.md](docs/building-the-extension.md)
@@ -12,6 +14,7 @@ One source per project. `CLAUDE.md` and `GEMINI.md` import this file. This file 
 - Sidecar NDJSON RPC Wire Protocol v1: [docs/protocol-v1.md](docs/protocol-v1.md)
 - Laravel Rust crate ecosystem audit: [docs/laravel-rust-ecosystem-audit.md](docs/laravel-rust-ecosystem-audit.md)
 - Benchmark methodology and measurements: [docs/benchmarks.md](docs/benchmarks.md)
+- Project extension-builder skill: [.claude/skills/laravel-rust-bridge/SKILL.md](.claude/skills/laravel-rust-bridge/SKILL.md)
 - Session context snapshots: `docs/context/` (read newest first; never overwrite older files)
 - Dated change notes: `docs/changes/` (record changes there, never in this file)
 
@@ -35,13 +38,13 @@ One source per project. `CLAUDE.md` and `GEMINI.md` import this file. This file 
 
 ### 3. Keep this public repository clean (2026-12-02)
 - Never commit `.env` files, hardcoded `base64:` `APP_KEY` values, secrets, logs, database dumps, or local machine paths.
-- Keep `example-app/.env.example` and `example-app/config/app.php` free of hardcoded `base64:` keys.
+- Keep `examples/laravel-app/.env.example` and `examples/laravel-app/config/app.php` free of hardcoded `base64:` keys.
 - Redact secrets as `[REDACTED]` in both Rust `fmt::Debug` and PHP `__debugInfo()`.
 
 ### 4. Commands in order
 - Build all reference Rust extensions and sidecars: `cargo build --release -p laravel-rust-image-variants-ext -p laravel-rust-http-sidecar -p laravel-rust-async-fanout-sidecar`
 - Format Rust workspace: `cargo fmt --all`
 - Lint PHP files: `php -l <file>`
-- Inspect runtime bridge status: `php example-app/artisan rust-bridge:status --no-probe`
+- Inspect runtime bridge status: `php examples/laravel-app/artisan rust-bridge:status --no-probe`
 - Run package tests (only when requested or at merge): `php -d extension=./target/release/liblaravel_rust_image_variants.dylib vendor/bin/pest <explicit test paths>`
 - Run Rust unit tests (only when requested or at merge): `cargo test --release -p <crate>`

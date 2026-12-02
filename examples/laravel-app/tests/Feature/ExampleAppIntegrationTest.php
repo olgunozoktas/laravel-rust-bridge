@@ -73,7 +73,7 @@ it('handles HTTP controller DI with native Rust extension when loaded', function
 
     $response->assertOk()
         ->assertJsonPath('backend', 'native')
-        ->assertJsonPath('extension_version', '0.2.0')
+        ->assertJsonPath('extension_version', '0.3.0')
         ->assertJsonPath('variants.768.height', 432)
         ->assertJsonPath('variants.960.height', 540)
         ->assertJsonPath('variants.1536.height', 864);
@@ -110,7 +110,7 @@ it('runs an existing-style Horizon job through Laravel DI', function (): void {
 });
 
 it('calls the first-party laravel-rust HTTP client end-to-end through a Laravel controller', function (): void {
-    $packageRoot = dirname(__DIR__, 3);
+    $packageRoot = dirname(__DIR__, 4);
     $sidecarBinary = $packageRoot.'/target/release/laravel-rust-http-sidecar';
     require_once $packageRoot.'/tests/Support/ProcessHelper.php';
 

@@ -6,6 +6,56 @@ This document describes the design patterns, performance architecture, and defen
 
 ## 1. Design Patterns
 
+```mermaid
+classDiagram
+    class BridgeManager {
+        +registerModule(RustModuleDefinition)
+        +registerNativeModule(NativeModuleDefinition)
+        +registerSidecarModule(SidecarModuleDefinition)
+        +registerSidecar(name, SidecarEndpointConfig)
+        +module(name) object
+        +sidecar(name) SidecarTransportInterface
+        +diagnostics(probeSidecar) BridgeDiagnostics
+    }
+
+    class RustModuleDefinition {
+        <<interface>>
+        +name() string
+        +transport() string
+        +contract() ?string
+        +resolve(Application, BridgeContext) object
+        +diagnose(Application, BridgeContext) ModuleDiagnostic
+    }
+
+    class NativeModuleDefinition
+    class SidecarModuleDefinition
+    class BridgeContext
+    class NativeExtensionRegistry
+    class SidecarManager
+
+    class SidecarTransportInterface {
+        <<interface>>
+        +call(module, action, payload) array
+        +disconnect() void
+    }
+
+    class SidecarTransport
+    class CircuitBreakerTransport
+
+    BridgeManager --> RustModuleDefinition : coordinates
+    BridgeManager --> BridgeContext : creates
+    BridgeManager --> NativeExtensionRegistry : delegates
+    BridgeManager --> SidecarManager : delegates
+    RustModuleDefinition <|.. NativeModuleDefinition
+    RustModuleDefinition <|.. SidecarModuleDefinition
+    BridgeContext --> NativeExtensionRegistry
+    BridgeContext --> SidecarManager
+    SidecarManager --> SidecarTransportInterface : builds & caches
+    SidecarTransportInterface <|.. SidecarTransport
+    SidecarTransportInterface <|.. CircuitBreakerTransport
+    CircuitBreakerTransport --> SidecarTransportInterface : decorates
+```
+
 Every abstraction exists to solve a concrete integration need across multiple Rust crates:
 
 | Pattern | Location | Purpose |
