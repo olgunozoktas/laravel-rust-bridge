@@ -76,7 +76,7 @@ it('rejects path traversal and invalid characters in GenerateScreenshotVariantsJ
 it('rejects non-http schemes and header CRLF injection in LaravelRustHttpClient', function (): void {
     $stubTransport = new class implements SidecarTransportInterface
     {
-        public function call(string $module, string $action, array $payload = []): array
+        public function call(string $module, string $action, array $payload = [], bool $idempotent = false): array
         {
             return [];
         }
@@ -106,7 +106,7 @@ it('opens CircuitBreakerTransport on transport failures without tripping on RPC 
             public int &$calls,
         ) {}
 
-        public function call(string $module, string $action, array $payload = []): array
+        public function call(string $module, string $action, array $payload = [], bool $idempotent = false): array
         {
             $this->calls++;
 
@@ -292,4 +292,85 @@ it('enforces constant-time sidecar auth token and SSRF private-network blocking 
     } finally {
         $sidecar->stop();
     }
+});
+
+it('never retries non-idempotent sidecar calls after a reused socket drops, but retries idempotent calls once', function (): void {
+    $root = dirname(__DIR__, 2);
+
+    // 1. Non-idempotent (default) call must NOT retry on dropped reused socket (prevents duplicate writes).
+    $mockA = ProcessHelper::startAndWaitReady([
+        PHP_BINARY,
+        $root.'/tests/Support/drop_after_first_sidecar.php',
+    ]);
+
+    try {
+        $transport = new SidecarTransport(endpoint: $mockA->readyEndpoint, persistent: true);
+
+        // Warm up persistent socket on connection #1.
+        $warmup = $transport->call('system', 'warmup', [], idempotent: true);
+        expect($warmup['conn'])->toBe(1);
+
+        // Next call reuses connection #1; server receives it and drops without replying.
+        // Because idempotent defaults to false, transport MUST throw without re-sending.
+        expect(fn () => $transport->call('orders', 'charge', ['amount' => 100]))
+            ->toThrow(SidecarTransportException::class, 'closed the connection before sending a response');
+
+        // Confirm on a fresh connection that the server received `charge` exactly ONCE (no duplicate write).
+        $audit = $transport->call('system', 'audit', [], idempotent: true);
+        expect($audit['counts']['charge'] ?? 0)->toBe(1);
+    } finally {
+        $mockA->stop();
+    }
+
+    // 2. Explicit idempotent call DOES reconnect and retry once cleanly after reused socket drops.
+    $mockB = ProcessHelper::startAndWaitReady([
+        PHP_BINARY,
+        $root.'/tests/Support/drop_after_first_sidecar.php',
+    ]);
+
+    try {
+        $transport = new SidecarTransport(endpoint: $mockB->readyEndpoint, persistent: true);
+        $warmup = $transport->call('system', 'warmup', [], idempotent: true);
+        expect($warmup['conn'])->toBe(1);
+
+        $retried = $transport->call('system', 'health', [], idempotent: true);
+        expect($retried['conn'])->toBe(2)
+            ->and($retried['counts']['health'] ?? 0)->toBe(2);
+    } finally {
+        $mockB->stop();
+    }
+});
+
+it('marks only read-only HTTP batches as idempotent in LaravelRustHttpClient', function (): void {
+    $recorded = [];
+    $spyTransport = new class($recorded) implements SidecarTransportInterface
+    {
+        /** @param list<bool> $recorded */
+        public function __construct(public array &$recorded) {}
+
+        public function call(string $module, string $action, array $payload = [], bool $idempotent = false): array
+        {
+            $this->recorded[] = $idempotent;
+
+            return ['responses' => [], 'total_duration_ms' => 1.0, 'crate_name' => 'laravel-rust', 'crate_version' => '0.1.4'];
+        }
+
+        public function disconnect(): void {}
+    };
+
+    $client = new LaravelRustHttpClient($spyTransport);
+
+    // Pure GET batch is safe/idempotent.
+    $client->sendBatch([
+        HttpBatchRequest::get('a', 'https://example.com/a'),
+        HttpBatchRequest::get('b', 'https://example.com/b'),
+    ]);
+
+    // Mixed batch containing POST is NOT idempotent.
+    $client->sendBatch([
+        HttpBatchRequest::get('a', 'https://example.com/a'),
+        HttpBatchRequest::postJson('write', 'https://example.com/orders', ['total' => 42]),
+    ]);
+
+    expect($recorded)->toBe([true, false]);
 });

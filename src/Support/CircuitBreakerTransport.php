@@ -28,7 +28,7 @@ final class CircuitBreakerTransport implements SidecarTransportInterface
         private readonly ?Closure $clock = null,
     ) {}
 
-    public function call(string $module, string $action, array $payload = []): array
+    public function call(string $module, string $action, array $payload = [], bool $idempotent = false): array
     {
         $now = $this->now();
 
@@ -39,7 +39,7 @@ final class CircuitBreakerTransport implements SidecarTransportInterface
         }
 
         try {
-            $result = $this->inner->call($module, $action, $payload);
+            $result = $this->inner->call($module, $action, $payload, $idempotent);
             $this->reset();
 
             return $result;

@@ -49,12 +49,15 @@ final class SidecarTransport implements SidecarTransportInterface
     /**
      * Sends one NDJSON RPC frame to the long-lived Rust sidecar and returns its decoded `result` payload.
      *
+     * Automatic retry on a dropped reused socket happens only when `$idempotent` is `true`,
+     * preventing duplicate side effects on write operations whose first attempt already executed.
+     *
      * @param  array<string, mixed>  $payload
      * @return array<string, mixed>
      *
      * @throws SidecarTransportException
      */
-    public function call(string $module, string $action, array $payload = []): array
+    public function call(string $module, string $action, array $payload = [], bool $idempotent = false): array
     {
         // Sequential per-connection ID avoids a CSPRNG syscall on every hot RPC call.
         $requestId = 'r'.(++$this->sequence);
@@ -82,8 +85,9 @@ final class SidecarTransport implements SidecarTransportInterface
         $reusedConnection = $this->stream !== null;
         $rawLine = $this->exchange($frame, $module, $action);
 
-        // If a reused persistent socket was recycled by the sidecar, reconnect once transparently.
-        if ($rawLine === null && $reusedConnection) {
+        // Only retry a dropped reused persistent socket when the caller marks the call idempotent.
+        // Retrying a write after a mid-flight disconnect can execute the mutation twice.
+        if ($rawLine === null && $reusedConnection && $idempotent) {
             $this->disconnect();
             $rawLine = $this->exchange($frame, $module, $action);
         }

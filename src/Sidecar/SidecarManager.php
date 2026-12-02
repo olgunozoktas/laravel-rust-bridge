@@ -91,7 +91,7 @@ final class SidecarManager
 
             if ($probeLive) {
                 try {
-                    $health = $this->connection($name)->call('system', 'health');
+                    $health = $this->connection($name)->call('system', 'health', [], idempotent: true);
                 } catch (Throwable $exception) {
                     $error = $exception->getMessage();
                 }
