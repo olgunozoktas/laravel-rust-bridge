@@ -1,10 +1,96 @@
 # <img src="assets/logos/laravel-rust-bridge.svg" width="36" height="36" alt="Laravel Rust Bridge" /> Laravel Rust Bridge
 
+[![CI](https://github.com/olgunozoktas/laravel-rust-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/olgunozoktas/laravel-rust-bridge/actions/workflows/ci.yml)
+[![Release Binaries](https://github.com/olgunozoktas/laravel-rust-bridge/actions/workflows/release-binaries.yml/badge.svg)](https://github.com/olgunozoktas/laravel-rust-bridge/actions/workflows/release-binaries.yml)
+[![Packagist Version](https://img.shields.io/packagist/v/olgunozoktas/laravel-rust-bridge.svg)](https://packagist.org/packages/olgunozoktas/laravel-rust-bridge)
+[![PHP 8.2–8.6](https://img.shields.io/badge/PHP-8.2%E2%80%938.6-777BB4.svg)](#php--laravel-compatibility)
+[![Laravel 11 / 12 / 13](https://img.shields.io/badge/Laravel-11%20%7C%2012%20%7C%2013-FF2D20.svg)](#php--laravel-compatibility)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 Use any Rust crate — including first-party **Laravel for Rust** (`laravel-rust`) crates — inside **Laravel 11 / 12 / 13** and **PHP 8.2 / 8.3 / 8.4 / 8.5 / 8.6** applications through typed PHP interfaces and Laravel dependency injection.
 
 `src/` contains **only the pure bridge core** (no image, HTTP, or domain logic). Every Rust feature plugs in as an independent native extension or Tokio sidecar — including the standalone examples in [`examples/`](examples/).
 
-[Quick Start](#quick-start) · [`ext-php-rs` vs Tokio Sidecar](#ext-php-rs-vs-tokio-sidecar) · [PHP & Laravel Compatibility](#php--laravel-compatibility) · [Examples](#standalone-examples-examples) · [Build Your Own Extension](#build-your-own-rust-extension-no-fork-needed) · [Benchmarks](#benchmarks) · [Website](https://olgunozoktas.github.io/laravel-rust-bridge/) · [Documentation](docs/README.md)
+[Install](#install-via-composer) · [Requirements](#requirements) · [Prebuilt Downloads](#download-prebuilt-binaries-linux-macos-windows) · [`ext-php-rs` vs Tokio Sidecar](#ext-php-rs-vs-tokio-sidecar) · [Examples](#standalone-examples-examples) · [Benchmarks](#benchmarks) · [Website](https://olgunozoktas.github.io/laravel-rust-bridge/) · [Documentation](docs/README.md)
+
+---
+
+## Install via Composer
+
+```bash
+composer require olgunozoktas/laravel-rust-bridge
+php artisan vendor:publish --tag=rust-bridge-config
+php artisan rust-bridge:status --no-probe
+```
+
+`RustBridgeServiceProvider` and the `RustBridge` facade auto-register via Composer package discovery.
+
+---
+
+## Requirements
+
+You do **not** need Rust installed on your machine if you download prebuilt binaries from [GitHub Releases](https://github.com/olgunozoktas/laravel-rust-bridge/releases/latest).
+
+| Use Case | Required on Your Machine |
+| --- | --- |
+| **PHP Bridge + Prebuilt Binaries** *(no compiling)* | **PHP `8.2–8.6`** (`ext-json`), **Composer `2.x`**, **Laravel `11 / 12 / 13`**. Optional: `ext-gd` (with WebP) only if you want the pure-PHP fallback in `examples/image-variants`. |
+| **Compile Tokio Sidecars from Source** *(Linux, macOS, Windows)* | **Rust `1.99+`** (`rustup` / `cargo`, Rust 2024 edition). Zero PHP headers and zero `libclang` needed. |
+| **Compile Native `ext-php-rs` Extensions (`.so` / `.dylib` / `.dll`) from Source** | **Linux:** Rust `1.99+`, `php8.x-dev` (`php-config`), `clang`, `libclang-dev`, `pkg-config`.<br>**macOS:** Rust `1.99+`, Homebrew `php` (`php-config`), Xcode Command Line Tools (`libclang`).<br>**Windows:** Rust `nightly` (for `abi_vectorcall`) + `rust-lld` linker, LLVM (`libclang.dll`), PHP `8.2–8.4` NTS (`ext-php-rs` downloads the matching PHP DevelPack automatically). |
+
+---
+
+## Download Prebuilt Binaries (Linux, macOS, Windows)
+
+Every tagged release (`v*`) builds, smoke-tests, checksums (`SHA256SUMS.txt`), and attaches ready-to-run binaries to **[GitHub Releases](https://github.com/olgunozoktas/laravel-rust-bridge/releases/latest)** via [`.github/workflows/release-binaries.yml`](.github/workflows/release-binaries.yml):
+
+| Platform | Tokio Sidecars *(any PHP 8.2–8.6)* | Native `ext-php-rs` Extension (`examples/image-variants`) |
+| --- | --- | --- |
+| **Linux `x86_64`** | `laravel-rust-http-sidecar-linux-x86_64`<br>`laravel-rust-async-fanout-sidecar-linux-x86_64` | `liblaravel_rust_image_variants-linux-x86_64-php8.{2,3,4,5}-nts.so` |
+| **Linux `arm64`** | `laravel-rust-http-sidecar-linux-arm64`<br>`laravel-rust-async-fanout-sidecar-linux-arm64` | `liblaravel_rust_image_variants-linux-arm64-php8.{2,3,4,5}-nts.so` |
+| **macOS Apple Silicon (`arm64`)** | `laravel-rust-http-sidecar-macos-arm64`<br>`laravel-rust-async-fanout-sidecar-macos-arm64` | `liblaravel_rust_image_variants-macos-arm64-php8.{2,3,4,5}-nts.dylib` |
+| **macOS Intel (`x86_64`)** | `laravel-rust-http-sidecar-macos-x86_64`<br>`laravel-rust-async-fanout-sidecar-macos-x86_64` | `liblaravel_rust_image_variants-macos-x86_64-php8.{2,3,4,5}-nts.dylib` |
+| **Windows `x86_64` (NTS)** | `laravel-rust-http-sidecar-windows-x86_64.exe`<br>`laravel-rust-async-fanout-sidecar-windows-x86_64.exe` | `laravel_rust_image_variants-windows-x86_64-php8.{2,3,4}-nts.dll` |
+
+Verify checksums and load a downloaded binary immediately:
+
+```bash
+# Verify SHA-256 checksum
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# Load native extension for a single PHP command (or add `extension=/path/to/lib...` to php.ini)
+php -d extension=/absolute/path/to/liblaravel_rust_image_variants-linux-x86_64-php8.4-nts.so artisan rust-bridge:status --no-probe
+
+# Or run a prebuilt Tokio sidecar (no php.ini change needed)
+chmod +x laravel-rust-http-sidecar-linux-x86_64
+./laravel-rust-http-sidecar-linux-x86_64 --listen tcp://127.0.0.1:7878
+```
+
+---
+
+## 30-Second Laravel Example (Horizon WebP Job + Safe PHP Fallback)
+
+Adopt Rust one job at a time behind a normal PHP interface. If the native `.so` / `.dylib` / `.dll` is loaded, Rust runs in-process at `~55 µs` FFI overhead; if disabled or absent in `auto` mode, Laravel falls back transparently to pure PHP GD:
+
+```php
+use Olgun\RustBridge\Examples\ImageVariants\Contracts\ImageVariantGenerator;
+
+final class ScreenshotController
+{
+    public function store(Request $request, ImageVariantGenerator $variants)
+    {
+        $batch = $variants->generateWebpVariants(
+            imageBytes: (string) $request->getContent(),
+            widths: [768, 960, 1536],
+            quality: 80,
+        );
+
+        return response()->json([
+            'backend' => $batch->backend, // "native" (Rust) or "php-gd" (fallback)
+            'sizes' => array_map(fn ($v) => [$v->width, $v->height, $v->sizeBytes], $batch->variants),
+        ]);
+    }
+}
+```
 
 ---
 
@@ -97,27 +183,7 @@ The pure Composer package (`src/`) requires **PHP `^8.2`** and **Laravel `11 / 1
 | **PHP 8.5** | `20250925` | Laravel 12, 13 | Supported & lint-verified | Supported (no rebuild) | Supported (compile with `php8.5-dev`) |
 | **PHP 8.6** | `20260924` | Future / dev | Supported & lint-verified | Supported (no rebuild) | Supported (compile with `php8.6-dev`) |
 
-> **Why sidecars survive PHP upgrades untouched:** A Tokio sidecar communicates over NDJSON RPC v1 and never links against `libphp`. Upgrading PHP 8.2 → 8.4 → 8.5 requires zero sidecar changes. For `ext-php-rs` extensions, rebuild once per target PHP minor version with `PHP=/usr/bin/php8.X PHP_CONFIG=/usr/bin/php-config8.X cargo build --release`.
-
----
-
-## Quick Start
-
-### 1. Install the Pure Bridge Package
-
-```bash
-composer require olgunozoktas/laravel-rust-bridge
-php artisan vendor:publish --tag=rust-bridge-config
-```
-
-`RustBridgeServiceProvider` and the `RustBridge` facade auto-register via Composer package discovery.
-
-### 2. Inspect Active Modules & Sidecars
-
-```bash
-php artisan rust-bridge:status
-php artisan rust-bridge:status --no-probe
-```
+> **Why sidecars survive PHP upgrades untouched:** A Tokio sidecar communicates over NDJSON RPC v1 and never links against `libphp`. Upgrading PHP 8.2 → 8.4 → 8.5 requires zero sidecar changes. For `ext-php-rs` extensions, download the matching release binary or rebuild once per target PHP minor version with `PHP=/usr/bin/php8.X PHP_CONFIG=/usr/bin/php-config8.X cargo build --release`.
 
 ---
 
@@ -140,33 +206,9 @@ laravel-rust-bridge/
     └── laravel-app/            # Complete Laravel 13 app integrating all three examples
 ```
 
-### Example 1: Native `ext-php-rs` in a Controller & Horizon Job (`examples/image-variants`)
+### Example 1: Horizon Job & Native `ext-php-rs` (`examples/image-variants`)
 
-Decodes a screenshot once in Rust and returns `[768, 960, 1536]` WebP variants in a single call, falling back transparently to PHP GD in `auto` mode if the extension is not installed:
-
-```php
-use Illuminate\Http\Request;
-use Olgun\RustBridge\Examples\ImageVariants\Contracts\ImageVariantGenerator;
-
-final class ScreenshotController
-{
-    public function store(Request $request, ImageVariantGenerator $variants)
-    {
-        $batch = $variants->generateWebpVariants(
-            imageBytes: (string) $request->getContent(),
-            widths: [768, 960, 1536],
-            quality: 80,
-        );
-
-        return response()->json([
-            'backend' => $batch->backend, // "native" or "php-gd"
-            'sizes' => array_map(fn ($v) => [$v->width, $v->height, $v->sizeBytes], $batch->variants),
-        ]);
-    }
-}
-```
-
-Horizon job example ([`examples/image-variants/src/Jobs/GenerateScreenshotVariantsJob.php`](examples/image-variants/src/Jobs/GenerateScreenshotVariantsJob.php)):
+Run the same typed `ImageVariantGenerator` contract inside a queued Laravel Horizon job ([`examples/image-variants/src/Jobs/GenerateScreenshotVariantsJob.php`](examples/image-variants/src/Jobs/GenerateScreenshotVariantsJob.php)):
 
 ```php
 use Olgun\RustBridge\Examples\ImageVariants\Jobs\GenerateScreenshotVariantsJob;

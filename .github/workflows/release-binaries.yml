@@ -1,0 +1,318 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing Git tag to attach built binaries to (leave empty for workflow artifacts only)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build-sidecars:
+    name: Sidecars (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            ext: ''
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            ext: ''
+          - target: macos-arm64
+            os: macos-15
+            ext: ''
+          - target: macos-x86_64
+            os: macos-15-intel
+            ext: ''
+          - target: windows-x86_64
+            os: windows-latest
+            ext: '.exe'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: sidecars-${{ matrix.target }}
+
+      - name: Build release sidecar binaries
+        run: cargo build --release -p laravel-rust-http-sidecar -p laravel-rust-async-fanout-sidecar
+
+      - name: Smoke-test and package sidecars (Unix)
+        if: runner.os != 'Windows'
+        env:
+          TARGET_ID: ${{ matrix.target }}
+        run: |
+          mkdir -p dist
+          ./target/release/laravel-rust-http-sidecar --help >/dev/null
+          ./target/release/laravel-rust-async-fanout-sidecar --help >/dev/null
+          cp ./target/release/laravel-rust-http-sidecar "dist/laravel-rust-http-sidecar-${TARGET_ID}"
+          cp ./target/release/laravel-rust-async-fanout-sidecar "dist/laravel-rust-async-fanout-sidecar-${TARGET_ID}"
+          chmod +x dist/*
+          ls -lh dist/
+
+      - name: Smoke-test and package sidecars (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET_ID: ${{ matrix.target }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          .\target\release\laravel-rust-http-sidecar.exe --help | Out-Null
+          .\target\release\laravel-rust-async-fanout-sidecar.exe --help | Out-Null
+          Copy-Item .\target\release\laravel-rust-http-sidecar.exe "dist\laravel-rust-http-sidecar-$env:TARGET_ID.exe"
+          Copy-Item .\target\release\laravel-rust-async-fanout-sidecar.exe "dist\laravel-rust-async-fanout-sidecar-$env:TARGET_ID.exe"
+          Get-ChildItem dist\
+
+      - name: Upload sidecar binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidecars-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  build-native-extension:
+    name: Native ext-php-rs (${{ matrix.target }}, PHP ${{ matrix.php }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86_64 (.so)
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            php: '8.2'
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            php: '8.3'
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            php: '8.4'
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            php: '8.5'
+          # Linux arm64 (.so)
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            php: '8.2'
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            php: '8.3'
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            php: '8.4'
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            php: '8.5'
+          # macOS Apple Silicon arm64 (.dylib)
+          - target: macos-arm64
+            os: macos-15
+            php: '8.2'
+          - target: macos-arm64
+            os: macos-15
+            php: '8.3'
+          - target: macos-arm64
+            os: macos-15
+            php: '8.4'
+          - target: macos-arm64
+            os: macos-15
+            php: '8.5'
+          # macOS Intel x86_64 (.dylib)
+          - target: macos-x86_64
+            os: macos-15-intel
+            php: '8.2'
+          - target: macos-x86_64
+            os: macos-15-intel
+            php: '8.3'
+          - target: macos-x86_64
+            os: macos-15-intel
+            php: '8.4'
+          - target: macos-x86_64
+            os: macos-15-intel
+            php: '8.5'
+          # Windows x86_64 NTS (.dll — requires Rust nightly for abi_vectorcall)
+          - target: windows-x86_64
+            os: windows-latest
+            php: '8.2'
+          - target: windows-x86_64
+            os: windows-latest
+            php: '8.3'
+          - target: windows-x86_64
+            os: windows-latest
+            php: '8.4'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up PHP ${{ matrix.php }}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: json
+          coverage: none
+
+      - name: Set up Rust stable toolchain (Linux / macOS)
+        if: runner.os != 'Windows'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Rust nightly toolchain (Windows abi_vectorcall)
+        if: runner.os == 'Windows'
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ext-${{ matrix.target }}-php${{ matrix.php }}
+
+      - name: Prepare Linux PHP headers and libclang
+        if: runner.os == 'Linux'
+        env:
+          PHP_MINOR: ${{ matrix.php }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev clang pkg-config
+          if ! command -v php-config >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends "php${PHP_MINOR}-dev"
+          fi
+          echo "PHP=$(command -v php)" >> "$GITHUB_ENV"
+          echo "PHP_CONFIG=$(command -v php-config)" >> "$GITHUB_ENV"
+          php -v
+          php-config --version
+
+      - name: Prepare macOS PHP paths and libclang
+        if: runner.os == 'macOS'
+        run: |
+          DEV_DIR="$(xcode-select -p)"
+          for candidate in \
+            "${DEV_DIR}/Toolchains/XcodeDefault.xctoolchain/usr/lib" \
+            "${DEV_DIR}/usr/lib" \
+            "/Library/Developer/CommandLineTools/usr/lib"; do
+            if [ -f "${candidate}/libclang.dylib" ]; then
+              echo "LIBCLANG_PATH=${candidate}" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+          echo "PHP=$(command -v php)" >> "$GITHUB_ENV"
+          echo "PHP_CONFIG=$(command -v php-config)" >> "$GITHUB_ENV"
+          php -v
+          php-config --version
+
+      - name: Prepare Windows LLVM libclang and rust-lld linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path "$llvmBin\libclang.dll")) {
+            choco install -y llvm
+          }
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PHP=$((Get-Command php).Source)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          php -v
+
+      - name: Build native ext-php-rs extension
+        run: cargo build --release -p laravel-rust-image-variants-ext
+
+      - name: Smoke-test and package Linux .so
+        if: runner.os == 'Linux'
+        env:
+          TARGET_ID: ${{ matrix.target }}
+          PHP_MINOR: ${{ matrix.php }}
+        run: |
+          mkdir -p dist
+          OUT="dist/liblaravel_rust_image_variants-${TARGET_ID}-php${PHP_MINOR}-nts.so"
+          cp ./target/release/liblaravel_rust_image_variants.so "$OUT"
+          php -d "extension=$(pwd)/$OUT" -r 'echo laravel_rust_image_variants_version(), " ABI=", laravel_rust_image_variants_abi_version(), PHP_EOL;'
+          ls -lh "$OUT"
+
+      - name: Smoke-test and package macOS .dylib
+        if: runner.os == 'macOS'
+        env:
+          TARGET_ID: ${{ matrix.target }}
+          PHP_MINOR: ${{ matrix.php }}
+        run: |
+          mkdir -p dist
+          OUT="dist/liblaravel_rust_image_variants-${TARGET_ID}-php${PHP_MINOR}-nts.dylib"
+          cp ./target/release/liblaravel_rust_image_variants.dylib "$OUT"
+          php -d "extension=$(pwd)/$OUT" -r 'echo laravel_rust_image_variants_version(), " ABI=", laravel_rust_image_variants_abi_version(), PHP_EOL;'
+          ls -lh "$OUT"
+
+      - name: Smoke-test and package Windows .dll
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET_ID: ${{ matrix.target }}
+          PHP_MINOR: ${{ matrix.php }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $out = "dist\laravel_rust_image_variants-$env:TARGET_ID-php$env:PHP_MINOR-nts.dll"
+          Copy-Item .\target\release\laravel_rust_image_variants.dll $out
+          $abs = (Resolve-Path $out).Path
+          php -d "extension=$abs" -r "echo laravel_rust_image_variants_version(), ' ABI=', laravel_rust_image_variants_abi_version(), PHP_EOL;"
+          Get-Item $out
+
+      - name: Upload native extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ext-${{ matrix.target }}-php${{ matrix.php }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Checksums & Publish GitHub Release Assets
+    needs: [build-sidecars, build-native-extension]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * | tee SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload combined bundle as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: laravel-rust-bridge-release-bundle
+          path: release-assets/*
+          retention-days: 30
+
+      - name: Attach assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TAG" --generate-notes
+          fi

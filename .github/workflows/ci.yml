@@ -1,0 +1,151 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  php-matrix:
+    name: PHP ${{ matrix.php }} (Package Tests)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.2', '8.3', '8.4', '8.5']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up PHP ${{ matrix.php }}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: gd, json
+          coverage: none
+
+      - name: Validate composer.json
+        run: composer validate --strict
+
+      - name: Install Composer dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Lint PHP files
+        run: find src config examples tests -maxdepth 4 -name '*.php' -not -path '*/vendor/*' -print0 | xargs -0 -n1 php -l
+
+      - name: Run Pest package test suite
+        env:
+          NO_PROXY: 127.0.0.1,localhost
+          no_proxy: 127.0.0.1,localhost
+        run: vendor/bin/pest
+
+  rust-cross-platform:
+    name: Rust Build & Unit Tests (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x86_64
+            os: ubuntu-24.04
+          - label: macOS arm64
+            os: macos-15
+          - label: Windows x86_64
+            os: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo fmt --all --check
+
+      - name: Build sidecar binaries
+        run: cargo build --release -p laravel-rust-http-sidecar -p laravel-rust-async-fanout-sidecar
+
+      - name: Run Rust core and sidecar unit tests
+        env:
+          NO_PROXY: 127.0.0.1,localhost
+          no_proxy: 127.0.0.1,localhost
+        run: cargo test --release -p laravel-rust-bridge-sidecar -p bridge-image-variants -p bridge-async-fanout -p bridge-laravel-http
+
+  native-extension-and-integration:
+    name: Full Integration (PHP 8.4 + ext-php-rs + Sidecars + Laravel App)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: gd, json
+          coverage: none
+
+      - name: Install native build headers (php8.4-dev + libclang)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev clang pkg-config
+          if ! command -v php-config >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends php8.4-dev
+          fi
+          echo "PHP=$(command -v php)" >> "$GITHUB_ENV"
+          echo "PHP_CONFIG=$(command -v php-config)" >> "$GITHUB_ENV"
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build native ext-php-rs extension and sidecars
+        run: cargo build --release -p laravel-rust-image-variants-ext -p laravel-rust-http-sidecar -p laravel-rust-async-fanout-sidecar
+
+      - name: Smoke-test native .so extension in PHP 8.4
+        run: php -d extension=./target/release/liblaravel_rust_image_variants.so -r 'echo laravel_rust_image_variants_version(), " ABI=", laravel_rust_image_variants_abi_version(), PHP_EOL;'
+
+      - name: Install Composer dependencies (package and Laravel example app)
+        run: |
+          composer install --no-interaction --no-progress --prefer-dist
+          composer install --working-dir=examples/laravel-app --no-interaction --no-progress --prefer-dist
+
+      - name: Run Pest package tests WITH native extension
+        env:
+          NO_PROXY: 127.0.0.1,localhost
+          no_proxy: 127.0.0.1,localhost
+        run: php -d extension=./target/release/liblaravel_rust_image_variants.so vendor/bin/pest
+
+      - name: Run Pest package tests WITHOUT native extension (GD fallback)
+        env:
+          NO_PROXY: 127.0.0.1,localhost
+          no_proxy: 127.0.0.1,localhost
+        run: php vendor/bin/pest
+
+      - name: Run Laravel example app integration tests (with and without native extension)
+        env:
+          NO_PROXY: 127.0.0.1,localhost
+          no_proxy: 127.0.0.1,localhost
+        run: |
+          cd examples/laravel-app
+          php -d extension=../../target/release/liblaravel_rust_image_variants.so vendor/bin/pest
+          php vendor/bin/pest
