@@ -1,0 +1,15 @@
+/vendor/
+/target/
+/example-app/vendor/
+/example-app/storage/logs/*.log
+/example-app/storage/framework/cache/data/*
+/example-app/storage/framework/sessions/*
+/example-app/storage/framework/views/*.php
+/example-app/bootstrap/cache/*.php
+!/example-app/bootstrap/cache/.gitignore
+/benchmarks/output/
+.phpunit.result.cache
+.DS_Store
+.env
+.env.*
+!.env.example
