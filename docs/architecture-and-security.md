@@ -1,0 +1,84 @@
+# Architecture, Design Patterns, and Security
+
+This document describes the design patterns, performance architecture, and defense-in-depth security controls built into `olgunozoktas/laravel-rust-bridge`.
+
+---
+
+## 1. Design Patterns
+
+Every abstraction exists to solve a concrete integration need across multiple Rust crates:
+
+| Pattern | Location | Purpose |
+| --- | --- | --- |
+| **Ports & Adapters (Dependency Inversion)** | `src/Contracts/ImageVariantGenerator.php`, `ConcurrentHttpClient.php`, `ConcurrentTaskRunner.php`, `SidecarTransportInterface.php` | Laravel controllers and Horizon jobs depend only on typed interfaces; transport and FFI details stay isolated behind adapters. |
+| **Strategy** | `NativeImageVariantGenerator` vs `GdImageVariantGenerator` | Interchangeable runtime implementations selected by `BackendMode` (`auto`, `native`, `php`) with identical dimensions and comparable quality settings. |
+| **Laravel Manager + Facade** | `src/BridgeManager.php`, `src/Facades/RustBridge.php` | Central resolution for `images(?string $driver)`, `http()`, `tasks()`, `diagnostics()`, and custom driver registration via `extendImageDriver()`. |
+| **Plugin Registry (Command/Handler)** | `rust/sidecar/src/module.rs`, `rust/sidecar/src/protocol.rs`, `rust/sidecar/src/modules/*.rs` | Dynamic `BTreeMap<&'static str, Arc<dyn SidecarModule>>`. `system.health` derives its module and action inventory directly from the registry. |
+| **Decorator (Circuit Breaker)** | `src/Support/CircuitBreakerTransport.php` | Wraps `SidecarTransportInterface` to fail fast during sidecar outages without tripping on application-level RPC errors (`INVALID_INPUT`, `UNAUTHORIZED`). |
+| **Observer (Domain Event)** | `src/Events/NativeFallbackTriggered.php` | Dispatched once per process when `auto` mode degrades to PHP GD so monitoring alerts on missing or ABI-mismatched extensions. |
+| **Single-Responsibility Validator** | `src/Support/ImageInputValidator.php`, `rust/core/image-variants/src/limits.rs` | Enforces identical size, width, quality, effort, and decompression-bomb limits across both PHP and Rust backends (forwarded from Laravel config into Rust). |
+| **Immutable Value Objects** | `src/Data/*` (`final readonly class`) | Type-safe DTOs across FFI and RPC boundaries with zero mutable shared state. |
+
+---
+
+## 2. Performance Architecture
+
+- **Single-pass zero-copy image decode (`rust/core/image-variants/src/lib.rs`):** Calls `ImageReader::into_decoder()` once to validate dimensions before pixel allocation, then moves decoded `Rgb8`/`Rgba8` ownership via `DynamicImage::into_rgb8()` / `into_rgba8()` with zero extra pixel copy.
+- **Persistent bounded worker pool (`rust/core/image-variants/src/pool.rs`) + reusable scratch buffers:** A lazily initialized 2-worker pool (`OnceLock`) pairs with the calling thread to run `[768, 960, 1536]` in parallel with zero per-call `pthread_create`/`pthread_join` overhead, warm `thread_local!` `fast_image_resize::Resizer` instances, and bounded `THREAD_SCRATCH` destination buffers (eliminating per-call multi-MiB `mmap` page faults).
+- **Zero-copy libwebp output writer (`vec_webp_writer`):** Custom `WebPWriterFunction` appends compressed WebP chunks directly into a pre-sized Rust `Vec<u8>`, eliminating `WebPMemoryWriter` C reallocations and a second `memcpy`.
+- **Direct YUV420 lossy import (`use_argb = 0`) + adaptive `thread_level`:** Avoids an extra ARGB copy/conversion pass and enables libwebp internal macroblock threading for large variants (`≥ 600,000` pixels such as `1536x864`) while avoiding pthread wake overhead on smaller thumbnails (`768x432`, `960x540`).
+- **Cached extension probe (`NativeExtensionDetector`):** Inspects `extension_loaded`, required symbols, and ABI version once per detector instance instead of six probes per call.
+- **Low-allocation RPC framing (`SidecarTransport` + `rust/sidecar/src/main.rs`):** Uses sequential per-connection frame IDs (avoiding per-call CSPRNG syscalls), 64 KiB socket read/chunk buffers in PHP and Rust, reusable per-connection serialization buffers (`write_buf`), and automatic buffer shrink-back after oversized frames.
+
+---
+
+## 3. Defense-in-Depth Security Controls
+
+### Image Decompression-Bomb, FFI Panic & Resource Limits
+
+- **Panic-safe FFI boundary (`rust/ext/src/lib.rs`):** Wraps `laravel_rust_bridge_generate_webp_variants` in `std::panic::catch_unwind` so an unexpected Rust panic converts into a PHP `PROCESSING_ERROR` exception and never unwinds across the Zend Engine C ABI.
+- **Consistent configurable limits across Rust & PHP (`ImageLimits`, `ImageInputValidator`):** Enforces max input bytes (`32 MiB`), max variant count (`16`), max source dimensions (`16,384 × 16,384`), and max source pixels (`40 MP`) **before** allocating pixel buffers. Custom limits set in `config/rust_bridge.php` are forwarded directly to the Rust extension via its optional 5th parameter without redundant header parsing in PHP.
+- **Job Path Safety (`GenerateScreenshotVariantsJob`):** Rejects NUL bytes, backslashes, and parent-directory traversal (`..`) segments in `sourcePath` and `outputDirectory`.
+
+### Outbound HTTP Anti-DNS-Rebinding SSRF & Header-Injection Guards (`OutboundHttpPolicy`, `SafeDnsResolver`)
+
+- **Always enforced (PHP + Rust):**
+  - Scheme allowlist (`http` and `https` only; blocks `file://`, `gopher://`, `ftp://`, etc.).
+  - Header CR/LF/NUL injection rejection.
+  - Batch size cap (`1,024`), request body cap (`4 MiB`), and response body cap (`8 MiB` default, `--max-response-bytes`).
+  - Automatic URL credential redaction (`user:pass@` stripped before returning URLs in responses or errors).
+- **Production SSRF & DNS-rebinding protection (`--block-private-networks`, `--allowed-hosts`):**
+  - Installs `SafeDnsResolver` (`rust/core/laravel-http/src/dns.rs`, implementing `reqwest::dns::Resolve`) directly on `laravel-rust-client`'s HTTP connector. Every hostname resolves **once** and every returned IP is verified against `is_blocked_ip()` (IPv4/IPv6 loopback, RFC1918 private networks, link-local / cloud metadata `169.254.0.0/16`, CGNAT `100.64.0.0/10`, ULA `fc00::/7`, and IPv4-mapped private IPv6 `::ffff:127.0.0.1`) before TCP connect — eliminating DNS-rebinding TOCTOU and avoiding duplicate DNS lookups.
+  - Rejects literal blocked IP addresses synchronously before touching the connector.
+  - Disables HTTP auto-redirects at the `reqwest` transport layer whenever `block_private_networks` or `allowed_hosts` is active so an external host cannot redirect to an internal IP.
+
+### Sidecar Authentication, Network Bind & DoS Hardening
+
+- **Constant-time shared-secret auth (`rust/sidecar/src/auth.rs`):** Pass `--auth-token-env RUST_BRIDGE_SIDECAR_TOKEN` to the sidecar (keeping secrets out of process argument lists) and set `RUST_BRIDGE_SIDECAR_TOKEN` in Laravel. Tokens are compared with a `std::hint::black_box` constant-time XOR loop.
+- **Per-connection auth failure cutoff:** Closes a client connection after `3` consecutive `UNAUTHORIZED` responses to deter token brute-force over persistent sockets.
+- **Fail-closed non-loopback TCP bind guard:** Refuses to bind non-loopback TCP interfaces (such as `0.0.0.0:7878`) without `--auth-token-env` unless `--allow-unauthenticated-network` is explicitly passed.
+- **Secret redaction in debug output:** Custom `fmt::Debug` on Rust `AuthGuard` and `Config`, plus `__debugInfo()` on PHP `SidecarTransport`, replace raw tokens with `[REDACTED]` so logs, `dd()`, and error trackers never expose secrets.
+- **Bounded frame allocation:** Incoming NDJSON lines use `AsyncReadExt::take(MAX_LINE_BYTES + 1)` so a client cannot force unbounded heap allocation by omitting `\n`.
+- **Connection semaphore & idle timeout:** `--max-connections` (default `256`) bounds simultaneous clients via `tokio::sync::Semaphore`; `--idle-timeout-ms` (default `60000`) closes idle sockets.
+- **Atomic `0600` Unix socket creation:** Sets `umask(0o177)` around `UnixListener::bind()` (closing the `bind` → `chmod` race window), enforces `0600` permissions, and unlinks the owned socket cleanly on graceful shutdown.
+
+### Hardened Production Sidecar Command
+
+```bash
+export RUST_BRIDGE_SIDECAR_TOKEN="<high-entropy-secret>"
+
+./target/release/laravel-rust-bridge-sidecar \
+  --listen unix:///run/laravel-rust-bridge/sidecar.sock \
+  --auth-token-env RUST_BRIDGE_SIDECAR_TOKEN \
+  --block-private-networks \
+  --allowed-hosts api.stripe.com,api.github.com \
+  --max-response-bytes 4194304 \
+  --max-connections 256 \
+  --idle-timeout-ms 60000
+```
+
+Verify active settings from Laravel at any time:
+
+```bash
+php artisan rust-bridge:status
+```

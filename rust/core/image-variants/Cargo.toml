@@ -1,0 +1,16 @@
+[package]
+name = "bridge-image-variants"
+description = "Pure Rust single-decode WebP variant generator separated from PHP FFI bindings."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+fast_image_resize.workspace = true
+image.workspace = true
+libwebp-sys.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+libwebp-sys = { version = "0.9.6", features = ["sse41"] }

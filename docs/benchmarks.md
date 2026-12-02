@@ -1,0 +1,106 @@
+# Benchmarks: Image Variants, 100,000 Concurrent Tasks, and Concurrent HTTP
+
+All measurements below ran uncontended on macOS (`Darwin arm64`), PHP `8.4.24` (NTS, GD `2.3.3` with `libwebp`), and Rust `1.99.1` (`--release`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`).
+
+---
+
+## 1. Three-Tier WebP Variant Benchmark (`ImageVariantGenerator`)
+
+- **Fixture:** Deterministic `1920x1080` RGB PNG screenshot (`benchmarks/fixtures/screenshot-1920x1080.png`, `216,452` bytes)
+- **Target widths:** `[768, 960, 1536]` → `768x432`, `960x540`, `1536x864` (verified identical across all three tiers)
+- **Sample size:** `30` measured iterations after `5` warmup iterations
+
+### Optimizations Applied in `bridge-image-variants` & `laravel-rust-bridge-ext`
+
+1. **Single-pass decode with zero-copy pixel ownership:** Uses one `ImageReader::into_decoder()` to validate dimensions before decoding, then calls `DynamicImage::into_rgb8()` / `into_rgba8()` to move the decoded `Vec<u8>` directly without copying 6.2 MiB of pixels.
+2. **Direct YUV420 `libwebp-sys` import (`use_argb = 0`) + zero-copy `vec_webp_writer`:** Eliminates ARGB intermediate copies, C `WebPMemoryWriter` reallocations, and a second `memcpy` into Rust memory.
+3. **Adaptive `libwebp` multi-threading (`thread_level = 1` for ≥ 600k pixels):** Parallelizes macroblock encoding inside the critical-path `1536x864` variant while keeping smaller variants (`768x432`, `960x540`) free of pthread wake overhead.
+4. **Persistent bounded 2-worker pool (`pool.rs`) + reusable `thread_local!` `Resizer` and scratch buffer (`THREAD_SCRATCH`):** Eliminates per-call thread creation and multi-MiB resize buffer `mmap`/page faults while running `[768, 960, 1536]` concurrently.
+5. **Cached `NativeExtensionDetector::inspect()` & configurable `effort` (`0..=6`, default `4`):** Avoids redundant PHP FFI probes and exposes fast WebP presets such as `effort = 2` (which PHP's `imagewebp()` cannot configure).
+
+### Direct Rust Stage Breakdown (Single `1920×1080` Screenshot, Quality 80)
+
+| Stage | Rust `effort = 4` (ms) | Rust `effort = 2` (ms) |
+| --- | ---: | ---: |
+| PNG decode (once, zero-copy) | `4.42` | `4.38` |
+| Resize `768` + `960` + `1536` (sum) | `13.21` (`3.09` + `2.78` + `7.34`) | `13.32` (`3.13` + `2.72` + `7.47`) |
+| WebP encode `768` + `960` + `1536` (sum) | `77.26` (`12.65` + `18.58` + `46.03`) | `39.50` (`6.51` + `9.74` + `23.25`) |
+| Sequential sum (all 3 variants) | `94.89` | `57.21` |
+| **Parallel wall time (`PHP → ext-php-rs`)** | **`57.79`** | **`35.51`** |
+| **Total WebP bytes (`768` + `960` + `1536`)** | **`117,412 B`** (vs GD `117,002 B`, `+0.35%`) | **`124,080 B`** (vs GD `117,002 B`, `+6.05%`) |
+
+### Strict Parity Mode (`effort = 4`, `quality = 80`) — Measured 2026-12-02T19:45:43Z
+
+Command: `php benchmarks/run_all.php --iterations=30 --warmup=5 --effort=4 --profile --json-out=benchmarks/results-latest.json`
+
+| Tier | Mean wall (ms) | Median wall (ms) | p95 wall (ms) | Total 30x (ms) | CPU / iter (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pure PHP GD (`GdImageVariantGenerator`) | `131.205` | `130.574` | `137.186` | `3,936.18` | `130.767` |
+| **PHP → `ext-php-rs` (`effort = 4`)** | **`57.793`** | **`57.779`** | **`58.419`** | **`1,733.81`** | **`94.724`** |
+| Direct Rust core (`effort = 4`) | `58.018` | `57.841` | `59.172` | `1,742.57` | `95.354` |
+
+- **Application-level gain (PHP GD → PHP + `ext-php-rs`, identical `effort = 4`):** **`2.27x` mean wall speedup** (`73.412 ms` saved per call), **`2.35x` p95 wall speedup**, and **`1.38x` CPU speedup**.
+- **Integration overhead (PHP + `ext-php-rs` vs Direct Rust core):** **`-0.226 ms` (`-0.39%`)** mean wall delta, `-0.753 ms` p95 delta, and `-0.630 ms` CPU/iter delta — within run-to-run measurement noise (effectively zero FFI overhead).
+
+### Fast Horizon Preset (`effort = 2`, `quality = 80`) — Measured 2026-12-02T19:46:02Z
+
+Command: `php benchmarks/run_all.php --iterations=30 --warmup=5 --effort=2 --profile --json-out=benchmarks/results-effort2.json`
+
+| Tier | Mean wall (ms) | Median wall (ms) | p95 wall (ms) | Total 30x (ms) | CPU / iter (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pure PHP GD (`GdImageVariantGenerator`) | `146.227` | `133.219` | `290.091` | `4,386.84` | `136.822` |
+| **PHP → `ext-php-rs` (`effort = 2`)** | **`35.512`** | **`35.517`** | **`35.928`** | **`1,065.40`** | **`57.677`** |
+| Direct Rust core (`effort = 2`) | `35.458` | `35.386` | `36.297` | `1,064.82` | `57.731` |
+
+- **Application-level gain (PHP GD → PHP + `ext-php-rs`, `effort = 2`):** **`4.12x` mean wall speedup** (`110.715 ms` saved per call; `3.70x` even against GD's clean `131.205 ms` run), **`8.07x` p95 wall speedup** (`3.82x` against GD's `137.186 ms` p95), and **`2.37x` CPU speedup**, with `+6.05%` total WebP output size (`124,080 B` vs `117,002 B`).
+- **Integration overhead (PHP + `ext-php-rs` vs Direct Rust core):** **`+0.055 ms` (`+0.15%`, 55 microseconds)** mean wall delta, `-0.369 ms` p95 delta, and `-0.054 ms` CPU/iter delta.
+
+---
+
+## 2. Massive Async Fan-Out: 100,000 Concurrent 1-Second Jobs (`ConcurrentTaskRunner`)
+
+- **Measured on:** 2026-12-02T19:46:59Z
+- **Command:** `NO_PROXY=127.0.0.1,localhost php benchmarks/run_concurrency_bench.php --json-out=benchmarks/results-concurrency.json`
+- **Workload:** Every job waits `1,000 ms` (simulating a slow database query or upstream API call) and returns a checksum value.
+
+| Runner | Jobs | Wall (ms) | CPU (ms) | Peak Mem (MB) | Bytes / Job |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PHP sequential (measured 3-job sample) | `3` | `3,007.4` | `~0.5` | n/a | n/a |
+| PHP sequential (exact 100k calculation) | `100,000` | `100,000,000` (`27h 46m 40s`) | n/a | n/a | n/a |
+| PHP 8.4 Fibers (event loop) | `1,000` | `1,011.1` | `24.3` | `18.00` | `16,777` |
+| PHP 8.4 Fibers (event loop) | `10,000` | `1,055.5` | `157.2` | `168.00` | `17,406` |
+| PHP → Rust Tokio sidecar (`ConcurrentTaskRunner`) | `1,000` | `1,004.0` | `3.3` | `9.23` | `557` |
+| PHP → Rust Tokio sidecar (`ConcurrentTaskRunner`) | `10,000` | `1,007.2` | `50.5` | `13.83` | `457` |
+| **PHP → Rust Tokio sidecar (`ConcurrentTaskRunner`)** | **`100,000`** | **`1,079.3`** | **`748.2`** | **`48.34`** | **`368`** |
+
+- **100,000 concurrent 1-second jobs from Laravel PHP:** Completed in **`1.079 seconds`** (`92,653x` faster than sequential `27h 46m 40s`) using **`48.34 MB` live peak RSS** (`368 bytes` per concurrent task).
+- **PHP 8.4 Fibers comparison at 10,000 jobs:** PHP Fibers used **`168.00 MB`** (`17,406 bytes/job`, **`47.3x` larger** than Rust Tokio's `368 bytes/job`) and **`157.2 ms` CPU** (`3.1x` more CPU than Rust Tokio's `50.5 ms`). Scaling PHP Fibers to `100,000` jobs requires ~`1.74 GB` RAM and exceeds default PHP memory limits.
+
+---
+
+## 3. Real Concurrent HTTP Requests (`ConcurrentHttpClient`, `laravel-rust =0.1.4`)
+
+- **Measured on:** 2026-12-02T19:46:59Z against a local Tokio HTTP/1.1 keep-alive server (`laravel-rust-bridge-bench --http-server`)
+- **Command:** `NO_PROXY=127.0.0.1,localhost php benchmarks/run_concurrency_bench.php --json-out=benchmarks/results-concurrency.json`
+
+| Scenario & Client | Requests | Wall (ms) | PHP CPU (ms) | Wall Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| `50 × 100ms` \| PHP sequential (`curl_exec`) | `50` | `5,103.9` | `6.61` | `1.00x` |
+| `50 × 100ms` \| PHP `curl_multi` (`Http::pool` engine) | `50` | `105.0` | `4.23` | `48.6x` |
+| `50 × 100ms` \| PHP → `laravel-rust =0.1.4` sidecar | `50` | `111.7` | `0.94` | `45.7x` (`4.5x` less PHP CPU) |
+| `200 × 100ms` \| PHP `curl_multi` (`Http::pool` engine) | `200` | `138.9` | `10.50` | `1.00x` |
+| **`200 × 100ms` \| PHP → `laravel-rust =0.1.4` sidecar** | **`200`** | **`112.8`** | **`1.19`** | **`1.23x` (`8.8x` less PHP CPU)** |
+| `5 × 100 × 50ms` \| PHP fresh `curl_multi` per request | `500` | `291.3` | `33.69` | `1.00x` |
+| **`5 × 100 × 50ms` \| PHP → `laravel-rust` pooled sidecar** | **`500`** | **`277.1`** | **`3.83`** | **`1.05x` (`8.8x` less PHP CPU)** |
+
+- At small batch sizes (`50` plain loopback calls), `curl_multi` is slightly faster in wall time (`105.0 ms` vs `111.7 ms`) because NDJSON IPC adds fixed framing overhead, while Rust still cuts PHP CPU by `4.5x`.
+- At higher concurrency (`200` simultaneous requests), `laravel-rust =0.1.4` beats `curl_multi` on both wall time (`112.8 ms` vs `138.9 ms`, `1.23x`) and PHP worker CPU (`1.19 ms` vs `10.50 ms`, `8.8x` less PHP CPU).
+- Across repeated batches (`500` requests), offloading HTTP I/O to the pooled Tokio sidecar cuts PHP worker CPU by `8.8x` (`3.83 ms` vs `33.69 ms`).
+
+---
+
+## Measurements Not Collected
+
+- **Linux x86_64 / arm64 PHP 8.4 production numbers:** All measurements above ran on macOS `arm64`. The same benchmark commands run unchanged on Linux.
+- **Live Redis + Laravel Horizon multi-worker throughput:** Horizon job classes and `tags()` were verified with `dispatch_sync`; live multi-worker Redis/Horizon saturation was not measured.
+- **100,000 PHP Fibers run:** Stopped PHP Fibers at `10,000` jobs (`168 MB`) to avoid OOM (~`1.74 GB` projected) inside a standard `512M` PHP process.

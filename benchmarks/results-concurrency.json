@@ -1,0 +1,152 @@
+{
+    "measured_at": "2026-12-02T19:46:59+00:00",
+    "php_version": "8.4.24",
+    "os": "Darwin arm64",
+    "sidecar_health": {
+        "status": "ok",
+        "protocol_version": 1,
+        "sidecar_version": "0.1.0",
+        "auth_enabled": false,
+        "modules": [
+            "async-fanout",
+            "laravel-http"
+        ],
+        "actions": {
+            "async-fanout": [
+                "run_simulated_jobs"
+            ],
+            "laravel-http": [
+                "send_batch"
+            ]
+        },
+        "security": {
+            "block_private_networks": false,
+            "allowed_hosts_count": 0,
+            "max_response_body_bytes": 8388608,
+            "max_connections": 256,
+            "max_frame_bytes": 4194304
+        }
+    },
+    "workload_1_massive_async_fanout": {
+        "php_sequential_3_x_1000ms_ms": 3007.404,
+        "php_sequential_100k_hours": 27.78,
+        "php_fibers_1k": {
+            "jobs": 1000,
+            "delay_ms": 1000,
+            "wall_ms": 1011.089,
+            "cpu_total_ms": 24.27,
+            "peak_php_mem_mb": 18,
+            "bytes_per_job": 16777,
+            "checksum": 2147382254252
+        },
+        "php_fibers_10k": {
+            "jobs": 10000,
+            "delay_ms": 1000,
+            "wall_ms": 1055.51,
+            "cpu_total_ms": 157.223,
+            "peak_php_mem_mb": 168,
+            "bytes_per_job": 17406,
+            "checksum": 21471265814904
+        },
+        "rust_tokio_sidecar": {
+            "1000": {
+                "completed_jobs": 1000,
+                "delay_ms": 1000,
+                "php_end_to_end_ms": 1003.953,
+                "sidecar_wall_ms": 1002.181,
+                "ipc_overhead_ms": 1.771,
+                "effective_speedup_x": 997.8,
+                "jobs_per_second": 997.8,
+                "cpu_total_ms": 3.297,
+                "rss_before_mb": 8.7,
+                "rss_peak_mb": 9.23,
+                "rss_delta_mb": 0.53,
+                "bytes_per_job": 557
+            },
+            "10000": {
+                "completed_jobs": 10000,
+                "delay_ms": 1000,
+                "php_end_to_end_ms": 1007.212,
+                "sidecar_wall_ms": 1006.976,
+                "ipc_overhead_ms": 0.236,
+                "effective_speedup_x": 9930.7,
+                "jobs_per_second": 9930.7,
+                "cpu_total_ms": 50.453,
+                "rss_before_mb": 9.47,
+                "rss_peak_mb": 13.83,
+                "rss_delta_mb": 4.36,
+                "bytes_per_job": 457
+            },
+            "100000": {
+                "completed_jobs": 100000,
+                "delay_ms": 1000,
+                "php_end_to_end_ms": 1079.327,
+                "sidecar_wall_ms": 1079.159,
+                "ipc_overhead_ms": 0.168,
+                "effective_speedup_x": 92664.7,
+                "jobs_per_second": 92664.7,
+                "cpu_total_ms": 748.213,
+                "rss_before_mb": 13.23,
+                "rss_peak_mb": 48.34,
+                "rss_delta_mb": 35.11,
+                "bytes_per_job": 368
+            }
+        }
+    },
+    "workload_2_concurrent_http": {
+        "batch_50_x_100ms": {
+            "php_sequential": {
+                "count": 50,
+                "wall_ms": 5103.856,
+                "php_cpu_ms": 6.612,
+                "ok": 50
+            },
+            "php_curl_multi": {
+                "count": 50,
+                "wall_ms": 104.964,
+                "php_cpu_ms": 4.23,
+                "ok": 50
+            },
+            "laravel_rust_sidecar": {
+                "count": 50,
+                "wall_ms": 111.721,
+                "sidecar_wall_ms": 109.517,
+                "php_cpu_ms": 0.942,
+                "ok": 50
+            }
+        },
+        "batch_200_x_100ms": {
+            "php_curl_multi": {
+                "count": 200,
+                "wall_ms": 138.878,
+                "php_cpu_ms": 10.502,
+                "ok": 200
+            },
+            "laravel_rust_sidecar": {
+                "count": 200,
+                "wall_ms": 112.766,
+                "sidecar_wall_ms": 110.382,
+                "php_cpu_ms": 1.189,
+                "ok": 200
+            }
+        },
+        "warm_5_batches_x_100_x_50ms": {
+            "php_fresh_curl_multi": {
+                "batches": 5,
+                "total_requests": 500,
+                "total_wall_ms": 291.31,
+                "mean_batch_wall_ms": 58.262,
+                "total_php_cpu_ms": 33.691,
+                "total_ok": 500
+            },
+            "laravel_rust_pooled_sidecar": {
+                "batches": 5,
+                "total_requests": 500,
+                "total_wall_ms": 277.093,
+                "mean_batch_wall_ms": 55.419,
+                "total_php_cpu_ms": 3.834,
+                "total_ok": 500
+            }
+        }
+    }
+}

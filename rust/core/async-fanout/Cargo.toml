@@ -1,0 +1,13 @@
+[package]
+name = "bridge-async-fanout"
+description = "High-concurrency Tokio task fan-out module demonstrating 100,000+ concurrent async waits from Laravel PHP."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

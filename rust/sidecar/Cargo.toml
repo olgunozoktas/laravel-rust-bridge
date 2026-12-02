@@ -1,0 +1,19 @@
+[package]
+name = "laravel-rust-bridge-sidecar"
+description = "Long-lived Tokio sidecar daemon hosting out-of-process Rust modules for Laravel."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "laravel-rust-bridge-sidecar"
+path = "src/main.rs"
+
+[dependencies]
+bridge-async-fanout.workspace = true
+bridge-laravel-http.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
