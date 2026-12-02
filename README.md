@@ -1,67 +1,172 @@
 # Laravel Rust Bridge
 
-Connect **Laravel 13** and **PHP 8.4** applications to independent Rust extensions and long-lived Rust Tokio sidecar daemons — including first-party **Laravel for Rust** (`laravel-rust`) crates — without rewriting your application in Rust.
+Use any Rust crate — including first-party **Laravel for Rust** (`laravel-rust`) crates — inside **Laravel 13** and **PHP 8.4** applications through typed PHP interfaces and Laravel dependency injection.
 
-`src/` contains **only the bridge core** (no image, HTTP, or domain code). Separate Rust extensions and third-party Composer packages plug into the bridge through `RustBridge`, and Laravel callers inject typed PHP interfaces directly from the service container.
+`src/` contains **only the pure bridge core** (no image, HTTP, or domain logic). Every Rust feature plugs in as an independent native extension or Tokio sidecar — including the standalone examples in [`examples/`](examples/).
 
----
-
-## Architecture: Pure Bridge Core + Pluggable Rust Extensions
-
-```text
-Laravel 13 Application (Controllers, Services, Horizon Jobs)
-  │
-  └── olgunozoktas/laravel-rust-bridge (src/ + rust/sidecar/ reusable server library)
-        ├── Native Extension Platform (ext-php-rs + ABI checks + auto PHP fallback)
-        │     ├── examples/image-variants   (standalone ext: liblaravel_rust_image_variants)
-        │     └── your-vendor/your-ext      (any third-party ext-php-rs package)
-        │
-        └── Tokio Sidecar Platform (NDJSON RPC v1, auth, circuit breaker, named connections)
-              ├── examples/laravel-http     (standalone sidecar: laravel-rust-http-sidecar)
-              ├── examples/async-fanout     (standalone sidecar: laravel-rust-async-fanout-sidecar)
-              └── your-vendor/your-sidecar  (any third-party Rust daemon)
-```
-
-### Two Execution Models Supported by the Bridge
-
-| Model | Best For | Bridge Primitives | Safety & Resilience |
-| --- | --- | --- | --- |
-| **In-Process Native Extension (`ext-php-rs`)** | Synchronous, CPU-bound transforms on bytes or data (images, Markdown/HTML, PDF/CSV, hashing, compression) | `NativeExtensionSpec`, `NativeExtensionDetector`, `NativeExtensionRegistry`, `NativeModuleDefinition` | ABI compatibility check, `auto` / `native` / `php` backend selection, `NativeFallbackTriggered` event, `catch_unwind` FFI panic guidance |
-| **Long-Lived Tokio Sidecar (`SidecarTransport`)** | Async I/O, connection pools, massive concurrency, and first-party `laravel-rust` crates | `SidecarTransportInterface`, `SidecarManager`, `SidecarEndpointConfig`, `SidecarModuleDefinition`, reusable `laravel_rust_bridge_sidecar` Rust library | Persistent NDJSON RPC v1 over Unix socket (`0600`) or TCP, constant-time auth with brute-force cutoff, fail-closed non-loopback bind guard, optional `CircuitBreakerTransport` |
+[Quick Start](#quick-start) · [`ext-php-rs` vs Tokio Sidecar](#ext-php-rs-vs-tokio-sidecar) · [Examples](#standalone-examples-examples) · [Build Your Own Extension](#build-your-own-rust-extension-no-fork-needed) · [AI Agent Skill](#ai-agent-skill) · [Benchmarks](#benchmarks) · [Documentation](docs/README.md)
 
 ---
 
-## Standalone Reference Extensions (`examples/`)
+## `ext-php-rs` vs Tokio Sidecar
 
-Three independent Rust + Laravel extensions live under `examples/` to prove both execution models and show third-party authors how to integrate with `src/`:
+This bridge supports **two** Rust execution models behind one unified Laravel API (`RustBridge`). Understanding the difference takes 30 seconds:
 
-| Example Extension | Execution Model | Rust Binary / Library | Laravel Provider | Guide |
-| --- | --- | --- | --- | --- |
-| **[examples/image-variants](examples/image-variants/README.md)** | In-process `ext-php-rs` + PHP GD fallback | `liblaravel_rust_image_variants.{so,dylib}` (`bridge-image-variants`) | `ImageVariantsServiceProvider` | Multi-width `[768, 960, 1536]` WebP generation + Horizon job |
-| **[examples/laravel-http](examples/laravel-http/README.md)** | Standalone Tokio sidecar (`laravel-rust =0.1.4`) | `laravel-rust-http-sidecar` (`bridge-laravel-http`) | `LaravelHttpServiceProvider` | Concurrent batched HTTP with anti-DNS-rebinding SSRF protection |
-| **[examples/async-fanout](examples/async-fanout/README.md)** | Standalone Tokio sidecar | `laravel-rust-async-fanout-sidecar` (`bridge-async-fanout`) | `AsyncFanoutServiceProvider` | 100,000 concurrent async tasks in ~1.08s and ~48 MB RSS |
+- **Native Extension (`ext-php-rs`)** compiles to a `.so` / `.dylib` loaded **inside PHP** (like `ext-gd` or `ext-redis`). Calls pass raw bytes directly over C FFI (~55 µs overhead) with zero sockets or JSON encoding.
+- **Tokio Sidecar (`laravel_rust_bridge_sidecar`)** runs as a **separate long-lived Rust daemon** beside PHP-FPM / Horizon over a persistent Unix socket (`0600`) or loopback TCP (NDJSON RPC v1). One Tokio runtime stays warm across thousands of PHP requests.
 
-See [example-app/](example-app/) for a complete Laravel 13 application that registers all three example extensions via `bootstrap/providers.php` and injects their typed interfaces into controllers and Horizon jobs.
+| | Native Extension (`ext-php-rs`) | Tokio Sidecar (`SidecarModule`) |
+| --- | --- | --- |
+| **Runs where** | Inside PHP-FPM / Horizon process | Separate long-lived Rust process |
+| **Overhead** | **~55 µs** (`+0.055 ms`, zero IPC) | ~0.2–1.5 ms (Unix socket / TCP NDJSON) |
+| **Best for** | CPU-bound transforms on bytes or strings (images, Markdown, HTML, CSV, PDF, hashing, compression) | Async I/O, connection pools, 10k–100k concurrent tasks, gRPC, streaming, first-party `laravel-rust` |
+| **Large binary payloads** | **Fast** (`BinarySlice` zero-IPC bytes) | Avoid over JSON (pass file paths instead) |
+| **Persistent pools across PHP requests** | Tied to each PHP worker | **Shared warm across all PHP workers** |
+| **Crash isolation** | Wrap every entry in `catch_unwind` | **Process-isolated** + optional `CircuitBreakerTransport` |
+| **PHP version coupling** | Compile per PHP minor (`ZEND_MODULE_API`) | **Zero coupling** — upgrade PHP independently |
+| **Built-in PHP fallback** | Yes (`auto` / `native` / `php` modes) | Optional in your PHP service |
+| **Examples in this repo** | [`examples/image-variants/`](examples/image-variants/README.md) | [`examples/laravel-http/`](examples/laravel-http/README.md), [`examples/async-fanout/`](examples/async-fanout/README.md) |
+
+**Rule of thumb:**
+1. Need **Tokio, async I/O, persistent connection pools, process isolation, or `laravel-rust`**? → **Tokio Sidecar**.
+2. Running **synchronous CPU work on bytes/strings** or need **sub-millisecond FFI latency**? → **`ext-php-rs`**.
+3. Need both? Combine them in the same Laravel controller or Horizon job — both inject as normal typed interfaces.
+
+Read the complete deep dive, decision tree, workload catalog, and pitfalls: **[`docs/ext-php-rs-vs-sidecar.md`](docs/ext-php-rs-vs-sidecar.md)**.
 
 ---
 
-## Installation
+## Quick Start
 
 ### 1. Install the Pure Bridge Package
 
 ```bash
 composer require olgunozoktas/laravel-rust-bridge
-```
-
-`RustBridgeServiceProvider` and the `RustBridge` facade register automatically via Composer package discovery. Publish the configuration file to configure default native backend modes and sidecar endpoints:
-
-```bash
 php artisan vendor:publish --tag=rust-bridge-config
 ```
 
-### 2. Register Your Own Rust Extension (No Fork Needed)
+`RustBridgeServiceProvider` and the `RustBridge` facade auto-register via Composer package discovery.
 
-#### Native `ext-php-rs` Module
+### 2. Inspect Active Modules & Sidecars
+
+```bash
+php artisan rust-bridge:status
+php artisan rust-bridge:status --no-probe
+```
+
+---
+
+## Standalone Examples (`examples/`)
+
+Everything outside the pure bridge core lives cleanly under `examples/`:
+
+```text
+laravel-rust-bridge/
+├── src/                        # Pure Laravel <-> Rust bridge core only
+├── config/rust_bridge.php      # Pure bridge config (native mode + sidecars)
+├── rust/sidecar/               # Pure reusable Tokio RPC server library crate
+├── docs/                       # Complete documentation hub (docs/README.md)
+├── .claude/skills/             # Bundled AI agent skill for building extensions
+├── benchmarks/                 # Reproducible PHP vs Rust benchmarks
+└── examples/
+    ├── image-variants/         # Standalone ext-php-rs WebP extension + PHP GD fallback
+    ├── laravel-http/           # Standalone Tokio sidecar powered by laravel-rust =0.1.4
+    ├── async-fanout/           # Standalone Tokio sidecar (100,000 concurrent async jobs)
+    └── laravel-app/            # Complete Laravel 13 app integrating all three examples
+```
+
+### Example 1: Native `ext-php-rs` in a Controller & Horizon Job (`examples/image-variants`)
+
+Decodes a screenshot once in Rust and returns `[768, 960, 1536]` WebP variants in a single call, falling back transparently to PHP GD in `auto` mode if the extension is not installed:
+
+```php
+use Illuminate\Http\Request;
+use Olgun\RustBridge\Examples\ImageVariants\Contracts\ImageVariantGenerator;
+
+final class ScreenshotController
+{
+    public function store(Request $request, ImageVariantGenerator $variants)
+    {
+        $batch = $variants->generateWebpVariants(
+            imageBytes: (string) $request->getContent(),
+            widths: [768, 960, 1536],
+            quality: 80,
+        );
+
+        return response()->json([
+            'backend' => $batch->backend, // "native" or "php-gd"
+            'sizes' => array_map(fn ($v) => [$v->width, $v->height, $v->sizeBytes], $batch->variants),
+        ]);
+    }
+}
+```
+
+Horizon job example ([`examples/image-variants/src/Jobs/GenerateScreenshotVariantsJob.php`](examples/image-variants/src/Jobs/GenerateScreenshotVariantsJob.php)):
+
+```php
+use Olgun\RustBridge\Examples\ImageVariants\Jobs\GenerateScreenshotVariantsJob;
+
+GenerateScreenshotVariantsJob::dispatch(
+    sourcePath: 'screenshots/homepage.png',
+    outputDirectory: 'screenshots/homepage/variants',
+    disk: 'local',
+    screenshotId: 'shot-42',
+)->onQueue('media');
+```
+
+### Example 2: First-Party `laravel-rust =0.1.4` HTTP Sidecar (`examples/laravel-http`)
+
+Start the long-lived sidecar once:
+
+```bash
+./target/release/laravel-rust-http-sidecar --listen tcp://127.0.0.1:7878
+```
+
+Inject `ConcurrentHttpClient` anywhere in Laravel:
+
+```php
+use Olgun\RustBridge\Examples\LaravelHttp\Contracts\ConcurrentHttpClient;
+use Olgun\RustBridge\Examples\LaravelHttp\Data\HttpBatchRequest;
+
+final class CatalogAggregator
+{
+    public function __construct(private ConcurrentHttpClient $http) {}
+
+    public function fetchDashboard(): array
+    {
+        $batch = $this->http->sendBatch([
+            HttpBatchRequest::get('catalog', 'https://internal.service/catalog'),
+            HttpBatchRequest::get('pricing', 'https://internal.service/pricing'),
+            HttpBatchRequest::postJson('audit', 'https://internal.service/events', ['type' => 'view']),
+        ], maxConcurrency: 8);
+
+        return [
+            'laravel_rust_version' => $batch->crateVersion, // "0.1.4"
+            'catalog' => $batch->get('catalog')?->json(),
+            'pricing' => $batch->get('pricing')?->json(),
+        ];
+    }
+}
+```
+
+### Example 3: 100,000 Concurrent Async Tasks (`examples/async-fanout`)
+
+```php
+use Olgun\RustBridge\Examples\AsyncFanout\Contracts\ConcurrentTaskRunner;
+
+$report = app(ConcurrentTaskRunner::class)->runSimulatedIoJobs(count: 100_000, delayMs: 1000);
+// ~1,079 ms wall, ~48.3 MB peak RSS (368 bytes/job)
+```
+
+See [`examples/laravel-app/README.md`](examples/laravel-app/README.md) to run the full Laravel 13 example application.
+
+---
+
+## Build Your Own Rust Extension (No Fork Needed)
+
+Ship an independent Composer package + Rust extension or sidecar and register it in your package's `ServiceProvider::boot()`.
+
+### Plug in a Native `ext-php-rs` Extension
 
 ```php
 use Illuminate\Contracts\Foundation\Application;
@@ -84,7 +189,7 @@ RustBridge::registerNativeModule(new NativeModuleDefinition(
 ));
 ```
 
-#### Named Standalone Tokio Sidecar Module
+### Plug in a Dedicated Tokio Sidecar Daemon
 
 ```php
 use Illuminate\Contracts\Foundation\Application;
@@ -108,13 +213,23 @@ RustBridge::registerSidecarModule(new SidecarModuleDefinition(
 ));
 ```
 
-See [docs/building-a-third-party-package.md](docs/building-a-third-party-package.md) and [docs/protocol-v1.md](docs/protocol-v1.md) for the complete SDK and wire protocol reference.
+Full third-party authoring guide: **[`docs/building-a-third-party-package.md`](docs/building-a-third-party-package.md)** and **[`docs/protocol-v1.md`](docs/protocol-v1.md)**.
+
+---
+
+## AI Agent Skill
+
+This repository ships a dedicated agent skill at **[`.claude/skills/laravel-rust-bridge/SKILL.md`](.claude/skills/laravel-rust-bridge/SKILL.md)** with focused optimization and security references:
+
+- [`.claude/skills/laravel-rust-bridge/SKILL.md`](.claude/skills/laravel-rust-bridge/SKILL.md): transport selection workflow (`ext-php-rs` vs Tokio sidecar), SOLID registration, and build/verification commands.
+- [`.claude/skills/laravel-rust-bridge/references/ext-php-rs-optimization.md`](.claude/skills/laravel-rust-bridge/references/ext-php-rs-optimization.md): zero-copy `BinarySlice`/`Binary`, `catch_unwind` panic guards, bounded worker pools, thread-local buffer reuse, ABI versioning, and decompression-bomb limits.
+- [`.claude/skills/laravel-rust-bridge/references/sidecar-optimization.md`](.claude/skills/laravel-rust-bridge/references/sidecar-optimization.md): embedding `laravel_rust_bridge_sidecar`, `SidecarModule`, persistent Unix sockets (`0600`), constant-time auth, `SafeDnsResolver` SSRF blocking, and `CircuitBreakerTransport`.
 
 ---
 
 ## Building the Reference Extensions (Separate from Composer)
 
-Composer installs PHP code only. Build the Rust workspace crates separately for your target host (Linux PHP 8.4 is the primary target; macOS development is also verified):
+Composer installs PHP code only. Build the Rust workspace crates separately for your target host (Linux PHP 8.4 is the primary target; macOS development is verified):
 
 ```bash
 # Linux (PHP 8.4)
@@ -135,57 +250,7 @@ cargo build --release \
   -p laravel-rust-async-fanout-sidecar
 ```
 
-See [docs/building-the-extension.md](docs/building-the-extension.md) for Linux `phpenmod`, `php8.4-fpm`, Horizon restart, and macOS setup instructions.
-
----
-
-## Configuration, Diagnostics, and Security
-
-### Pure Bridge Configuration (`config/rust_bridge.php`)
-
-```php
-return [
-    'native' => [
-        'backend' => env('RUST_BRIDGE_NATIVE_BACKEND', 'auto'), // auto | native | php
-    ],
-    'sidecar' => [
-        'endpoint' => env('RUST_BRIDGE_SIDECAR_ENDPOINT', 'tcp://127.0.0.1:7878'),
-        'auth_token' => env('RUST_BRIDGE_SIDECAR_TOKEN'),
-        'connect_timeout_seconds' => (float) env('RUST_BRIDGE_SIDECAR_CONNECT_TIMEOUT', 2.0),
-        'read_timeout_seconds' => (float) env('RUST_BRIDGE_SIDECAR_READ_TIMEOUT', 30.0),
-        'persistent' => (bool) env('RUST_BRIDGE_SIDECAR_PERSISTENT', true),
-        'circuit_breaker' => [
-            'enabled' => (bool) env('RUST_BRIDGE_CIRCUIT_BREAKER', false),
-            'failure_threshold' => (int) env('RUST_BRIDGE_CIRCUIT_FAILURE_THRESHOLD', 5),
-            'cooldown_seconds' => (float) env('RUST_BRIDGE_CIRCUIT_COOLDOWN_SECONDS', 10.0),
-        ],
-    ],
-    'sidecars' => [
-        // Register additional third-party sidecar daemons by name:
-        // 'acme-search' => [
-        //     'endpoint' => env('ACME_SEARCH_SIDECAR_ENDPOINT', 'unix:///run/acme-search.sock'),
-        //     'auth_token' => env('ACME_SEARCH_SIDECAR_TOKEN'),
-        // ],
-    ],
-];
-```
-
-- **`auto` (default):** Uses a module's native Rust extension when loaded and ABI-compatible; falls back to PHP and dispatches `NativeFallbackTriggered` once per extension otherwise.
-- **`native`:** Requires the native extension and throws `NativeExtensionException` on missing or ABI-mismatched installs.
-- **`php`:** Forces the module's PHP implementation.
-
-### Runtime Status Command
-
-Inspect default settings, named sidecars, and every registered Rust module (first-party examples or third-party packages):
-
-```bash
-php artisan rust-bridge:status
-php artisan rust-bridge:status --no-probe
-```
-
-### Hardened Production Sidecar
-
-Any sidecar built on `laravel_rust_bridge_sidecar` (including `laravel-rust-http-sidecar`) inherits constant-time auth with 3-attempt brute-force cutoff, fail-closed non-loopback TCP bind protection, `Debug`/`__debugInfo()` secret redaction, bounded NDJSON frame reads, connection semaphore, idle timeout, and atomic `0600` Unix sockets:
+Hardened production sidecar example (Unix socket `0600`, constant-time auth, anti-DNS-rebinding SSRF blocking):
 
 ```bash
 export RUST_BRIDGE_SIDECAR_TOKEN="replace-with-high-entropy-secret"
@@ -197,38 +262,33 @@ export RUST_BRIDGE_SIDECAR_TOKEN="replace-with-high-entropy-secret"
   --allowed-hosts api.example.com,*.trusted.example
 ```
 
-See [docs/architecture-and-security.md](docs/architecture-and-security.md).
+Full Linux `phpenmod`, `php8.4-fpm`, Horizon restart, and macOS instructions: **[`docs/building-the-extension.md`](docs/building-the-extension.md)**.
 
 ---
 
-## Benchmarks Across Reference Extensions
+## Benchmarks
 
 Measured uncontended on 2026-12-02 (macOS `arm64`, PHP `8.4.24`, Rust `1.99.1 --release`):
 
-### 1. `examples/image-variants` (`1920x1080` PNG → `[768, 960, 1536]` WebP, 30 iterations)
+### 1. Native `ext-php-rs` (`examples/image-variants`, `1920x1080` PNG → `[768, 960, 1536]` WebP, 30 iterations)
 
-| Tier | Mean wall (ms) | Median wall (ms) | p95 wall (ms) | CPU / iter (ms) |
+| Tier | Mean wall (ms) | p95 wall (ms) | CPU / iter (ms) | Gain / Overhead |
+| --- | ---: | ---: | ---: | --- |
+| Pure PHP GD (fallback) | `131.205` | `137.186` | `130.767` | baseline |
+| **PHP → `ext-php-rs` (`effort = 4`, GD parity)** | **`57.793`** | **`58.419`** | **`94.724`** | **`2.27x` mean, `2.35x` p95** |
+| **PHP → `ext-php-rs` (`effort = 2`, fast preset)** | **`35.512`** | **`35.928`** | **`57.677`** | **`4.12x` mean, `+55 µs` FFI delta** |
+
+### 2. Tokio Sidecar Concurrency (`examples/async-fanout`, `100,000 × 1s` Async Jobs)
+
+| Runner | Jobs | Wall (ms) | Peak Mem (MB) | Bytes / Job |
 | --- | ---: | ---: | ---: | ---: |
-| Pure PHP GD (fallback) | `131.205` | `130.574` | `137.186` | `130.767` |
-| **PHP → `ext-php-rs` (`effort = 4`, strict GD parity)** | **`57.793`** | **`57.779`** | **`58.419`** | **`94.724`** |
-| Direct Rust core (`effort = 4`) | `58.018` | `57.841` | `59.172` | `95.354` |
-| **PHP → `ext-php-rs` (`effort = 2`, fast Horizon preset)** | **`35.512`** | **`35.517`** | **`35.928`** | **`57.677`** |
-| Direct Rust core (`effort = 2`) | `35.458` | `35.386` | `36.297` | `57.731` |
+| PHP sequential (exact math) | `100,000` | `100,000,000` (`27h 46m`) | n/a | n/a |
+| PHP 8.4 Fibers | `10,000` | `1,055.5` | `168.00` | `17,406` |
+| **PHP → Tokio sidecar** | **`100,000`** | **`1,079.3`** | **`48.34`** | **`368` (`47.3x` smaller)** |
 
-- **`effort = 4`:** `2.27x` mean wall speedup (`2.35x` p95, `1.38x` CPU); FFI overhead vs direct Rust is within noise (`-0.23 ms`).
-- **`effort = 2`:** `4.12x` mean wall speedup, `2.37x` CPU speedup, and **`+0.055 ms` (55 µs)** FFI overhead vs direct Rust.
+### 3. First-Party `laravel-rust =0.1.4` HTTP (`examples/laravel-http`, `200 × 100ms` Concurrent Requests)
 
-### 2. `examples/async-fanout` (`100,000 × 1s` Concurrent Async Jobs)
-
-| Runner | Jobs | Wall (ms) | CPU (ms) | Peak Mem (MB) | Bytes / Job |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| PHP sequential (exact math) | `100,000` | `100,000,000` (`27h 46m 40s`) | n/a | n/a | n/a |
-| PHP 8.4 Fibers | `10,000` | `1,055.5` | `157.2` | `168.00` | `17,406` |
-| **PHP → Rust Tokio sidecar** | **`100,000`** | **`1,079.3`** | **`748.2`** | **`48.34`** | **`368`** |
-
-### 3. `examples/laravel-http` (`200 × 100ms` Concurrent Requests via `laravel-rust =0.1.4`)
-
-- **PHP `curl_multi` (`Http::pool` engine):** `138.9 ms` wall, `10.50 ms` PHP CPU.
+- **PHP `curl_multi` (`Http::pool`):** `138.9 ms` wall, `10.50 ms` PHP CPU.
 - **PHP → `laravel-rust-http-sidecar`:** **`112.8 ms` wall (`1.23x` faster)**, **`1.19 ms` PHP CPU (`8.8x` less PHP CPU)**.
 
 Run the benchmarks yourself:
@@ -239,8 +299,6 @@ php benchmarks/run_all.php --iterations=30 --warmup=5 --effort=2 --profile
 NO_PROXY=127.0.0.1,localhost php benchmarks/run_concurrency_bench.php
 ```
 
-Full methodology and stage profiles: [docs/benchmarks.md](docs/benchmarks.md).
-
 ---
 
 ## Verification & Tests
@@ -249,30 +307,33 @@ Full methodology and stage profiles: [docs/benchmarks.md](docs/benchmarks.md).
 # Rust workspace tests
 cargo test --release -p laravel-rust-bridge-sidecar -p bridge-image-variants -p bridge-async-fanout -p bridge-laravel-http
 
-# Package Pest suite (pure bridge + reference examples, without and with native extension)
+# Package Pest suite (without and with native extension)
 php vendor/bin/pest
 php -d extension=./target/release/liblaravel_rust_image_variants.dylib vendor/bin/pest
 
 # Real Laravel 13 example application tests
-cd example-app
+cd examples/laravel-app
 php vendor/bin/pest
-php -d extension=../target/release/liblaravel_rust_image_variants.dylib vendor/bin/pest
+php -d extension=../../target/release/liblaravel_rust_image_variants.dylib vendor/bin/pest
 ```
 
-### Out of Scope
+---
 
-ORM/Eloquent sharing, authentication guards, session sharing, and consuming serialized PHP queue payloads from Rust workers remain out of scope for `0.2.x`.
+## Documentation (`/docs`)
 
-## Documentation
+Browse the complete index at **[`docs/README.md`](docs/README.md)**:
 
-- [Building a Third-Party Laravel + Rust Package (No Fork Needed)](docs/building-a-third-party-package.md)
-- [Sidecar NDJSON RPC Wire Protocol v1](docs/protocol-v1.md)
-- [Integrating a Crate Inside This Workspace](docs/adding-a-crate.md)
-- [Architecture, Design Patterns & Security](docs/architecture-and-security.md)
-- [Architecture Decision Record (ADR 0001)](docs/adr/0001-dual-transport-and-laravel-rust-integration.md)
-- [Building and Installing the Extensions & Sidecars](docs/building-the-extension.md)
-- [Laravel Rust Ecosystem & Source Audit](docs/laravel-rust-ecosystem-audit.md)
-- [Benchmark Report](docs/benchmarks.md)
+| Guide | Purpose |
+| --- | --- |
+| [`docs/ext-php-rs-vs-sidecar.md`](docs/ext-php-rs-vs-sidecar.md) | Detailed comparison of native `ext-php-rs` extensions vs Tokio sidecar modules |
+| [`docs/building-the-extension.md`](docs/building-the-extension.md) | Linux PHP 8.4 & macOS compilation, installation, and daemon supervision |
+| [`docs/building-a-third-party-package.md`](docs/building-a-third-party-package.md) | Ship your own Laravel + Rust Composer package without forking |
+| [`docs/adding-a-crate.md`](docs/adding-a-crate.md) | Add a new standalone example crate inside this workspace |
+| [`docs/protocol-v1.md`](docs/protocol-v1.md) | Sidecar NDJSON RPC Wire Protocol v1 specification |
+| [`docs/architecture-and-security.md`](docs/architecture-and-security.md) | SOLID design patterns, performance architecture, and defense-in-depth security |
+| [`docs/benchmarks.md`](docs/benchmarks.md) | Full methodology, hardware specs, and stage profiles |
+| [`docs/adr/0001-dual-transport-and-laravel-rust-integration.md`](docs/adr/0001-dual-transport-and-laravel-rust-integration.md) | Architecture Decision Record for dual transport & `laravel-rust` |
+| [`docs/laravel-rust-ecosystem-audit.md`](docs/laravel-rust-ecosystem-audit.md) | Verified public APIs and features of official `laravel-rust` crates |
 
 ## License
 

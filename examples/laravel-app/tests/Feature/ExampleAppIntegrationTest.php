@@ -110,7 +110,7 @@ it('runs an existing-style Horizon job through Laravel DI', function (): void {
 });
 
 it('calls the first-party laravel-rust HTTP client end-to-end through a Laravel controller', function (): void {
-    $packageRoot = dirname(__DIR__, 3);
+    $packageRoot = dirname(__DIR__, 4);
     $sidecarBinary = $packageRoot.'/target/release/laravel-rust-http-sidecar';
     require_once $packageRoot.'/tests/Support/ProcessHelper.php';
 
