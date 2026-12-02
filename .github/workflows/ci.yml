@@ -45,7 +45,6 @@ jobs:
       - name: Run Pest package test suite
         env:
           NO_PROXY: 127.0.0.1,localhost
-          no_proxy: 127.0.0.1,localhost
         run: vendor/bin/pest
 
   rust-cross-platform:
@@ -84,7 +83,6 @@ jobs:
       - name: Run Rust core and sidecar unit tests
         env:
           NO_PROXY: 127.0.0.1,localhost
-          no_proxy: 127.0.0.1,localhost
         run: cargo test --release -p laravel-rust-bridge-sidecar -p bridge-image-variants -p bridge-async-fanout -p bridge-laravel-http
 
   native-extension-and-integration:
@@ -132,19 +130,16 @@ jobs:
       - name: Run Pest package tests WITH native extension
         env:
           NO_PROXY: 127.0.0.1,localhost
-          no_proxy: 127.0.0.1,localhost
         run: php -d extension=./target/release/liblaravel_rust_image_variants.so vendor/bin/pest
 
       - name: Run Pest package tests WITHOUT native extension (GD fallback)
         env:
           NO_PROXY: 127.0.0.1,localhost
-          no_proxy: 127.0.0.1,localhost
         run: php vendor/bin/pest
 
       - name: Run Laravel example app integration tests (with and without native extension)
         env:
           NO_PROXY: 127.0.0.1,localhost
-          no_proxy: 127.0.0.1,localhost
         run: |
           cd examples/laravel-app
           php -d extension=../../target/release/liblaravel_rust_image_variants.so vendor/bin/pest
