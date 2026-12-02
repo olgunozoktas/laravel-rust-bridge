@@ -148,3 +148,12 @@ it('calls the first-party laravel-rust HTTP client end-to-end through a Laravel 
         $httpServer->stop();
     }
 });
+
+it('keeps APP_KEY empty in public example-app template and config', function (): void {
+    $envExample = (string) file_get_contents(base_path('.env.example'));
+    $appConfig = (string) file_get_contents(base_path('config/app.php'));
+
+    expect($envExample)->toContain("APP_KEY=\n")
+        ->and($envExample)->not->toContain('base64:')
+        ->and($appConfig)->not->toContain('base64:');
+});
