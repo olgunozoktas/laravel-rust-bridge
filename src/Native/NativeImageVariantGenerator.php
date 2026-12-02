@@ -9,13 +9,31 @@ use Olgun\RustBridge\Data\ImageVariant;
 use Olgun\RustBridge\Data\ImageVariantBatch;
 use Olgun\RustBridge\Exceptions\InvalidImageInputException;
 use Olgun\RustBridge\Exceptions\NativeExtensionException;
+use Olgun\RustBridge\Support\ImageInputValidator;
 use Throwable;
 
 final class NativeImageVariantGenerator implements ImageVariantGenerator
 {
+    private readonly ImageInputValidator $validator;
+
+    /** @var array<string, int>|null */
+    private readonly ?array $customLimitsPayload;
+
     public function __construct(
         private readonly NativeExtensionDetector $detector,
-    ) {}
+        ?ImageInputValidator $validator = null,
+    ) {
+        $this->validator = $validator ?? new ImageInputValidator;
+        $this->customLimitsPayload = $this->hasCustomLimits($this->validator)
+            ? [
+                'max_input_bytes' => $this->validator->maxInputBytes,
+                'max_source_width' => $this->validator->maxSourceWidth,
+                'max_source_height' => $this->validator->maxSourceHeight,
+                'max_source_pixels' => $this->validator->maxSourcePixels,
+                'max_variants' => $this->validator->maxVariants,
+            ]
+            : null;
+    }
 
     public function generateWebpVariants(
         string $imageBytes,
@@ -24,14 +42,15 @@ final class NativeImageVariantGenerator implements ImageVariantGenerator
         int $effort = self::DEFAULT_EFFORT,
     ): ImageVariantBatch {
         $status = $this->detector->assertCompatible();
+        $this->validator->validateParameters($imageBytes, $widths, $quality, $effort);
 
-        if ($imageBytes === '') {
-            throw new InvalidImageInputException('Input image bytes cannot be empty.');
-        }
+        $widthList = array_is_list($widths) ? $widths : array_values($widths);
 
         try {
             /** @var array{source_width: int, source_height: int, variants: array<int, array{width: int, height: int, bytes: string, size_bytes: int}>} $raw */
-            $raw = \laravel_rust_bridge_generate_webp_variants($imageBytes, array_values($widths), $quality, $effort);
+            $raw = $this->customLimitsPayload === null
+                ? \laravel_rust_bridge_generate_webp_variants($imageBytes, $widthList, $quality, $effort)
+                : \laravel_rust_bridge_generate_webp_variants($imageBytes, $widthList, $quality, $effort, $this->customLimitsPayload);
         } catch (Throwable $exception) {
             $message = $exception->getMessage();
 
@@ -77,5 +96,14 @@ final class NativeImageVariantGenerator implements ImageVariantGenerator
     public function backendName(): string
     {
         return 'native';
+    }
+
+    private function hasCustomLimits(ImageInputValidator $validator): bool
+    {
+        return $validator->maxInputBytes !== ImageInputValidator::DEFAULT_MAX_INPUT_BYTES
+            || $validator->maxSourceWidth !== ImageVariantGenerator::MAX_DIMENSION
+            || $validator->maxSourceHeight !== ImageVariantGenerator::MAX_DIMENSION
+            || $validator->maxSourcePixels !== ImageInputValidator::DEFAULT_MAX_SOURCE_PIXELS
+            || $validator->maxVariants !== ImageInputValidator::DEFAULT_MAX_VARIANTS;
     }
 }

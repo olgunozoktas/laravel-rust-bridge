@@ -29,6 +29,24 @@ final class SidecarTransport implements SidecarTransportInterface
     }
 
     /**
+     * Prevents the shared sidecar auth token from leaking into dumps, logs, or error trackers.
+     *
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        return [
+            'endpoint' => $this->endpoint,
+            'connectTimeoutSeconds' => $this->connectTimeoutSeconds,
+            'readTimeoutSeconds' => $this->readTimeoutSeconds,
+            'persistent' => $this->persistent,
+            'authToken' => $this->authToken !== null && $this->authToken !== '' ? '[REDACTED]' : null,
+            'connected' => is_resource($this->stream),
+            'sequence' => $this->sequence,
+        ];
+    }
+
+    /**
      * Sends one NDJSON RPC frame to the long-lived Rust sidecar and returns its decoded `result` payload.
      *
      * @param  array<string, mixed>  $payload
@@ -211,6 +229,8 @@ final class SidecarTransport implements SidecarTransportInterface
         }
 
         stream_set_blocking($stream, true);
+        @stream_set_chunk_size($stream, 65_536);
+        @stream_set_read_buffer($stream, 65_536);
 
         $seconds = (int) floor($this->readTimeoutSeconds);
         $microseconds = (int) round(($this->readTimeoutSeconds - $seconds) * 1_000_000);

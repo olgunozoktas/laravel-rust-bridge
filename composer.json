@@ -3,6 +3,7 @@
     "description": "Use selected Rust crates and first-party Laravel Rust components from Laravel 13 and PHP 8.4 applications via native ext-php-rs extensions and a long-lived Tokio sidecar.",
     "type": "library",
     "license": "MIT",
+    "homepage": "https://github.com/olgunozoktas/laravel-rust-bridge",
     "keywords": [
         "laravel",
         "rust",
@@ -39,6 +40,9 @@
         "psr-4": {
             "Olgun\\RustBridge\\Tests\\": "tests/"
         }
+    },
+    "scripts": {
+        "test": "vendor/bin/pest"
     },
     "extra": {
         "laravel": {

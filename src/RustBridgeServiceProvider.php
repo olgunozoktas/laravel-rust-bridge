@@ -55,7 +55,10 @@ final class RustBridgeServiceProvider extends ServiceProvider
         });
 
         $this->app->singleton(NativeImageVariantGenerator::class, function (Application $app): NativeImageVariantGenerator {
-            return new NativeImageVariantGenerator($app->make(NativeExtensionDetector::class));
+            return new NativeImageVariantGenerator(
+                detector: $app->make(NativeExtensionDetector::class),
+                validator: $app->make(ImageInputValidator::class),
+            );
         });
 
         $this->app->singleton(BridgeManager::class, function (Application $app): BridgeManager {

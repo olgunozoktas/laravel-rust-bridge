@@ -35,9 +35,9 @@ Laravel 13 App (Controllers, Services, Horizon Jobs)
    - See [ADR 0001](docs/adr/0001-dual-transport-and-laravel-rust-integration.md) and [Ecosystem Audit](docs/laravel-rust-ecosystem-audit.md) for why we pin `laravel-rust` (`default-features = false`) instead of `laravel-rust-client`'s `#[doc(hidden)]` internals.
 
 2. **Native in-process performance integration (`ImageVariantGenerator`):**
-   - Uses **`ext-php-rs = "0.16.5"`** for PHP 8.4 to accept screenshot bytes and generate **768px, 960px, and 1536px lossy WebP variants in a single call**.
-   - Decodes the screenshot once inside the pure-Rust `bridge-image-variants` crate (`image = "0.25.10"`, `fast_image_resize = "6.2.0"`, `webp = "0.3.1"`), completely separated from PHP FFI bindings.
-   - Ships `GdImageVariantGenerator` as a pure PHP fallback with identical output dimensions and comparable quality settings.
+   - Uses **`ext-php-rs = "0.16.5"`** for PHP 8.4 (with `catch_unwind` FFI panic guards) to accept screenshot bytes and generate **768px, 960px, and 1536px lossy WebP variants in a single call**.
+   - Decodes the screenshot once inside the pure-Rust `bridge-image-variants` crate (`image = "0.25.10"`, `fast_image_resize = "6.2.0"`, `libwebp-sys = "0.9.6"`), completely separated from PHP FFI bindings.
+   - Ships `GdImageVariantGenerator` as a pure PHP fallback with identical output dimensions, comparable quality settings, and identical decompression-bomb limits.
 
 ### Explicitly Out of Scope for v0.1.0
 
@@ -93,13 +93,27 @@ return [
         'image_variants' => [
             'default_widths' => [768, 960, 1536],
             'default_quality' => 80,
+            'default_effort' => (int) env('RUST_BRIDGE_WEBP_EFFORT', 4),
+            'limits' => [
+                'max_input_bytes' => (int) env('RUST_BRIDGE_MAX_IMAGE_BYTES', 33_554_432),
+                'max_source_width' => (int) env('RUST_BRIDGE_MAX_IMAGE_WIDTH', 16_384),
+                'max_source_height' => (int) env('RUST_BRIDGE_MAX_IMAGE_HEIGHT', 16_384),
+                'max_source_pixels' => (int) env('RUST_BRIDGE_MAX_IMAGE_PIXELS', 40_000_000),
+                'max_variants' => (int) env('RUST_BRIDGE_MAX_IMAGE_VARIANTS', 16),
+            ],
         ],
     ],
     'sidecar' => [
         'endpoint' => env('RUST_BRIDGE_SIDECAR_ENDPOINT', 'tcp://127.0.0.1:7878'),
+        'auth_token' => env('RUST_BRIDGE_SIDECAR_TOKEN'),
         'connect_timeout_seconds' => (float) env('RUST_BRIDGE_SIDECAR_CONNECT_TIMEOUT', 2.0),
         'read_timeout_seconds' => (float) env('RUST_BRIDGE_SIDECAR_READ_TIMEOUT', 30.0),
         'persistent' => (bool) env('RUST_BRIDGE_SIDECAR_PERSISTENT', true),
+        'circuit_breaker' => [
+            'enabled' => (bool) env('RUST_BRIDGE_CIRCUIT_BREAKER', false),
+            'failure_threshold' => (int) env('RUST_BRIDGE_CIRCUIT_FAILURE_THRESHOLD', 5),
+            'cooldown_seconds' => (float) env('RUST_BRIDGE_CIRCUIT_COOLDOWN_SECONDS', 10.0),
+        ],
         'http' => [
             'default_max_concurrency' => (int) env('RUST_BRIDGE_HTTP_MAX_CONCURRENCY', 16),
         ],
@@ -243,32 +257,33 @@ final class ConcurrencyDemoController
 
 ## Benchmark Summary
 
-Measured on 2026-12-02 (macOS `arm64`, PHP `8.4.24`, Rust `1.99.1 --release`):
+Measured uncontended on 2026-12-02 (macOS `arm64`, PHP `8.4.24`, Rust `1.99.1 --release`):
 
 ### 1. Image Variants (`1920x1080` PNG → `[768, 960, 1536]` WebP, quality `80`, 30 iterations)
 
 | Tier | Mean wall (ms) | Median wall (ms) | p95 wall (ms) | CPU / iter (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Pure PHP GD | `394.063` | `375.561` | `543.854` | `295.481` |
-| PHP → `ext-php-rs` (`effort = 4`, strict GD parity) | `213.539` | `177.287` | `518.560` | `224.938` |
-| PHP → `ext-php-rs` (`effort = 2`, fast Horizon preset) | `117.793` | `111.934` | `160.510` | `133.008` |
-| Direct Rust core (`effort = 2`) | `103.741` | `97.266` | `155.061` | `128.201` |
+| Pure PHP GD (fallback) | `131.205` | `130.574` | `137.186` | `130.767` |
+| **PHP → `ext-php-rs` (`effort = 4`, strict GD parity)** | **`57.793`** | **`57.779`** | **`58.419`** | **`94.724`** |
+| Direct Rust core (`effort = 4`) | `58.018` | `57.841` | `59.172` | `95.354` |
+| **PHP → `ext-php-rs` (`effort = 2`, fast Horizon preset)** | **`35.512`** | **`35.517`** | **`35.928`** | **`57.677`** |
+| Direct Rust core (`effort = 2`) | `35.458` | `35.386` | `36.297` | `57.731` |
 
-- **Strict parity (`effort = 4`):** `177.3 ms` median wall (`+3.86 ms` / `+1.84%` mean integration overhead vs direct Rust).
-- **Fast preset (`effort = 2`, `+6.05%` WebP bytes):** **`3.35x` mean wall speedup**, **`3.39x` p95 speedup**, and **`2.22x` CPU speedup** over PHP GD.
+- **Strict parity (`effort = 4`, identical to PHP GD):** **`2.27x` mean wall speedup**, **`2.35x` p95 speedup**, **`1.38x` CPU speedup**, with integration overhead vs direct Rust within measurement noise (`-0.226 ms` / `-0.39%`).
+- **Fast preset (`effort = 2`, `+6.05%` WebP bytes):** **`4.12x` mean wall speedup** (`3.70x` vs GD's best `131.2 ms` mean), **`2.37x` CPU speedup**, and **`+0.055 ms` (`+0.15%`, 55 µs)** integration overhead vs direct Rust.
 
 ### 2. Massive Async Concurrency (100,000 Concurrent 1-Second Jobs)
 
 | Runner | Jobs | Wall (ms) | CPU (ms) | Peak Mem (MB) | Bytes / Job |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | PHP sequential (exact math) | `100,000` | `100,000,000` (`27h 46m 40s`) | n/a | n/a | n/a |
-| PHP 8.4 Fibers | `10,000` | `1,208.2` | `258.2` | `168.00` | `17,406` |
-| **PHP → Rust Tokio sidecar** | **`100,000`** | **`1,105.4`** | **`455.4`** | **`44.36`** | **`329`** |
+| PHP 8.4 Fibers | `10,000` | `1,055.5` | `157.2` | `168.00` | `17,406` |
+| **PHP → Rust Tokio sidecar** | **`100,000`** | **`1,079.3`** | **`748.2`** | **`48.34`** | **`368`** |
 
 ### 3. Real Concurrent HTTP (`200 × 100ms` Local Async Server)
 
-- **PHP `curl_multi` (`Http::pool` engine):** `158.8 ms` wall, `15.64 ms` PHP CPU.
-- **PHP → `laravel-rust =0.1.4` sidecar:** **`114.6 ms` wall (`1.39x` faster)**, **`1.11 ms` PHP CPU (`14.1x` less PHP CPU)**.
+- **PHP `curl_multi` (`Http::pool` engine):** `138.9 ms` wall, `10.50 ms` PHP CPU.
+- **PHP → `laravel-rust =0.1.4` sidecar:** **`112.8 ms` wall (`1.23x` faster)**, **`1.19 ms` PHP CPU (`8.8x` less PHP CPU)**.
 
 Run both benchmarks yourself:
 

@@ -4,6 +4,7 @@
 //! as `laravel::http::client` and provides `laravel::Application::scope`, which installs the
 //! `rustls` ring provider and binds the task-local application context required by the client.
 
+mod dns;
 mod policy;
 
 use std::collections::{BTreeMap, HashSet};
@@ -18,8 +19,10 @@ use laravel::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crate::dns::{SafeDnsResolver, SsrfBlockedDnsError};
 pub use crate::policy::{
-    DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_RESPONSE_BODY_BYTES, OutboundHttpPolicy, is_blocked_ip,
+    DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_MAX_RESPONSE_BODY_BYTES,
+    OutboundHttpPolicy, is_blocked_ip,
 };
 
 /// Default maximum concurrency when callers omit `max_concurrency`.
@@ -137,6 +140,7 @@ impl LaravelHttpBridge {
         let connect_timeout = Duration::from_millis(connect_timeout_ms.max(1));
         let user_agent = user_agent.to_owned();
         let disable_redirects = policy.block_private_networks || !policy.allowed_hosts.is_empty();
+        let block_private = policy.block_private_networks;
 
         let app = Application::configure()
             .replace_env(Env::default())
@@ -146,9 +150,17 @@ impl LaravelHttpBridge {
                     .connect_timeout(connect_timeout)
                     .user_agent(&user_agent);
 
-                if disable_redirects {
-                    client = client.configure_transport(|transport| {
-                        transport.redirect(laravel::http::client::reqwest::redirect::Policy::none())
+                if disable_redirects || block_private {
+                    client = client.configure_transport(move |mut transport| {
+                        if disable_redirects {
+                            transport = transport
+                                .redirect(laravel::http::client::reqwest::redirect::Policy::none());
+                        }
+                        if block_private {
+                            // Eliminates DNS rebinding TOCTOU and double DNS lookups.
+                            transport = transport.dns_resolver(Arc::new(SafeDnsResolver));
+                        }
+                        transport
                     });
                 }
 
@@ -256,18 +268,38 @@ async fn execute_single(
     policy: Arc<OutboundHttpPolicy>,
 ) -> HttpBatchItemResponse {
     let started = Instant::now();
-    let requested_url = item.url.clone();
+    let safe_requested_url = policy::redact_url_credentials(&item.url);
 
-    if let Err(reason) = policy.validate_url(&item.url).await {
+    if let Err(reason) = policy.validate_url_preflight(&item.url) {
         return HttpBatchItemResponse {
             key: item.key,
             ok: false,
             status: None,
-            url: requested_url,
+            url: safe_requested_url,
             headers: BTreeMap::new(),
             body: None,
             error_kind: Some("policy_blocked".to_owned()),
             error_message: Some(reason),
+            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+        };
+    }
+
+    if let Some(body) = item.body.as_ref()
+        && body.len() > policy.max_request_body_bytes
+    {
+        return HttpBatchItemResponse {
+            key: item.key,
+            ok: false,
+            status: None,
+            url: safe_requested_url,
+            headers: BTreeMap::new(),
+            body: None,
+            error_kind: Some("request_too_large".to_owned()),
+            error_message: Some(format!(
+                "request body ({} bytes) exceeds configured limit ({} bytes)",
+                body.len(),
+                policy.max_request_body_bytes
+            )),
             duration_ms: started.elapsed().as_secs_f64() * 1000.0,
         };
     }
@@ -298,12 +330,13 @@ async fn execute_single(
 
     match pending.send().await {
         Ok(response) => {
+            let safe_response_url = policy::redact_url_credentials(response.url());
             if response.bytes().len() > policy.max_response_body_bytes {
                 return HttpBatchItemResponse {
                     key: item.key,
                     ok: false,
                     status: Some(response.status().as_u16()),
-                    url: response.url().to_owned(),
+                    url: safe_response_url,
                     headers: BTreeMap::new(),
                     body: None,
                     error_kind: Some("response_too_large".to_owned()),
@@ -327,7 +360,7 @@ async fn execute_single(
                 key: item.key,
                 ok: true,
                 status: Some(response.status().as_u16()),
-                url: response.url().to_owned(),
+                url: safe_response_url,
                 headers,
                 body: Some(response.text().into_owned()),
                 error_kind: None,
@@ -336,20 +369,24 @@ async fn execute_single(
             }
         }
         Err(error) => {
-            let error_kind = match &error {
-                client::Error::Connection(conn) if conn.is_timeout() => "timeout",
-                client::Error::Connection(_) => "connection",
-                client::Error::Status(_) => "status",
-                client::Error::Decode(_) => "decode",
-                client::Error::Invalid(_) => "invalid",
-                _ => "unknown",
+            let error_kind = if dns::is_ssrf_dns_error(&error) {
+                "policy_blocked"
+            } else {
+                match &error {
+                    client::Error::Connection(conn) if conn.is_timeout() => "timeout",
+                    client::Error::Connection(_) => "connection",
+                    client::Error::Status(_) => "status",
+                    client::Error::Decode(_) => "decode",
+                    client::Error::Invalid(_) => "invalid",
+                    _ => "unknown",
+                }
             };
 
             HttpBatchItemResponse {
                 key: item.key,
                 ok: false,
                 status: error.response().map(|r| r.status().as_u16()),
-                url: requested_url,
+                url: safe_requested_url,
                 headers: BTreeMap::new(),
                 body: None,
                 error_kind: Some(error_kind.to_owned()),
@@ -357,5 +394,244 @@ async fn execute_single(
                 duration_ms: started.elapsed().as_secs_f64() * 1000.0,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local test server");
+        let addr = listener.local_addr().expect("local addr");
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+
+                    if path.starts_with("/slow/") {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        let body = format!(r#"{{"path":"{path}","method":"{method}"}}"#);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Test-Path: {path}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if path == "/timeout" {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                    } else if path == "/echo" {
+                        let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                        let body = format!(
+                            r#"{{"method":"{method}","echo":{}}}"#,
+                            serde_json::to_string(req_body).unwrap_or_else(|_| "\"\"".to_owned())
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = r#"{"error":"not found"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sends_concurrent_requests_via_laravel_rust_client() {
+        let (base_url, server_handle) = spawn_test_server().await;
+        let bridge = LaravelHttpBridge::new(5_000, 2_000, "LaravelRustBridgeTest/0.1");
+
+        let mut items = Vec::new();
+        for idx in 1..=5 {
+            items.push(HttpBatchItem {
+                key: format!("slow-{idx}"),
+                method: "GET".to_owned(),
+                url: format!("{base_url}/slow/{idx}"),
+                headers: BTreeMap::from([("x-batch-index".to_owned(), idx.to_string())]),
+                body: None,
+                content_type: None,
+                timeout_ms: Some(2_000),
+            });
+        }
+        items.push(HttpBatchItem {
+            key: "post-echo".to_owned(),
+            method: "POST".to_owned(),
+            url: format!("{base_url}/echo"),
+            headers: BTreeMap::new(),
+            body: Some(r#"{"hello":"laravel"}"#.to_owned()),
+            content_type: Some("application/json".to_owned()),
+            timeout_ms: Some(2_000),
+        });
+        items.push(HttpBatchItem {
+            key: "not-found".to_owned(),
+            method: "GET".to_owned(),
+            url: format!("{base_url}/missing"),
+            headers: BTreeMap::new(),
+            body: None,
+            content_type: None,
+            timeout_ms: Some(2_000),
+        });
+        items.push(HttpBatchItem {
+            key: "timed-out".to_owned(),
+            method: "GET".to_owned(),
+            url: format!("{base_url}/timeout"),
+            headers: BTreeMap::new(),
+            body: None,
+            content_type: None,
+            timeout_ms: Some(60),
+        });
+
+        let output = bridge
+            .send_batch(items, Some(8))
+            .await
+            .expect("batch execution should succeed");
+
+        server_handle.abort();
+
+        assert_eq!(output.crate_version, "0.1.4");
+        assert_eq!(output.responses.len(), 8);
+        assert!(
+            output.total_duration_ms < 350.0,
+            "expected concurrent batch to complete under 350ms, took {:.1}ms",
+            output.total_duration_ms
+        );
+
+        for idx in 0..5 {
+            let res = &output.responses[idx];
+            assert_eq!(res.key, format!("slow-{}", idx + 1));
+            assert!(res.ok);
+            assert_eq!(res.status, Some(200));
+            assert_eq!(
+                res.headers.get("x-test-path").map(String::as_str),
+                Some(format!("/slow/{}", idx + 1).as_str())
+            );
+        }
+
+        let echo = &output.responses[5];
+        assert!(echo.ok);
+        assert_eq!(echo.status, Some(201));
+        assert!(echo.body.as_deref().unwrap_or("").contains("hello"));
+
+        let missing = &output.responses[6];
+        assert!(missing.ok);
+        assert_eq!(missing.status, Some(404));
+
+        let timed_out = &output.responses[7];
+        assert!(!timed_out.ok);
+        assert_eq!(timed_out.error_kind.as_deref(), Some("timeout"));
+    }
+
+    #[tokio::test]
+    async fn validates_batch_errors_and_ssrf_policy() {
+        let bridge = LaravelHttpBridge::new(5_000, 2_000, "LaravelRustBridgeTest/0.1");
+
+        assert!(matches!(
+            bridge.send_batch(vec![], None).await,
+            Err(HttpBridgeError::EmptyBatch)
+        ));
+
+        let dup = vec![
+            HttpBatchItem {
+                key: "a".to_owned(),
+                method: "GET".to_owned(),
+                url: "http://127.0.0.1:1".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+                content_type: None,
+                timeout_ms: None,
+            },
+            HttpBatchItem {
+                key: "a".to_owned(),
+                method: "GET".to_owned(),
+                url: "http://127.0.0.1:1".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+                content_type: None,
+                timeout_ms: None,
+            },
+        ];
+        assert!(matches!(
+            bridge.send_batch(dup, None).await,
+            Err(HttpBridgeError::DuplicateKey(_))
+        ));
+
+        let bad_header = vec![HttpBatchItem {
+            key: "crlf".to_owned(),
+            method: "GET".to_owned(),
+            url: "https://example.com".to_owned(),
+            headers: BTreeMap::from([("X-Test".to_owned(), "ok\r\nX-Injected: 1".to_owned())]),
+            body: None,
+            content_type: None,
+            timeout_ms: None,
+        }];
+        assert!(matches!(
+            bridge.send_batch(bad_header, None).await,
+            Err(HttpBridgeError::InvalidHeaders { .. })
+        ));
+
+        let ssrf_bridge = LaravelHttpBridge::with_policy(
+            5_000,
+            2_000,
+            "LaravelRustBridgeTest/0.1",
+            OutboundHttpPolicy {
+                block_private_networks: true,
+                ..OutboundHttpPolicy::default()
+            },
+        );
+        let blocked = ssrf_bridge
+            .send_batch(
+                vec![HttpBatchItem {
+                    key: "metadata".to_owned(),
+                    method: "GET".to_owned(),
+                    url: "http://169.254.169.254/latest/meta-data/".to_owned(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    content_type: None,
+                    timeout_ms: Some(500),
+                }],
+                Some(1),
+            )
+            .await
+            .expect("policy block should return a typed item response");
+        assert!(!blocked.responses[0].ok);
+        assert_eq!(
+            blocked.responses[0].error_kind.as_deref(),
+            Some("policy_blocked")
+        );
     }
 }

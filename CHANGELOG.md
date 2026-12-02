@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-02
+
+### Added
+
+- **First-party Laravel Rust HTTP integration (`ConcurrentHttpClient`):**
+  - Pinned `laravel-rust = "=0.1.4"` (`default-features = false`, re-exporting `laravel-rust-client = "=0.1.4"`).
+  - Long-lived Tokio sidecar daemon (`laravel-rust-bridge-sidecar`) with dynamic `SidecarModule` plugin registry (`laravel-http`, `async-fanout`) and NDJSON framing over TCP or Unix sockets.
+  - Typed PHP contracts and value objects (`HttpBatchRequest`, `HttpBatchResponse`, `HttpBatchResult`) over `SidecarTransportInterface`.
+- **Native PHP 8.4 performance integration (`ImageVariantGenerator`):**
+  - Pure Rust single-decode WebP variant core (`bridge-image-variants`) generating `[768, 960, 1536]` lossy WebP variants in one call using single-pass zero-copy decoding (`image 0.25.10`), `fast_image_resize 6.2.0` with reusable thread-local `Resizer` and `THREAD_SCRATCH` buffers, direct `libwebp-sys 0.9.6` YUV420 import (`use_argb = 0`, adaptive `thread_level`, zero-copy `vec_webp_writer`), and a persistent bounded 2-worker pool.
+  - Thin `ext-php-rs 0.16.5` PHP 8.4 extension (`laravel_rust_bridge`) with `catch_unwind` FFI panic guards, ABI version checking, custom security limit forwarding, and configurable WebP `effort` (`0..=6`).
+  - Pure PHP GD fallback (`GdImageVariantGenerator`) with identical output dimensions and comparable quality settings.
+- **Massive async fan-out module (`ConcurrentTaskRunner`):**
+  - `bridge-async-fanout` supporting up to 250,000 concurrent Tokio async wait jobs with live RSS and CPU reporting.
+- **Laravel 13 developer experience:**
+  - Composer auto-discovered `RustBridgeServiceProvider`, `BridgeManager`, `RustBridge` facade, `NativeFallbackTriggered` event, `GenerateScreenshotVariantsJob` (Horizon-compatible), and `php artisan rust-bridge:status`.
+  - Optional `CircuitBreakerTransport` decorator for fail-fast sidecar resilience.
+- **Security controls:**
+  - Header-first image decompression-bomb limits (`ImageLimits`, `ImageInputValidator`) enforcing max input bytes, dimensions, megapixels, and variant counts before decoding across both PHP and Rust backends.
+  - Outbound HTTP `OutboundHttpPolicy` and `SafeDnsResolver` (`reqwest::dns::Resolve`) enforcing `http`/`https` schemes, header CR/LF/NUL rejection, zero-TOCTOU anti-DNS-rebinding SSRF blocking (`--block-private-networks`), host allowlisting (`--allowed-hosts`), disabled redirects under SSRF policy, URL credential redaction, and request/response body caps.
+  - Constant-time shared-secret sidecar authentication (`--auth-token-env`) with per-connection brute-force cutoff, fail-closed non-loopback TCP bind guard, `Debug`/`__debugInfo()` secret redaction, strict bounded frame allocation, reusable I/O buffers, connection semaphore, idle timeout, atomic `0600` Unix socket creation, and job path-traversal protection.
+- **Verification, example app, benchmarks, and docs:**
+  - Real Laravel 13 example application (`example-app/`), three-tier WebP benchmark (`benchmarks/run_all.php`), PHP vs Rust 100k concurrency and HTTP benchmark (`benchmarks/run_concurrency_bench.php`), ADR 0001, build guide (Linux + macOS), third-crate guide, ecosystem audit, and architecture/security documentation.

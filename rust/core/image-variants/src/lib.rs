@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use image::ImageReader;
+use image::{DynamicImage, ImageDecoder, ImageReader};
 use libwebp_sys::{
     WebPConfig, WebPEncode, WebPPicture, WebPPictureFree, WebPPictureImportRGB,
     WebPPictureImportRGBA, WebPValidateConfig,
@@ -38,8 +38,16 @@ pub const DEFAULT_EFFORT: u8 = 4;
 /// Maximum permitted output width or height in pixels.
 pub const MAX_DIMENSION: u32 = 16_384;
 
+/// Maximum scratch buffer retained per worker thread between calls (16 MiB).
+const MAX_RETAINED_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Pixel count threshold above which libwebp's internal multi-threaded encoder is enabled.
+/// Keeps smaller variants (768x432, 960x540) free of pthread wake overhead while accelerating 1536x864+.
+const LIBWEBP_MT_PIXEL_THRESHOLD: usize = 600_000;
+
 thread_local! {
     static THREAD_RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
+    static THREAD_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Errors returned when input validation, security limits, decoding, resizing, or encoding fails.
@@ -322,27 +330,24 @@ fn decode_once(
     input_bytes: &[u8],
     limits: ImageLimits,
 ) -> Result<DecodedPixels, ImageVariantError> {
-    let mut header_reader = ImageReader::new(Cursor::new(input_bytes))
-        .with_guessed_format()
-        .map_err(|error| ImageVariantError::Decode(error.to_string()))?;
-    header_reader.limits(limits.to_codec_limits());
-
-    let (header_w, header_h) = header_reader
-        .into_dimensions()
-        .map_err(|error| ImageVariantError::Decode(error.to_string()))?;
-    limits.check_dimensions(header_w, header_h)?;
-
     let mut reader = ImageReader::new(Cursor::new(input_bytes))
         .with_guessed_format()
         .map_err(|error| ImageVariantError::Decode(error.to_string()))?;
     reader.limits(limits.to_codec_limits());
 
-    let decoded = reader
-        .decode()
+    // Inspect dimensions from the single decoder instance before allocating pixel buffers.
+    let decoder = reader
+        .into_decoder()
+        .map_err(|error| ImageVariantError::Decode(error.to_string()))?;
+    let (header_w, header_h) = decoder.dimensions();
+    limits.check_dimensions(header_w, header_h)?;
+
+    let decoded = DynamicImage::from_decoder(decoder)
         .map_err(|error| ImageVariantError::Decode(error.to_string()))?;
 
+    // Use `into_rgb8`/`into_rgba8` so RGB8/RGBA8 decodes move ownership with zero pixel copy.
     let source = if decoded.color().has_alpha() {
-        let rgba = decoded.to_rgba8();
+        let rgba = decoded.into_rgba8();
         let (width, height) = rgba.dimensions();
         DecodedPixels::Rgba {
             width,
@@ -350,7 +355,7 @@ fn decode_once(
             data: rgba.into_raw(),
         }
     } else {
-        let rgb = decoded.to_rgb8();
+        let rgb = decoded.into_rgb8();
         let (width, height) = rgb.dimensions();
         DecodedPixels::Rgb {
             width,
@@ -402,31 +407,63 @@ pub(crate) fn render_variant(
 
             let resize_options =
                 ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom));
-            let mut dst = Image::new(target_width, target_height, source.pixel_type());
+            let needed_bytes = (target_width as usize)
+                .checked_mul(target_height as usize)
+                .and_then(|px| px.checked_mul(source.pixel_type().size()))
+                .ok_or_else(|| ImageVariantError::Resize {
+                    width: target_width,
+                    height: target_height,
+                    reason: "target pixel buffer size overflow".to_owned(),
+                })?;
 
-            THREAD_RESIZER.with(|cell| {
-                cell.borrow_mut()
-                    .resize(&src_view, &mut dst, Some(&resize_options))
-                    .map_err(|error| ImageVariantError::Resize {
-                        width: target_width,
-                        height: target_height,
-                        reason: error.to_string(),
-                    })
-            })?;
-            let resize_ms = resize_started.elapsed().as_secs_f64() * 1000.0;
+            // Reuse a per-thread scratch buffer to eliminate per-call multi-MiB mmap/page-fault overhead.
+            THREAD_SCRATCH.with(|scratch_cell| {
+                let mut scratch = scratch_cell.borrow_mut();
+                if scratch.len() < needed_bytes {
+                    scratch.resize(needed_bytes, 0);
+                }
 
-            let encode_started = Instant::now();
-            let bytes = encode_webp_yuv(
-                dst.buffer(),
-                source.has_alpha(),
-                target_width,
-                target_height,
-                quality,
-                effort,
-            )?;
-            let encode_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
+                let mut dst = Image::from_slice_u8(
+                    target_width,
+                    target_height,
+                    &mut scratch[..needed_bytes],
+                    source.pixel_type(),
+                )
+                .map_err(|error| ImageVariantError::Resize {
+                    width: target_width,
+                    height: target_height,
+                    reason: error.to_string(),
+                })?;
 
-            (resize_ms, encode_ms, bytes)
+                THREAD_RESIZER.with(|cell| {
+                    cell.borrow_mut()
+                        .resize(&src_view, &mut dst, Some(&resize_options))
+                        .map_err(|error| ImageVariantError::Resize {
+                            width: target_width,
+                            height: target_height,
+                            reason: error.to_string(),
+                        })
+                })?;
+                let resize_ms = resize_started.elapsed().as_secs_f64() * 1000.0;
+
+                let encode_started = Instant::now();
+                let bytes = encode_webp_yuv(
+                    &scratch[..needed_bytes],
+                    source.has_alpha(),
+                    target_width,
+                    target_height,
+                    quality,
+                    effort,
+                )?;
+                let encode_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
+
+                if scratch.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+                    scratch.truncate(MAX_RETAINED_SCRATCH_BYTES);
+                    scratch.shrink_to_fit();
+                }
+
+                Ok::<(f64, f64, Vec<u8>), ImageVariantError>((resize_ms, encode_ms, bytes))
+            })?
         };
 
     let size_bytes = encoded.len();
@@ -529,11 +566,12 @@ fn encode_webp_yuv(
         height,
         reason: "failed to initialize WebPConfig".to_owned(),
     })?;
+    let pixel_count = (width as usize).saturating_mul(height as usize);
     config.lossless = 0;
     config.quality = f32::from(quality);
     config.method = i32::from(effort);
     config.alpha_compression = 1;
-    config.thread_level = 1;
+    config.thread_level = i32::from(pixel_count >= LIBWEBP_MT_PIXEL_THRESHOLD);
 
     let valid = unsafe { WebPValidateConfig(&raw const config) };
     if valid == 0 {

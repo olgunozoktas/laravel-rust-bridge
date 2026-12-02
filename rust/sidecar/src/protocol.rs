@@ -90,6 +90,12 @@ impl ModuleRegistry {
         self
     }
 
+    /// Returns `true` when shared-secret authentication is active.
+    #[must_use]
+    pub fn is_auth_enabled(&self) -> bool {
+        self.auth.is_enabled()
+    }
+
     /// Authenticates and dispatches a decoded RPC request to the matching registered module.
     pub async fn dispatch(&self, request: RpcRequest) -> RpcResponse {
         let id = request.id;

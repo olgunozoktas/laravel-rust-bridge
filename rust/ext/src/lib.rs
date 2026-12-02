@@ -5,13 +5,15 @@
 
 #![cfg_attr(windows, feature(abi_vectorcall))]
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use bridge_image_variants::{
-    DEFAULT_EFFORT, ImageVariantError, generate_webp_variants_with_effort,
+    DEFAULT_EFFORT, ImageLimits, ImageVariantError, generate_webp_variants_with_limits,
 };
 use ext_php_rs::binary::Binary;
 use ext_php_rs::binary_slice::BinarySlice;
 use ext_php_rs::prelude::*;
-use ext_php_rs::types::ZendHashTable;
+use ext_php_rs::types::{ZendHashTable, Zval};
 
 /// ABI contract version checked by PHP's `NativeExtensionDetector`.
 /// Increment whenever exported function signatures or return array shapes change incompatibly.
@@ -33,15 +35,38 @@ pub fn laravel_rust_bridge_abi_version() -> i64 {
 ///
 /// Optional `effort` (`0..=6`, default `4`) controls libwebp's compression method; `4` matches PHP
 /// GD's fixed default while lower values (e.g. `2`) trade a small byte increase for faster encoding.
+/// Optional `limits` overrides default security limits (`max_input_bytes`, `max_source_width`,
+/// `max_source_height`, `max_source_pixels`, `max_variants`).
 #[php_function]
 pub fn laravel_rust_bridge_generate_webp_variants(
     image_bytes: BinarySlice<'_, u8>,
     widths: Vec<i64>,
     quality: i64,
     effort: Option<i64>,
+    limits: Option<&ZendHashTable>,
+) -> PhpResult<ext_php_rs::boxed::ZBox<ZendHashTable>> {
+    // Never allow a Rust panic to unwind across the Zend Engine C ABI boundary.
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        run_generate_webp_variants(image_bytes.as_ref(), &widths, quality, effort, limits)
+    }));
+
+    match outcome {
+        Ok(result) => result,
+        Err(_) => Err(PhpException::from_message(
+            "PROCESSING_ERROR: unexpected panic inside native Rust extension".to_owned(),
+        )),
+    }
+}
+
+fn run_generate_webp_variants(
+    image_bytes: &[u8],
+    widths: &[i64],
+    quality: i64,
+    effort: Option<i64>,
+    limits_table: Option<&ZendHashTable>,
 ) -> PhpResult<ext_php_rs::boxed::ZBox<ZendHashTable>> {
     let mut target_widths = Vec::with_capacity(widths.len());
-    for width in widths {
+    for &width in widths {
         if width <= 0 || width > i64::from(u32::MAX) {
             return Err(PhpException::from_message(format!(
                 "INVALID_INPUT: width {width} must be a positive 32-bit integer"
@@ -68,11 +93,14 @@ pub fn laravel_rust_bridge_generate_webp_variants(
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let effort_u8 = effort_i64 as u8;
 
-    let batch = generate_webp_variants_with_effort(
-        image_bytes.as_ref(),
+    let limits = parse_limits(limits_table)?;
+
+    let batch = generate_webp_variants_with_limits(
+        image_bytes,
         &target_widths,
         quality_u8,
         effort_u8,
+        limits,
     )
     .map_err(map_image_error)?;
 
@@ -95,6 +123,48 @@ pub fn laravel_rust_bridge_generate_webp_variants(
     result.insert("variants", variants_table)?;
 
     Ok(result)
+}
+
+fn parse_limits(table: Option<&ZendHashTable>) -> PhpResult<ImageLimits> {
+    let mut limits = ImageLimits::default();
+    let Some(table) = table else {
+        return Ok(limits);
+    };
+
+    if let Some(value) = extract_positive_limit(table, "max_input_bytes")? {
+        limits.max_input_bytes = usize::try_from(value).unwrap_or(usize::MAX);
+    }
+    if let Some(value) = extract_positive_limit(table, "max_source_width")? {
+        limits.max_source_width = u32::try_from(value).unwrap_or(u32::MAX);
+    }
+    if let Some(value) = extract_positive_limit(table, "max_source_height")? {
+        limits.max_source_height = u32::try_from(value).unwrap_or(u32::MAX);
+    }
+    if let Some(value) = extract_positive_limit(table, "max_source_pixels")? {
+        limits.max_source_pixels = u64::try_from(value).unwrap_or(u64::MAX);
+    }
+    if let Some(value) = extract_positive_limit(table, "max_variants")? {
+        limits.max_variants = usize::try_from(value).unwrap_or(usize::MAX);
+    }
+
+    Ok(limits)
+}
+
+fn extract_positive_limit(table: &ZendHashTable, key: &str) -> PhpResult<Option<i64>> {
+    let Some(zv) = table.get(key) else {
+        return Ok(None);
+    };
+    let Some(value) = Zval::long(zv) else {
+        return Err(PhpException::from_message(format!(
+            "INVALID_INPUT: limit `{key}` must be a positive integer"
+        )));
+    };
+    if value <= 0 {
+        return Err(PhpException::from_message(format!(
+            "INVALID_INPUT: limit `{key}` must be a positive integer"
+        )));
+    }
+    Ok(Some(value))
 }
 
 fn map_image_error(error: ImageVariantError) -> PhpException {

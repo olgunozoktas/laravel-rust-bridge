@@ -1,23 +1,33 @@
 //! Constant-time shared-secret authentication helper for the sidecar RPC layer.
 
-/// Compares two byte slices in constant time with respect to their contents.
+use std::fmt;
+use std::hint::black_box;
+
+/// Compares two byte slices in constant time without an early-exit branch on content mismatch.
 #[must_use]
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-
-    let mut diff: u8 = 0;
+    let mut diff: usize = left.len() ^ right.len();
     for (&a, &b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
+        diff |= usize::from(a ^ b);
     }
-    diff == 0
+    black_box(diff) == 0
 }
 
 /// Optional shared-secret verifier configured from an environment variable.
-#[derive(Clone, Debug, Default)]
+///
+/// Implements a custom [`fmt::Debug`] so the raw secret can never appear in logs or panic output.
+#[derive(Clone, Default)]
 pub struct AuthGuard {
     expected: Option<String>,
+}
+
+impl fmt::Debug for AuthGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthGuard")
+            .field("enabled", &self.expected.is_some())
+            .field("expected", &self.expected.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl AuthGuard {
@@ -47,5 +57,31 @@ impl AuthGuard {
             }
             (Some(_), None) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verifies_tokens_in_constant_time_and_redacts_debug() {
+        assert!(constant_time_eq(b"secret-123", b"secret-123"));
+        assert!(!constant_time_eq(b"secret-123", b"secret-124"));
+        assert!(!constant_time_eq(b"secret", b"secret-longer"));
+
+        let disabled = AuthGuard::disabled();
+        assert!(!disabled.is_enabled());
+        assert!(disabled.verify(None));
+
+        let enabled = AuthGuard::with_token("top-secret-token".to_owned());
+        assert!(enabled.is_enabled());
+        assert!(!enabled.verify(None));
+        assert!(!enabled.verify(Some("wrong")));
+        assert!(enabled.verify(Some("top-secret-token")));
+
+        let rendered = format!("{enabled:?}");
+        assert!(!rendered.contains("top-secret-token"));
+        assert!(rendered.contains("[REDACTED]"));
     }
 }
