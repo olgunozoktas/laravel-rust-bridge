@@ -4,6 +4,31 @@ All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-02
+
+### Changed (Breaking)
+
+- **Separated pure bridge core from reference Rust extensions:**
+  - `src/` and `config/rust_bridge.php` now contain only the Laravel ↔ Rust bridge core (`BridgeManager`, `RustBridgeServiceProvider`, `RustBridge`, `RustBridgeStatusCommand`, `RustModuleDefinition`, `NativeModuleDefinition`, `SidecarModuleDefinition`, `BridgeContext`, `NativeExtensionSpec`, `NativeExtensionDetector`, `NativeExtensionRegistry`, `SidecarManager`, `SidecarEndpointConfig`, `SidecarTransport`, `CircuitBreakerTransport`).
+  - Moved the three reference modules out of `src/` and `rust/` into standalone extensions under `examples/`:
+    - `examples/image-variants/` (`Olgun\RustBridge\Examples\ImageVariants\*`, native PHP extension `laravel_rust_image_variants`, crate `laravel-rust-image-variants-ext`).
+    - `examples/laravel-http/` (`Olgun\RustBridge\Examples\LaravelHttp\*`, standalone sidecar binary `laravel-rust-http-sidecar`, powered by pinned `laravel-rust = "=0.1.4"`).
+    - `examples/async-fanout/` (`Olgun\RustBridge\Examples\AsyncFanout\*`, standalone sidecar binary `laravel-rust-async-fanout-sidecar`).
+  - Turned `rust/sidecar/` (`laravel_rust_bridge_sidecar`) into a pure reusable Tokio RPC server library crate with zero domain crate dependencies.
+  - Slimmed root `composer.json` runtime dependencies to `php ^8.4`, `ext-json`, `illuminate/contracts ^13.0`, and `illuminate/support ^13.0` (moved `ext-gd` and `illuminate/queue` to `require-dev`/`suggest`).
+
+### Added
+
+- **SOLID third-party plugin SDK (no fork required):**
+  - Open/Closed `RustModuleDefinition` contract, `NativeModuleDefinition`, `SidecarModuleDefinition`, `BridgeContext` mediator, `NativeExtensionRegistry`, `NativeExtensionSpec`, `SidecarManager`, and `SidecarEndpointConfig` with `[REDACTED]` secret redaction.
+  - `RustBridge::registerModule()`, `registerNativeModule()`, `registerSidecarModule()`, `registerSidecar()`, `overrideDetector()`, `module()`, `hasModule()`, `registeredModules()`, `detector()`, and `sidecar()`.
+  - Multi-sidecar diagnostics and live module reporting in `php artisan rust-bridge:status`.
+  - Documentation guides: `docs/building-a-third-party-package.md`, `docs/protocol-v1.md`, per-example READMEs under `examples/*/README.md`, and project `AGENTS.md`.
+
+### Security
+
+- Cleared placeholder `base64:` `APP_KEY` values from `example-app/.env.example` and `example-app/config/app.php` with a regression test.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

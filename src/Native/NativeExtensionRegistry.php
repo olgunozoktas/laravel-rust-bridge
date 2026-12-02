@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Olgun\RustBridge\Native;
 
-use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Contracts\Foundation\Application;
 use Olgun\RustBridge\Data\NativeExtensionSpec;
@@ -19,6 +18,9 @@ final class NativeExtensionRegistry
     /** @var array<string, NativeExtensionDetector> */
     private array $detectors = [];
 
+    /** @var array<string, NativeExtensionDetector> */
+    private array $overrides = [];
+
     /** @var array<string, bool> */
     private array $fallbackEventsDispatched = [];
 
@@ -27,15 +29,22 @@ final class NativeExtensionRegistry
     ) {}
 
     /**
-     * Returns a cached NativeExtensionDetector for any built-in or third-party extension spec.
+     * Registers a custom detector override for an extension name (useful for testing or custom probes).
+     */
+    public function overrideDetector(string $extensionName, NativeExtensionDetector $detector): self
+    {
+        $this->overrides[$extensionName] = $detector;
+
+        return $this;
+    }
+
+    /**
+     * Returns a cached NativeExtensionDetector for any compiled native Rust extension spec.
      */
     public function detector(NativeExtensionSpec $spec): NativeExtensionDetector
     {
-        if ($spec->extensionName === $this->bundledExtensionName() && $this->app->bound(NativeExtensionDetector::class)) {
-            $bundled = $this->app->make(NativeExtensionDetector::class);
-            if ($bundled->extensionName() === $spec->extensionName) {
-                return $bundled;
-            }
+        if (isset($this->overrides[$spec->extensionName])) {
+            return $this->overrides[$spec->extensionName];
         }
 
         $cacheKey = $spec->extensionName.':'.$spec->expectedAbiVersion.':'.implode(',', $spec->allRequiredFunctions());
@@ -59,13 +68,5 @@ final class NativeExtensionRegistry
         /** @var Dispatcher $events */
         $events = $this->app->make(Dispatcher::class);
         $events->dispatch(new NativeFallbackTriggered($status));
-    }
-
-    private function bundledExtensionName(): string
-    {
-        /** @var ConfigRepository $config */
-        $config = $this->app->make('config');
-
-        return (string) $config->get('rust_bridge.native.extension', 'laravel_rust_bridge');
     }
 }

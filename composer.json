@@ -1,6 +1,6 @@
 {
     "name": "olgunozoktas/laravel-rust-bridge",
-    "description": "Use selected Rust crates and first-party Laravel Rust components from Laravel 13 and PHP 8.4 applications via native ext-php-rs extensions and a long-lived Tokio sidecar.",
+    "description": "Pure Laravel 13 and PHP 8.4 integration bridge for connecting independent Rust ext-php-rs extensions and Tokio sidecar daemons — including first-party Laravel Rust components.",
     "type": "library",
     "license": "MIT",
     "homepage": "https://github.com/olgunozoktas/laravel-rust-bridge",
@@ -17,15 +17,12 @@
     "require": {
         "php": "^8.4",
         "ext-json": "*",
-        "illuminate/bus": "^13.0",
         "illuminate/contracts": "^13.0",
-        "illuminate/queue": "^13.0",
         "illuminate/support": "^13.0"
     },
     "suggest": {
-        "ext-gd": "Required for the pure PHP fallback of the built-in ImageVariantGenerator example when the native Rust extension is unavailable.",
-        "ext-laravel_rust_bridge": "Native PHP 8.4 extension compiled from rust/ext for in-process Rust execution.",
-        "laravel/horizon": "Monitor and scale queued jobs such as the built-in GenerateScreenshotVariantsJob example on Redis queues."
+        "ext-gd": "Required only if you run the pure PHP fallback inside examples/image-variants.",
+        "laravel/horizon": "Monitor and scale queued Laravel jobs backed by native Rust extensions."
     },
     "require-dev": {
         "orchestra/testbench": "^11.0",
@@ -39,6 +36,9 @@
     },
     "autoload-dev": {
         "psr-4": {
+            "Olgun\\RustBridge\\Examples\\AsyncFanout\\": "examples/async-fanout/src/",
+            "Olgun\\RustBridge\\Examples\\ImageVariants\\": "examples/image-variants/src/",
+            "Olgun\\RustBridge\\Examples\\LaravelHttp\\": "examples/laravel-http/src/",
             "Olgun\\RustBridge\\Tests\\": "tests/"
         }
     },

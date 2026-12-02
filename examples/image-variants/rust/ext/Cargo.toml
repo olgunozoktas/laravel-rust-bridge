@@ -1,0 +1,15 @@
+[package]
+name = "laravel-rust-image-variants-ext"
+description = "Standalone example ext-php-rs PHP 8.4 extension for single-decode WebP variants integrating with laravel-rust-bridge."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "laravel_rust_image_variants"
+crate-type = ["cdylib"]
+
+[dependencies]
+bridge-image-variants.workspace = true
+ext-php-rs.workspace = true

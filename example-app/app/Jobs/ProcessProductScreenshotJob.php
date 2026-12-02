@@ -7,7 +7,7 @@ namespace App\Jobs;
 use Illuminate\Contracts\Filesystem\Factory as FilesystemFactory;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
-use Olgun\RustBridge\Contracts\ImageVariantGenerator;
+use Olgun\RustBridge\Examples\ImageVariants\Contracts\ImageVariantGenerator;
 
 /**
  * Example application Horizon job demonstrating dependency injection of ImageVariantGenerator.

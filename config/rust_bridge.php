@@ -5,44 +5,31 @@ declare(strict_types=1);
 return [
     /*
     |--------------------------------------------------------------------------
-    | Native Extension (ext-php-rs) Settings
+    | Default Native Extension (ext-php-rs) Mode
     |--------------------------------------------------------------------------
     |
-    | Supported modes:
+    | Default backend policy used by native Rust modules unless a module
+    | configures its own backend mode:
     | - "auto": Use the native Rust extension when loaded and ABI-compatible;
-    |           fall back to the pure PHP implementation otherwise (and dispatch
-    |           NativeFallbackTriggered once per process).
+    |           fall back to the module's PHP implementation otherwise and
+    |           dispatch NativeFallbackTriggered once per extension.
     | - "native": Require the native Rust extension and throw a descriptive
-    |             NativeExtensionException if it is missing or incompatible.
-    | - "php": Always use the pure PHP fallback implementation.
+    |             NativeExtensionException if missing or incompatible.
+    | - "php": Always use the module's pure PHP fallback implementation.
     |
     */
     'native' => [
         'backend' => env('RUST_BRIDGE_NATIVE_BACKEND', 'auto'),
-        'extension' => 'laravel_rust_bridge',
-        'expected_abi_version' => 1,
-        'image_variants' => [
-            'default_widths' => [768, 960, 1536],
-            'default_quality' => 80,
-            'default_effort' => (int) env('RUST_BRIDGE_WEBP_EFFORT', 4),
-            'limits' => [
-                'max_input_bytes' => (int) env('RUST_BRIDGE_MAX_IMAGE_BYTES', 33_554_432),
-                'max_source_width' => (int) env('RUST_BRIDGE_MAX_IMAGE_WIDTH', 16_384),
-                'max_source_height' => (int) env('RUST_BRIDGE_MAX_IMAGE_HEIGHT', 16_384),
-                'max_source_pixels' => (int) env('RUST_BRIDGE_MAX_IMAGE_PIXELS', 40_000_000),
-                'max_variants' => (int) env('RUST_BRIDGE_MAX_IMAGE_VARIANTS', 16),
-            ],
-        ],
     ],
 
     /*
     |--------------------------------------------------------------------------
-    | Long-Lived Tokio Sidecar Settings
+    | Default Long-Lived Tokio Sidecar Connection
     |--------------------------------------------------------------------------
     |
-    | Modules that need a long-lived async Tokio runtime (such as the first-party
-    | Laravel Rust HTTP client) run inside the `laravel-rust-bridge-sidecar`
-    | daemon and speak NDJSON over TCP or a Unix domain socket.
+    | Out-of-process Rust modules speaking the Laravel Rust Bridge NDJSON RPC
+    | Protocol v1 connect to this default sidecar unless they specify a named
+    | sidecar connection under `sidecars`.
     |
     | Security: set RUST_BRIDGE_SIDECAR_TOKEN in both Laravel and the sidecar
     | (--auth-token-env RUST_BRIDGE_SIDECAR_TOKEN) in production environments.
@@ -59,28 +46,22 @@ return [
             'failure_threshold' => (int) env('RUST_BRIDGE_CIRCUIT_FAILURE_THRESHOLD', 5),
             'cooldown_seconds' => (float) env('RUST_BRIDGE_CIRCUIT_COOLDOWN_SECONDS', 10.0),
         ],
-        'http' => [
-            'default_max_concurrency' => (int) env('RUST_BRIDGE_HTTP_MAX_CONCURRENCY', 16),
-        ],
     ],
 
     /*
     |--------------------------------------------------------------------------
-    | Additional Third-Party Sidecar Connections
+    | Named Sidecar Connections (Third-Party & Standalone Rust Daemons)
     |--------------------------------------------------------------------------
     |
-    | Third-party Composer packages shipping their own Rust Tokio sidecar daemon
-    | speaking the Laravel Rust Bridge NDJSON RPC Protocol v1 can be configured
-    | here (or registered programmatically via RustBridge::registerSidecar()).
+    | Register any number of independent Rust Tokio sidecar daemons speaking
+    | NDJSON RPC Protocol v1 here or programmatically via
+    | RustBridge::registerSidecar().
     |
     | Example:
     | 'sidecars' => [
-    |     'acme-search' => [
-    |         'endpoint' => env('ACME_SEARCH_ENDPOINT', 'unix:///run/acme-search.sock'),
-    |         'auth_token' => env('ACME_SEARCH_TOKEN'),
-    |         'connect_timeout_seconds' => 2.0,
-    |         'read_timeout_seconds' => 30.0,
-    |         'persistent' => true,
+    |     'laravel-http' => [
+    |         'endpoint' => env('LARAVEL_RUST_HTTP_SIDECAR', 'unix:///run/laravel-rust-http.sock'),
+    |         'auth_token' => env('LARAVEL_RUST_HTTP_TOKEN'),
     |         'circuit_breaker' => ['enabled' => true, 'failure_threshold' => 5, 'cooldown_seconds' => 10.0],
     |     ],
     | ],

@@ -11,51 +11,27 @@ final class RustBridgeStatusCommand extends Command
 {
     protected $signature = 'rust-bridge:status {--no-probe : Skip connecting to live Rust sidecars}';
 
-    protected $description = 'Display Laravel Rust Bridge native extensions, registered modules, sidecar health, and security settings';
+    protected $description = 'Display Laravel Rust Bridge settings, registered modules, and live sidecar health';
 
     public function handle(BridgeManager $bridge): int
     {
         $probe = ! (bool) $this->option('no-probe');
         $diag = $bridge->diagnostics(probeSidecar: $probe);
 
-        $this->components->twoColumnDetail('Configured native mode', $diag->configuredMode->value);
-        $this->components->twoColumnDetail('Active image backend', $diag->activeImageBackend);
-        $this->components->twoColumnDetail(
-            'Native extension',
-            $diag->nativeStatus->loaded
-                ? sprintf(
-                    'loaded (v%s, ABI %s / expected %d, %s)',
-                    $diag->nativeStatus->version ?? 'unknown',
-                    (string) ($diag->nativeStatus->abiVersion ?? 'n/a'),
-                    $diag->nativeStatus->expectedAbiVersion,
-                    $diag->nativeStatus->compatible ? 'compatible' : 'INCOMPATIBLE',
-                )
-                : 'not loaded',
-        );
-
-        $this->components->twoColumnDetail(
-            'Image security limits',
-            sprintf(
-                'max %d MiB, max %d MP, max %d variants',
-                (int) round($diag->imageLimits['max_input_bytes'] / (1024 * 1024)),
-                (int) round($diag->imageLimits['max_source_pixels'] / 1_000_000),
-                $diag->imageLimits['max_variants'],
-            ),
-        );
-
-        $this->components->twoColumnDetail('Sidecar endpoint', $diag->sidecarEndpoint);
-        $this->components->twoColumnDetail('Sidecar auth token', $diag->sidecarAuthConfigured ? 'configured' : 'disabled');
-        $this->components->twoColumnDetail('Sidecar circuit breaker', $diag->circuitBreakerEnabled ? 'enabled' : 'disabled');
+        $this->components->twoColumnDetail('Default native mode', $diag->configuredMode->value);
+        $this->components->twoColumnDetail('Default sidecar endpoint', $diag->sidecarEndpoint);
+        $this->components->twoColumnDetail('Default sidecar auth', $diag->sidecarAuthConfigured ? 'configured' : 'disabled');
+        $this->components->twoColumnDetail('Default circuit breaker', $diag->circuitBreakerEnabled ? 'enabled' : 'disabled');
 
         $hasFailure = false;
 
         if (! $probe) {
-            $this->components->twoColumnDetail('Sidecar live probe', 'skipped (--no-probe)');
+            $this->components->twoColumnDetail('Default sidecar probe', 'skipped (--no-probe)');
         } elseif ($diag->sidecarHealth !== null) {
             /** @var list<string> $modules */
             $modules = is_array($diag->sidecarHealth['modules'] ?? null) ? $diag->sidecarHealth['modules'] : [];
             $this->components->twoColumnDetail(
-                'Sidecar live probe',
+                'Default sidecar probe',
                 sprintf(
                     'OK (v%s, protocol %s, modules: %s)',
                     (string) ($diag->sidecarHealth['sidecar_version'] ?? 'unknown'),
@@ -65,7 +41,7 @@ final class RustBridgeStatusCommand extends Command
             );
         } else {
             $hasFailure = true;
-            $this->components->twoColumnDetail('Sidecar live probe', 'UNREACHABLE');
+            $this->components->twoColumnDetail('Default sidecar probe', 'UNREACHABLE');
             if ($diag->sidecarError !== null) {
                 $this->components->warn($diag->sidecarError);
             }
@@ -96,8 +72,10 @@ final class RustBridgeStatusCommand extends Command
             }
         }
 
-        if ($diag->modules !== []) {
-            $this->newLine();
+        $this->newLine();
+        if ($diag->modules === []) {
+            $this->components->twoColumnDetail('Registered Rust modules', 'none');
+        } else {
             $this->components->twoColumnDetail('<fg=gray>Registered Rust modules</>', '<fg=gray>Status / Transport</>');
             foreach ($diag->modules as $module) {
                 $label = $module->package !== null

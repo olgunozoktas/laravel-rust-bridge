@@ -9,9 +9,6 @@ use InvalidArgumentException;
 /**
  * Declares a compiled native PHP extension (typically built with ext-php-rs) so
  * NativeExtensionDetector and BridgeManager can probe, ABI-verify, and report it.
- *
- * Third-party packages can instantiate this for their own independent `.so`/`.dylib`
- * extensions without modifying or forking laravel-rust-bridge.
  */
 final readonly class NativeExtensionSpec
 {
@@ -50,26 +47,6 @@ final readonly class NativeExtensionSpec
             requiredFunctions: array_values(array_unique($requiredFunctions)),
             versionFunction: $extensionName.'_version',
             abiVersionFunction: $extensionName.'_abi_version',
-        );
-    }
-
-    /**
-     * Spec for the bundled `laravel_rust_bridge` native extension.
-     */
-    public static function bundled(
-        string $extensionName = 'laravel_rust_bridge',
-        int $expectedAbiVersion = 1,
-    ): self {
-        return new self(
-            extensionName: $extensionName,
-            expectedAbiVersion: $expectedAbiVersion,
-            requiredFunctions: [
-                'laravel_rust_bridge_version',
-                'laravel_rust_bridge_abi_version',
-                'laravel_rust_bridge_generate_webp_variants',
-            ],
-            versionFunction: 'laravel_rust_bridge_version',
-            abiVersionFunction: 'laravel_rust_bridge_abi_version',
         );
     }
 

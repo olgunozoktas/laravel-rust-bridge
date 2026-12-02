@@ -1,0 +1,160 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Olgun\RustBridge\Examples\ImageVariants\Php;
+
+use GdImage;
+use Olgun\RustBridge\Examples\ImageVariants\Contracts\ImageVariantGenerator;
+use Olgun\RustBridge\Examples\ImageVariants\Data\ImageVariant;
+use Olgun\RustBridge\Examples\ImageVariants\Data\ImageVariantBatch;
+use Olgun\RustBridge\Examples\ImageVariants\Exceptions\InvalidImageInputException;
+use Olgun\RustBridge\Examples\ImageVariants\Support\ImageInputValidator;
+use Olgun\RustBridge\Exceptions\RustBridgeException;
+
+final class GdImageVariantGenerator implements ImageVariantGenerator
+{
+    private readonly ImageInputValidator $validator;
+
+    public function __construct(?ImageInputValidator $validator = null)
+    {
+        $this->validator = $validator ?? new ImageInputValidator;
+    }
+
+    public function generateWebpVariants(
+        string $imageBytes,
+        array $widths = self::DEFAULT_WIDTHS,
+        int $quality = self::DEFAULT_QUALITY,
+        int $effort = self::DEFAULT_EFFORT,
+    ): ImageVariantBatch {
+        $this->assertGdWebpSupport();
+        $this->validator->validateParameters($imageBytes, $widths, $quality, $effort);
+        // Check header dimensions before GD allocates a full pixel bitmap (decompression-bomb guard).
+        $this->validator->validateImageHeader($imageBytes);
+
+        // Decode input bytes once and reuse the source GdImage across every target width.
+        $source = @imagecreatefromstring($imageBytes);
+        if (! $source instanceof GdImage) {
+            throw new InvalidImageInputException('Failed to decode input image bytes with PHP GD.');
+        }
+
+        if (! imageistruecolor($source)) {
+            imagepalettetotruecolor($source);
+        }
+        imagealphablending($source, true);
+        imagesavealpha($source, true);
+
+        $sourceWidth = imagesx($source);
+        $sourceHeight = imagesy($source);
+
+        if ($sourceWidth <= 0 || $sourceHeight <= 0) {
+            throw new InvalidImageInputException('Decoded image has invalid dimensions.');
+        }
+
+        $variants = [];
+
+        foreach ($widths as $targetWidth) {
+            $targetHeight = $this->proportionalHeight($sourceWidth, $sourceHeight, $targetWidth);
+
+            if ($targetWidth === $sourceWidth && $targetHeight === $sourceHeight) {
+                $webpBytes = $this->encodeWebp($source, $quality, $targetWidth, $targetHeight);
+            } else {
+                $canvas = imagecreatetruecolor($targetWidth, $targetHeight);
+                if (! $canvas instanceof GdImage) {
+                    throw new RustBridgeException(
+                        sprintf('Failed to allocate GD canvas for %dx%d.', $targetWidth, $targetHeight),
+                    );
+                }
+
+                imagealphablending($canvas, false);
+                imagesavealpha($canvas, true);
+
+                $resampled = imagecopyresampled(
+                    $canvas,
+                    $source,
+                    0,
+                    0,
+                    0,
+                    0,
+                    $targetWidth,
+                    $targetHeight,
+                    $sourceWidth,
+                    $sourceHeight,
+                );
+
+                if (! $resampled) {
+                    throw new RustBridgeException(
+                        sprintf('Failed to resample image to %dx%d.', $targetWidth, $targetHeight),
+                    );
+                }
+
+                $webpBytes = $this->encodeWebp($canvas, $quality, $targetWidth, $targetHeight);
+                unset($canvas);
+            }
+
+            $variants[$targetWidth] = new ImageVariant(
+                width: $targetWidth,
+                height: $targetHeight,
+                bytes: $webpBytes,
+                sizeBytes: strlen($webpBytes),
+            );
+        }
+
+        unset($source);
+
+        return new ImageVariantBatch(
+            sourceWidth: $sourceWidth,
+            sourceHeight: $sourceHeight,
+            variants: $variants,
+            backend: $this->backendName(),
+            extensionVersion: null,
+        );
+    }
+
+    public function backendName(): string
+    {
+        return 'php-gd';
+    }
+
+    private function proportionalHeight(int $sourceWidth, int $sourceHeight, int $targetWidth): int
+    {
+        if ($targetWidth === $sourceWidth) {
+            return $sourceHeight;
+        }
+
+        $scaled = (int) max(1, round(($sourceHeight * $targetWidth) / $sourceWidth));
+
+        return min($scaled, self::MAX_DIMENSION);
+    }
+
+    private function encodeWebp(GdImage $image, int $quality, int $width, int $height): string
+    {
+        ob_start();
+        $ok = imagewebp($image, null, $quality);
+        $bytes = ob_get_clean();
+
+        if (! $ok || ! is_string($bytes) || strlen($bytes) < 12 || substr($bytes, 0, 4) !== 'RIFF' || substr($bytes, 8, 4) !== 'WEBP') {
+            throw new RustBridgeException(
+                sprintf('PHP GD failed to encode %dx%d WebP variant.', $width, $height),
+            );
+        }
+
+        return $bytes;
+    }
+
+    private function assertGdWebpSupport(): void
+    {
+        if (! extension_loaded('gd') || ! function_exists('imagewebp')) {
+            throw new RustBridgeException(
+                'The PHP GD extension with WebP support is required for the pure PHP fallback backend.',
+            );
+        }
+
+        $info = gd_info();
+        if (($info['WebP Support'] ?? false) !== true) {
+            throw new RustBridgeException(
+                'PHP GD is loaded, but it was compiled without WebP support.',
+            );
+        }
+    }
+}

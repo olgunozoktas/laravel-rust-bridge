@@ -19,10 +19,10 @@ declare(strict_types=1);
  *        PHP fresh curl_multi per request (PHP-FPM / Horizon model) vs long-lived laravel-rust sidecar connection pool
  */
 
-use Olgun\RustBridge\Data\HttpBatchRequest;
-use Olgun\RustBridge\Sidecar\LaravelRustHttpClient;
+use Olgun\RustBridge\Examples\AsyncFanout\TokioConcurrentTaskRunner;
+use Olgun\RustBridge\Examples\LaravelHttp\Data\HttpBatchRequest;
+use Olgun\RustBridge\Examples\LaravelHttp\LaravelRustHttpClient;
 use Olgun\RustBridge\Sidecar\SidecarTransport;
-use Olgun\RustBridge\Sidecar\TokioConcurrentTaskRunner;
 use Olgun\RustBridge\Tests\Support\ProcessHelper;
 
 $root = dirname(__DIR__);
@@ -33,16 +33,22 @@ $options = getopt('', ['json-out::', 'skip-http']);
 $jsonOut = isset($options['json-out']) ? (string) $options['json-out'] : null;
 $skipHttp = array_key_exists('skip-http', $options);
 
-$sidecarBin = $root.'/target/release/laravel-rust-bridge-sidecar';
+$fanoutSidecarBin = $root.'/target/release/laravel-rust-async-fanout-sidecar';
+$httpSidecarBin = $root.'/target/release/laravel-rust-http-sidecar';
 $benchBin = $root.'/target/release/laravel-rust-bridge-bench';
 
-if (! is_file($sidecarBin) || ! is_file($benchBin)) {
-    fwrite(STDERR, "Build release binaries first: cargo build --release -p laravel-rust-bridge-sidecar -p laravel-rust-bridge-bench\n");
+if (! is_file($fanoutSidecarBin) || (! $skipHttp && (! is_file($httpSidecarBin) || ! is_file($benchBin)))) {
+    fwrite(STDERR, "Build release binaries first: cargo build --release -p laravel-rust-async-fanout-sidecar -p laravel-rust-http-sidecar -p laravel-rust-bridge-bench\n");
     exit(1);
 }
 
-$sidecar = ProcessHelper::startAndWaitReady([
-    $sidecarBin,
+$fanoutSidecar = ProcessHelper::startAndWaitReady([
+    $fanoutSidecarBin,
+    '--listen',
+    'tcp://127.0.0.1:0',
+]);
+$httpSidecar = $skipHttp ? null : ProcessHelper::startAndWaitReady([
+    $httpSidecarBin,
     '--listen',
     'tcp://127.0.0.1:0',
 ]);
@@ -54,17 +60,29 @@ $httpServer = $skipHttp ? null : ProcessHelper::startAndWaitReady([
 ]);
 
 try {
-    $transport = new SidecarTransport(
-        endpoint: $sidecar->readyEndpoint,
+    $fanoutTransport = new SidecarTransport(
+        endpoint: $fanoutSidecar->readyEndpoint,
         connectTimeoutSeconds: 5.0,
         readTimeoutSeconds: 60.0,
         persistent: true,
     );
-    $taskRunner = new TokioConcurrentTaskRunner($transport);
-    $httpClient = new LaravelRustHttpClient($transport, defaultMaxConcurrency: 128);
+    $taskRunner = new TokioConcurrentTaskRunner($fanoutTransport);
 
-    // Warm up the sidecar transport once.
-    $health = $httpClient->health();
+    $httpClient = null;
+    $health = $fanoutTransport->call('system', 'health');
+    if ($httpSidecar !== null) {
+        $httpTransport = new SidecarTransport(
+            endpoint: $httpSidecar->readyEndpoint,
+            connectTimeoutSeconds: 5.0,
+            readTimeoutSeconds: 60.0,
+            persistent: true,
+        );
+        $httpClient = new LaravelRustHttpClient($httpTransport, defaultMaxConcurrency: 128);
+        $health = [
+            'async_fanout' => $health,
+            'laravel_http' => $httpClient->health(),
+        ];
+    }
 
     echo "\n=== Workload 1: Massive Async Fan-Out (1-second simulated I/O jobs) ===\n";
 
@@ -155,7 +173,7 @@ try {
     }
 
     $httpBench = null;
-    if ($httpServer !== null) {
+    if ($httpServer !== null && $httpClient !== null) {
         $baseUrl = $httpServer->readyEndpoint;
 
         echo "\n=== Workload 2: Real Concurrent HTTP Requests (Tokio keep-alive local server) ===\n";
@@ -237,7 +255,10 @@ try {
 
     echo "\n";
 } finally {
-    $sidecar->stop();
+    $fanoutSidecar->stop();
+    if ($httpSidecar !== null) {
+        $httpSidecar->stop();
+    }
     if ($httpServer !== null) {
         $httpServer->stop();
     }

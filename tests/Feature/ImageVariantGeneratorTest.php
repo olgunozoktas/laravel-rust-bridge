@@ -3,9 +3,10 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Storage;
-use Olgun\RustBridge\Contracts\ImageVariantGenerator;
-use Olgun\RustBridge\Exceptions\InvalidImageInputException;
-use Olgun\RustBridge\Jobs\GenerateScreenshotVariantsJob;
+use Olgun\RustBridge\Examples\ImageVariants\Contracts\ImageVariantGenerator;
+use Olgun\RustBridge\Examples\ImageVariants\Exceptions\InvalidImageInputException;
+use Olgun\RustBridge\Examples\ImageVariants\ImageVariantsServiceProvider;
+use Olgun\RustBridge\Examples\ImageVariants\Jobs\GenerateScreenshotVariantsJob;
 
 it('generates three WebP variants (768, 960, 1536) in one call via PHP GD fallback', function (): void {
     config()->set('rust_bridge.native.backend', 'php');
@@ -54,8 +55,8 @@ it('rejects invalid screenshot input bytes, widths, and quality via PHP GD', fun
 });
 
 it('generates identical dimensions via native ext-php-rs extension when loaded', function (): void {
-    if (! extension_loaded('laravel_rust_bridge')) {
-        $this->markTestSkipped('Run with `-d extension=target/release/liblaravel_rust_bridge.{so,dylib}` to execute native extension tests.');
+    if (! extension_loaded(ImageVariantsServiceProvider::EXTENSION_NAME)) {
+        $this->markTestSkipped('Run with `-d extension=target/release/liblaravel_rust_image_variants.{so,dylib}` to execute native extension tests.');
     }
 
     config()->set('rust_bridge.native.backend', 'native');
@@ -65,7 +66,7 @@ it('generates identical dimensions via native ext-php-rs extension when loaded',
     $batch = $generator->generateWebpVariants($this->syntheticPng(1920, 1080));
 
     expect($batch->backend)->toBe('native')
-        ->and($batch->extensionVersion)->toBe('0.1.0')
+        ->and($batch->extensionVersion)->toBe('0.2.0')
         ->and($batch->sourceWidth)->toBe(1920)
         ->and($batch->sourceHeight)->toBe(1080)
         ->and($batch->widths())->toBe([768, 960, 1536]);
