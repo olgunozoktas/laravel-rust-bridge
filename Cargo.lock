@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-async-fanout"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-image-variants"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fast_image_resize",
  "image",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-laravel-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "laravel-rust",
  "serde",
@@ -1900,8 +1900,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-rust-async-fanout-sidecar"
+version = "0.2.0"
+dependencies = [
+ "bridge-async-fanout",
+ "laravel-rust-bridge-sidecar",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "laravel-rust-bridge-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bridge-image-variants",
  "libc",
@@ -1911,19 +1922,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "laravel-rust-bridge-ext"
-version = "0.1.0"
-dependencies = [
- "bridge-image-variants",
- "ext-php-rs",
-]
-
-[[package]]
 name = "laravel-rust-bridge-sidecar"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
- "bridge-async-fanout",
- "bridge-laravel-http",
  "libc",
  "serde",
  "serde_json",
@@ -2203,6 +2204,25 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "laravel-rust-http-sidecar"
+version = "0.2.0"
+dependencies = [
+ "bridge-laravel-http",
+ "laravel-rust-bridge-sidecar",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "laravel-rust-image-variants-ext"
+version = "0.2.0"
+dependencies = [
+ "bridge-image-variants",
+ "ext-php-rs",
 ]
 
 [[package]]

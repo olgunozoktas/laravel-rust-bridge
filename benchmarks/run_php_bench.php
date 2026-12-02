@@ -7,10 +7,11 @@ declare(strict_types=1);
  * and WebP quality, reporting wall-clock latency, p95 latency, and CPU time via getrusage().
  */
 
-use Olgun\RustBridge\Contracts\ImageVariantGenerator;
+use Olgun\RustBridge\Examples\ImageVariants\Contracts\ImageVariantGenerator;
+use Olgun\RustBridge\Examples\ImageVariants\ImageVariantsServiceProvider;
+use Olgun\RustBridge\Examples\ImageVariants\Native\NativeImageVariantGenerator;
+use Olgun\RustBridge\Examples\ImageVariants\Php\GdImageVariantGenerator;
 use Olgun\RustBridge\Native\NativeExtensionDetector;
-use Olgun\RustBridge\Native\NativeImageVariantGenerator;
-use Olgun\RustBridge\Php\GdImageVariantGenerator;
 
 require dirname(__DIR__).'/vendor/autoload.php';
 
@@ -39,7 +40,9 @@ if (! is_string($bytes) || $bytes === '') {
 /** @var ImageVariantGenerator $generator */
 $generator = match ($backend) {
     'php_gd' => new GdImageVariantGenerator,
-    'php_native_ext' => new NativeImageVariantGenerator(new NativeExtensionDetector),
+    'php_native_ext' => new NativeImageVariantGenerator(
+        NativeExtensionDetector::fromSpec(ImageVariantsServiceProvider::extensionSpec())
+    ),
 };
 
 for ($i = 0; $i < $warmup; $i++) {

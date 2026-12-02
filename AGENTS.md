@@ -26,7 +26,8 @@ One source per project. `CLAUDE.md` and `GEMINI.md` import this file. This file 
 
 ### 2. Always follow our Rust skills (2026-12-02)
 - Load the `rust-development` skill before writing or editing any `.rs` file or `Cargo.toml` (and `rust-gpui` if GPUI work is ever added).
-- Keep pure-Rust domain crates (`rust/core/*`) free of `ext-php-rs` and PHP bindings.
+- Keep `src/` and `rust/sidecar/` strictly free of domain modules (image processing, HTTP batching, async fanout belong in `examples/` or third-party packages).
+- Keep pure-Rust domain crates (`examples/*/rust/core`) free of `ext-php-rs` and PHP bindings.
 - Wrap every `ext-php-rs` FFI entry point in `std::panic::catch_unwind` so Rust panics never unwind across the Zend Engine C ABI.
 - Keep `laravel-rust` pinned to an exact verified version (`=0.1.4`, `default-features = false`) and use documented public APIs only.
 - Enforce `ImageLimits` before decoding pixels, `OutboundHttpPolicy` + `SafeDnsResolver` on outbound HTTP, and bounded frame reads + constant-time auth on sidecar connections.
@@ -38,9 +39,9 @@ One source per project. `CLAUDE.md` and `GEMINI.md` import this file. This file 
 - Redact secrets as `[REDACTED]` in both Rust `fmt::Debug` and PHP `__debugInfo()`.
 
 ### 4. Commands in order
-- Build native extension and sidecar: `cargo build --release -p laravel-rust-bridge-ext -p laravel-rust-bridge-sidecar`
+- Build all reference Rust extensions and sidecars: `cargo build --release -p laravel-rust-image-variants-ext -p laravel-rust-http-sidecar -p laravel-rust-async-fanout-sidecar`
 - Format Rust workspace: `cargo fmt --all`
 - Lint PHP files: `php -l <file>`
 - Inspect runtime bridge status: `php example-app/artisan rust-bridge:status --no-probe`
-- Run package tests (only when requested or at merge): `php -d extension=./target/release/liblaravel_rust_bridge.dylib vendor/bin/pest <explicit test paths>`
+- Run package tests (only when requested or at merge): `php -d extension=./target/release/liblaravel_rust_image_variants.dylib vendor/bin/pest <explicit test paths>`
 - Run Rust unit tests (only when requested or at merge): `cargo test --release -p <crate>`

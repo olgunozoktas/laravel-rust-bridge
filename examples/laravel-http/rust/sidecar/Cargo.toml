@@ -1,0 +1,18 @@
+[package]
+name = "laravel-rust-http-sidecar"
+description = "Standalone example Tokio sidecar daemon powered by first-party laravel-rust HTTP client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "laravel-rust-http-sidecar"
+path = "src/main.rs"
+
+[dependencies]
+bridge-laravel-http.workspace = true
+laravel-rust-bridge-sidecar.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

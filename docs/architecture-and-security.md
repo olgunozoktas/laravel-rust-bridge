@@ -10,27 +10,27 @@ Every abstraction exists to solve a concrete integration need across multiple Ru
 
 | Pattern | Location | Purpose |
 | --- | --- | --- |
-| **Ports & Adapters (Dependency Inversion)** | `src/Contracts/ImageVariantGenerator.php`, `ConcurrentHttpClient.php`, `ConcurrentTaskRunner.php`, `SidecarTransportInterface.php` | Laravel controllers and Horizon jobs depend only on typed interfaces; transport and FFI details stay isolated behind adapters. |
-| **Open/Closed Polymorphic Plugin (`RustModuleDefinition`)** | `src/Contracts/RustModuleDefinition.php`, `src/Modules/{NativeModuleDefinition,SidecarModuleDefinition}.php` | Third-party Composer packages plug in independent `ext-php-rs` extensions, standalone sidecar daemons, or entirely new transports with zero changes to `BridgeManager`. |
+| **Ports & Adapters (Dependency Inversion)** | `src/Contracts/SidecarTransportInterface.php`, `examples/*/src/Contracts/*` | Laravel controllers and Horizon jobs depend only on typed interfaces; transport and FFI details stay isolated behind adapters. |
+| **Open/Closed Polymorphic Plugin (`RustModuleDefinition`)** | `src/Contracts/RustModuleDefinition.php`, `src/Modules/{NativeModuleDefinition,SidecarModuleDefinition}.php` | Third-party Composer packages and standalone `examples/` modules plug in independent `ext-php-rs` extensions, sidecar daemons, or custom transports with zero changes to `BridgeManager`. |
 | **Mediator (`BridgeContext`)** | `src/Modules/BridgeContext.php` | Passes extension registries, sidecar managers, and pre-probed health snapshots to module plugins without circular coupling back to `BridgeManager`. |
 | **Flyweight + Observer (`NativeExtensionRegistry`)** | `src/Native/NativeExtensionRegistry.php`, `src/Events/NativeFallbackTriggered.php` | Caches `NativeExtensionDetector` probes per `NativeExtensionSpec` and dispatches `NativeFallbackTriggered` once per unavailable extension. |
 | **Factory + Flyweight + Decorator (`SidecarManager`)** | `src/Sidecar/SidecarManager.php`, `src/Support/CircuitBreakerTransport.php` | Builds and caches persistent transports for `"default"` and any named third-party sidecar daemon, transparently decorating them with `CircuitBreakerTransport` when enabled. |
-| **Strategy** | `NativeImageVariantGenerator` vs `GdImageVariantGenerator` | Interchangeable runtime implementations selected by `BackendMode` (`auto`, `native`, `php`) with identical dimensions and comparable quality settings. |
-| **Laravel Manager + Facade** | `src/BridgeManager.php`, `src/Facades/RustBridge.php` | Central resolution for `registerModule()`, `registerSidecar()`, `module()`, `sidecar()`, `detector()`, `images()`, `http()`, `tasks()`, and `diagnostics()`. |
-| **Rust Plugin Registry & Reusable Server Library** | `rust/sidecar/src/{lib,module,protocol,server}.rs` | Dynamic `BTreeMap<&'static str, Arc<dyn SidecarModule>>` exported as the `laravel_rust_bridge_sidecar` library so third-party Rust binaries embed the hardened Tokio RPC server directly. |
-| **Single-Responsibility Validator** | `src/Support/ImageInputValidator.php`, `rust/core/image-variants/src/limits.rs` | Enforces identical size, width, quality, effort, and decompression-bomb limits across both PHP and Rust backends (forwarded from Laravel config into Rust). |
-| **Immutable Value Objects** | `src/Data/*` (`final readonly class`) | Type-safe DTOs across FFI, RPC, and third-party extension registration boundaries with zero mutable shared state and automatic secret redaction. |
+| **Strategy** | `examples/image-variants/src/{Native/NativeImageVariantGenerator,Php/GdImageVariantGenerator}.php` | Interchangeable runtime implementations selected by `BackendMode` (`auto`, `native`, `php`) with identical dimensions and comparable quality settings. |
+| **Laravel Manager + Facade** | `src/BridgeManager.php`, `src/Facades/RustBridge.php` | Pure bridge coordination for `registerModule()`, `registerNativeModule()`, `registerSidecarModule()`, `registerSidecar()`, `overrideDetector()`, `module()`, `sidecar()`, `detector()`, and `diagnostics()`. |
+| **Rust Plugin Registry & Reusable Server Library** | `rust/sidecar/src/{lib,module,protocol,server}.rs` | Pure `laravel_rust_bridge_sidecar` library exporting `BTreeMap<&'static str, Arc<dyn SidecarModule>>` so standalone Rust binaries (such as `laravel-rust-http-sidecar` and `laravel-rust-async-fanout-sidecar`) embed the hardened Tokio RPC server directly. |
+| **Single-Responsibility Validator** | `examples/image-variants/src/Support/ImageInputValidator.php`, `examples/image-variants/rust/core/src/limits.rs` | Enforces identical size, width, quality, effort, and decompression-bomb limits across both PHP and Rust backends (forwarded from Laravel config into Rust). |
+| **Immutable Value Objects** | `src/Data/*`, `examples/*/src/Data/*` (`final readonly class`) | Type-safe DTOs across FFI, RPC, and third-party extension registration boundaries with zero mutable shared state and automatic secret redaction. |
 
 ---
 
 ## 2. Performance Architecture
 
-- **Single-pass zero-copy image decode (`rust/core/image-variants/src/lib.rs`):** Calls `ImageReader::into_decoder()` once to validate dimensions before pixel allocation, then moves decoded `Rgb8`/`Rgba8` ownership via `DynamicImage::into_rgb8()` / `into_rgba8()` with zero extra pixel copy.
-- **Persistent bounded worker pool (`rust/core/image-variants/src/pool.rs`) + reusable scratch buffers:** A lazily initialized 2-worker pool (`OnceLock`) pairs with the calling thread to run `[768, 960, 1536]` in parallel with zero per-call `pthread_create`/`pthread_join` overhead, warm `thread_local!` `fast_image_resize::Resizer` instances, and bounded `THREAD_SCRATCH` destination buffers (eliminating per-call multi-MiB `mmap` page faults).
+- **Single-pass zero-copy image decode (`examples/image-variants/rust/core/src/lib.rs`):** Calls `ImageReader::into_decoder()` once to validate dimensions before pixel allocation, then moves decoded `Rgb8`/`Rgba8` ownership via `DynamicImage::into_rgb8()` / `into_rgba8()` with zero extra pixel copy.
+- **Persistent bounded worker pool (`examples/image-variants/rust/core/src/pool.rs`) + reusable scratch buffers:** A lazily initialized 2-worker pool (`OnceLock`) pairs with the calling thread to run `[768, 960, 1536]` in parallel with zero per-call `pthread_create`/`pthread_join` overhead, warm `thread_local!` `fast_image_resize::Resizer` instances, and bounded `THREAD_SCRATCH` destination buffers (eliminating per-call multi-MiB `mmap` page faults).
 - **Zero-copy libwebp output writer (`vec_webp_writer`):** Custom `WebPWriterFunction` appends compressed WebP chunks directly into a pre-sized Rust `Vec<u8>`, eliminating `WebPMemoryWriter` C reallocations and a second `memcpy`.
 - **Direct YUV420 lossy import (`use_argb = 0`) + adaptive `thread_level`:** Avoids an extra ARGB copy/conversion pass and enables libwebp internal macroblock threading for large variants (`≥ 600,000` pixels such as `1536x864`) while avoiding pthread wake overhead on smaller thumbnails (`768x432`, `960x540`).
 - **Cached extension probe (`NativeExtensionDetector`):** Inspects `extension_loaded`, required symbols, and ABI version once per detector instance instead of six probes per call.
-- **Low-allocation RPC framing (`SidecarTransport` + `rust/sidecar/src/main.rs`):** Uses sequential per-connection frame IDs (avoiding per-call CSPRNG syscalls), 64 KiB socket read/chunk buffers in PHP and Rust, reusable per-connection serialization buffers (`write_buf`), and automatic buffer shrink-back after oversized frames.
+- **Low-allocation RPC framing (`SidecarTransport` + `rust/sidecar/src/server.rs`):** Uses sequential per-connection frame IDs (avoiding per-call CSPRNG syscalls), 64 KiB socket read/chunk buffers in PHP and Rust, reusable per-connection serialization buffers (`write_buf`), and automatic buffer shrink-back after oversized frames.
 
 ---
 
@@ -38,7 +38,7 @@ Every abstraction exists to solve a concrete integration need across multiple Ru
 
 ### Image Decompression-Bomb, FFI Panic & Resource Limits
 
-- **Panic-safe FFI boundary (`rust/ext/src/lib.rs`):** Wraps `laravel_rust_bridge_generate_webp_variants` in `std::panic::catch_unwind` so an unexpected Rust panic converts into a PHP `PROCESSING_ERROR` exception and never unwinds across the Zend Engine C ABI.
+- **Panic-safe FFI boundary (`examples/image-variants/rust/ext/src/lib.rs`):** Wraps `laravel_rust_image_variants_generate_webp_variants` in `std::panic::catch_unwind` so an unexpected Rust panic converts into a PHP `PROCESSING_ERROR` exception and never unwinds across the Zend Engine C ABI.
 - **Consistent configurable limits across Rust & PHP (`ImageLimits`, `ImageInputValidator`):** Enforces max input bytes (`32 MiB`), max variant count (`16`), max source dimensions (`16,384 × 16,384`), and max source pixels (`40 MP`) **before** allocating pixel buffers. Custom limits set in `config/rust_bridge.php` are forwarded directly to the Rust extension via its optional 5th parameter without redundant header parsing in PHP.
 - **Job Path Safety (`GenerateScreenshotVariantsJob`):** Rejects NUL bytes, backslashes, and parent-directory traversal (`..`) segments in `sourcePath` and `outputDirectory`.
 
@@ -50,7 +50,7 @@ Every abstraction exists to solve a concrete integration need across multiple Ru
   - Batch size cap (`1,024`), request body cap (`4 MiB`), and response body cap (`8 MiB` default, `--max-response-bytes`).
   - Automatic URL credential redaction (`user:pass@` stripped before returning URLs in responses or errors).
 - **Production SSRF & DNS-rebinding protection (`--block-private-networks`, `--allowed-hosts`):**
-  - Installs `SafeDnsResolver` (`rust/core/laravel-http/src/dns.rs`, implementing `reqwest::dns::Resolve`) directly on `laravel-rust-client`'s HTTP connector. Every hostname resolves **once** and every returned IP is verified against `is_blocked_ip()` (IPv4/IPv6 loopback, RFC1918 private networks, link-local / cloud metadata `169.254.0.0/16`, CGNAT `100.64.0.0/10`, ULA `fc00::/7`, and IPv4-mapped private IPv6 `::ffff:127.0.0.1`) before TCP connect — eliminating DNS-rebinding TOCTOU and avoiding duplicate DNS lookups.
+  - Installs `SafeDnsResolver` (`examples/laravel-http/rust/core/src/dns.rs`, implementing `reqwest::dns::Resolve`) directly on `laravel-rust-client`'s HTTP connector. Every hostname resolves **once** and every returned IP is verified against `is_blocked_ip()` (IPv4/IPv6 loopback, RFC1918 private networks, link-local / cloud metadata `169.254.0.0/16`, CGNAT `100.64.0.0/10`, ULA `fc00::/7`, and IPv4-mapped private IPv6 `::ffff:127.0.0.1`) before TCP connect — eliminating DNS-rebinding TOCTOU and avoiding duplicate DNS lookups.
   - Rejects literal blocked IP addresses synchronously before touching the connector.
   - Disables HTTP auto-redirects at the `reqwest` transport layer whenever `block_private_networks` or `allowed_hosts` is active so an external host cannot redirect to an internal IP.
 
@@ -69,8 +69,8 @@ Every abstraction exists to solve a concrete integration need across multiple Ru
 ```bash
 export RUST_BRIDGE_SIDECAR_TOKEN="<high-entropy-secret>"
 
-./target/release/laravel-rust-bridge-sidecar \
-  --listen unix:///run/laravel-rust-bridge/sidecar.sock \
+./target/release/laravel-rust-http-sidecar \
+  --listen unix:///run/laravel-rust-bridge/http-sidecar.sock \
   --auth-token-env RUST_BRIDGE_SIDECAR_TOKEN \
   --block-private-networks \
   --allowed-hosts api.stripe.com,api.github.com \

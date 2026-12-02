@@ -50,7 +50,7 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
 
 ### Step 2: Register Your Module in Your Package's ServiceProvider
 
-Require `"olgunozoktas/laravel-rust-bridge": "^0.1"` in your package's `composer.json` and register your extension in `boot()`:
+Require `"olgunozoktas/laravel-rust-bridge": "^0.2"` in your package's `composer.json` and register your extension in `boot()` (see `examples/image-variants/src/ImageVariantsServiceProvider.php` for a full working reference):
 
 ```php
 <?php

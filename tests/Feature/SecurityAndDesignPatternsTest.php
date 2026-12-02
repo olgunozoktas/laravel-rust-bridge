@@ -4,22 +4,24 @@ declare(strict_types=1);
 
 use Illuminate\Support\Facades\Event;
 use Olgun\RustBridge\BridgeManager;
-use Olgun\RustBridge\Contracts\ImageVariantGenerator;
 use Olgun\RustBridge\Contracts\SidecarTransportInterface;
-use Olgun\RustBridge\Data\HttpBatchRequest;
-use Olgun\RustBridge\Data\ImageVariantBatch;
 use Olgun\RustBridge\Events\NativeFallbackTriggered;
-use Olgun\RustBridge\Exceptions\InvalidImageInputException;
+use Olgun\RustBridge\Examples\ImageVariants\Contracts\ImageVariantGenerator;
+use Olgun\RustBridge\Examples\ImageVariants\Data\ImageVariantBatch;
+use Olgun\RustBridge\Examples\ImageVariants\Exceptions\InvalidImageInputException;
+use Olgun\RustBridge\Examples\ImageVariants\ImageVariantsServiceProvider;
+use Olgun\RustBridge\Examples\ImageVariants\Jobs\GenerateScreenshotVariantsJob;
+use Olgun\RustBridge\Examples\ImageVariants\Native\NativeImageVariantGenerator;
+use Olgun\RustBridge\Examples\ImageVariants\Php\GdImageVariantGenerator;
+use Olgun\RustBridge\Examples\ImageVariants\Support\ImageInputValidator;
+use Olgun\RustBridge\Examples\LaravelHttp\Data\HttpBatchRequest;
+use Olgun\RustBridge\Examples\LaravelHttp\LaravelRustHttpClient;
 use Olgun\RustBridge\Exceptions\SidecarTransportException;
 use Olgun\RustBridge\Facades\RustBridge;
-use Olgun\RustBridge\Jobs\GenerateScreenshotVariantsJob;
+use Olgun\RustBridge\Modules\NativeModuleDefinition;
 use Olgun\RustBridge\Native\NativeExtensionDetector;
-use Olgun\RustBridge\Native\NativeImageVariantGenerator;
-use Olgun\RustBridge\Php\GdImageVariantGenerator;
-use Olgun\RustBridge\Sidecar\LaravelRustHttpClient;
 use Olgun\RustBridge\Sidecar\SidecarTransport;
 use Olgun\RustBridge\Support\CircuitBreakerTransport;
-use Olgun\RustBridge\Support\ImageInputValidator;
 use Olgun\RustBridge\Tests\Support\ProcessHelper;
 
 it('blocks image decompression bombs before decoding pixels', function (): void {
@@ -41,7 +43,7 @@ it('blocks image decompression bombs before decoding pixels', function (): void 
         ->toThrow(InvalidImageInputException::class, 'exceeds maximum allowed limit');
 
     // When the native Rust extension is loaded, custom configured limits are forwarded to Rust too.
-    $detector = new NativeExtensionDetector;
+    $detector = NativeExtensionDetector::fromSpec(ImageVariantsServiceProvider::extensionSpec());
     if ($detector->inspect()->compatible) {
         $native = new NativeImageVariantGenerator($detector, $validator);
         expect(fn () => $native->generateWebpVariants($this->syntheticPng(400, 200), [200]))
@@ -151,54 +153,91 @@ it('opens CircuitBreakerTransport on transport failures without tripping on RPC 
         ->and($breaker->isOpen())->toBeFalse();
 });
 
-it('dispatches NativeFallbackTriggered event once and supports custom drivers via BridgeManager and RustBridge facade', function (): void {
+it('keeps BridgeManager core free of domain modules until a package registers them', function (): void {
+    $pureBridge = new BridgeManager($this->app);
+
+    expect($pureBridge->registeredModules())->toBe([])
+        ->and($pureBridge->hasModule('image-variants'))->toBeFalse()
+        ->and($pureBridge->hasModule('laravel-http'))->toBeFalse()
+        ->and($pureBridge->hasModule('async-fanout'))->toBeFalse();
+});
+
+it('dispatches NativeFallbackTriggered event once and supports overriding registered modules via RustBridge', function (): void {
     Event::fake([NativeFallbackTriggered::class]);
 
-    $this->app->singleton(NativeExtensionDetector::class, fn () => new NativeExtensionDetector(
-        extensionLoadedProbe: fn (): bool => false,
-    ));
-    $this->app->forgetInstance(BridgeManager::class);
+    RustBridge::overrideDetector(
+        ImageVariantsServiceProvider::EXTENSION_NAME,
+        NativeExtensionDetector::fromSpec(
+            spec: ImageVariantsServiceProvider::extensionSpec(),
+            extensionLoadedProbe: fn (): bool => false,
+        ),
+    );
     config()->set('rust_bridge.native.backend', 'auto');
 
-    $resolved = RustBridge::images();
+    /** @var ImageVariantGenerator $resolved */
+    $resolved = RustBridge::module('image-variants');
     expect($resolved->backendName())->toBe('php-gd');
     Event::assertDispatchedTimes(NativeFallbackTriggered::class, 1);
 
     // Second resolution in same process does not spam fallback events.
-    RustBridge::images();
+    RustBridge::module('image-variants');
     Event::assertDispatchedTimes(NativeFallbackTriggered::class, 1);
 
-    // Custom driver extension via Manager pattern.
-    RustBridge::extendImageDriver('custom-stub', fn () => new class implements ImageVariantGenerator
-    {
-        public function generateWebpVariants(
-            string $imageBytes,
-            array $widths = self::DEFAULT_WIDTHS,
-            int $quality = self::DEFAULT_QUALITY,
-            int $effort = self::DEFAULT_EFFORT,
-        ): ImageVariantBatch {
-            return new ImageVariantBatch(1, 1, [], 'custom-stub');
-        }
-
-        public function backendName(): string
+    // Custom native module registration replaces a contract cleanly via Open/Closed polymorphism.
+    RustBridge::registerNativeModule(new NativeModuleDefinition(
+        name: 'image-variants',
+        extension: ImageVariantsServiceProvider::extensionSpec(),
+        nativeFactory: fn (): object => new class implements ImageVariantGenerator
         {
-            return 'custom-stub';
-        }
-    });
+            public function generateWebpVariants(
+                string $imageBytes,
+                array $widths = self::DEFAULT_WIDTHS,
+                int $quality = self::DEFAULT_QUALITY,
+                int $effort = self::DEFAULT_EFFORT,
+            ): ImageVariantBatch {
+                return new ImageVariantBatch(1, 1, [], 'custom-stub');
+            }
 
-    expect(RustBridge::images('custom-stub')->backendName())->toBe('custom-stub');
+            public function backendName(): string
+            {
+                return 'custom-stub';
+            }
+        },
+        fallbackFactory: fn (): object => new class implements ImageVariantGenerator
+        {
+            public function generateWebpVariants(
+                string $imageBytes,
+                array $widths = self::DEFAULT_WIDTHS,
+                int $quality = self::DEFAULT_QUALITY,
+                int $effort = self::DEFAULT_EFFORT,
+            ): ImageVariantBatch {
+                return new ImageVariantBatch(1, 1, [], 'custom-stub');
+            }
+
+            public function backendName(): string
+            {
+                return 'custom-stub';
+            }
+        },
+        contract: ImageVariantGenerator::class,
+    ));
+
+    expect($this->app->make(ImageVariantGenerator::class)->backendName())->toBe('custom-stub');
 });
 
 it('runs rust-bridge:status Artisan command cleanly', function (): void {
     $this->artisan('rust-bridge:status', ['--no-probe' => true])
-        ->expectsOutputToContain('Configured native mode')
-        ->expectsOutputToContain('Image security limits')
+        ->expectsOutputToContain('Default native mode')
+        ->expectsOutputToContain('Registered Rust modules')
+        ->expectsOutputToContain('image-variants')
+        ->expectsOutputToContain('laravel-http')
+        ->expectsOutputToContain('async-fanout')
         ->assertSuccessful();
 });
 
 it('enforces constant-time sidecar auth token and SSRF private-network blocking end-to-end', function (): void {
     $root = dirname(__DIR__, 2);
-    $sidecarBinary = $root.'/target/release/laravel-rust-bridge-sidecar';
+    $sidecarBinary = $root.'/target/release/laravel-rust-http-sidecar';
 
     if (! is_file($sidecarBinary)) {
         $this->markTestSkipped('Build the sidecar first.');

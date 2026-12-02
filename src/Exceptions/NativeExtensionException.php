@@ -10,17 +10,13 @@ final class NativeExtensionException extends RustBridgeException
 {
     public static function missingExtension(string $extension): self
     {
-        $buildHint = $extension === 'laravel_rust_bridge'
-            ? 'Build the extension with `cargo build --release -p laravel-rust-bridge-ext` and enable it in php.ini'
-            : sprintf('Install and enable the native PHP extension "%s" in php.ini', $extension);
-
         return new self(
             sprintf(
                 'Native Rust extension "%s" is not loaded in PHP %s (backend mode is "native"). '
-                .'%s, or set backend mode to "auto" to allow a PHP fallback.',
+                .'Build and enable "%s" in php.ini, or set backend mode to "auto" to allow a PHP fallback.',
                 $extension,
                 PHP_VERSION,
-                $buildHint,
+                $extension,
             ),
             [
                 'extension' => $extension,
@@ -55,8 +51,8 @@ final class NativeExtensionException extends RustBridgeException
     ): self {
         return new self(
             sprintf(
-                'Native Rust extension "%s" (version %s) reports ABI version %d, but this package requires ABI version %d. '
-                .'Rebuild and reinstall the native extension from the matching package version, or set `rust_bridge.native.backend` to "auto".',
+                'Native Rust extension "%s" (version %s) reports ABI version %d, but this module requires ABI version %d. '
+                .'Rebuild and reinstall the native extension from the matching release, or set backend mode to "auto".',
                 $extension,
                 $extensionVersion ?? 'unknown',
                 $actualAbiVersion,

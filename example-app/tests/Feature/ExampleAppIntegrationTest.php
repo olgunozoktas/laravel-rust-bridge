@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 use App\Jobs\ProcessProductScreenshotJob;
 use Illuminate\Support\Facades\Storage;
-use Olgun\RustBridge\Contracts\ConcurrentHttpClient;
-use Olgun\RustBridge\Contracts\ImageVariantGenerator;
+use Olgun\RustBridge\Examples\ImageVariants\Contracts\ImageVariantGenerator;
+use Olgun\RustBridge\Examples\ImageVariants\ImageVariantsServiceProvider;
+use Olgun\RustBridge\Examples\LaravelHttp\Contracts\ConcurrentHttpClient;
 use Olgun\RustBridge\Exceptions\NativeExtensionException;
+use Olgun\RustBridge\Facades\RustBridge;
 use Olgun\RustBridge\Native\NativeExtensionDetector;
 use Olgun\RustBridge\RustBridgeServiceProvider;
 use Olgun\RustBridge\Sidecar\SidecarTransport;
@@ -56,7 +58,7 @@ it('handles HTTP controller DI with PHP fallback when native backend is disabled
 });
 
 it('handles HTTP controller DI with native Rust extension when loaded', function (): void {
-    if (! extension_loaded('laravel_rust_bridge')) {
+    if (! extension_loaded(ImageVariantsServiceProvider::EXTENSION_NAME)) {
         $this->markTestSkipped('Run with `-d extension=...` to test native extension mode.');
     }
 
@@ -71,16 +73,20 @@ it('handles HTTP controller DI with native Rust extension when loaded', function
 
     $response->assertOk()
         ->assertJsonPath('backend', 'native')
-        ->assertJsonPath('extension_version', '0.1.0')
+        ->assertJsonPath('extension_version', '0.2.0')
         ->assertJsonPath('variants.768.height', 432)
         ->assertJsonPath('variants.960.height', 540)
         ->assertJsonPath('variants.1536.height', 864);
 });
 
 it('reports missing extension clearly when native mode is required', function (): void {
-    $this->app->singleton(NativeExtensionDetector::class, fn () => new NativeExtensionDetector(
-        extensionLoadedProbe: fn (): bool => false,
-    ));
+    RustBridge::overrideDetector(
+        ImageVariantsServiceProvider::EXTENSION_NAME,
+        NativeExtensionDetector::fromSpec(
+            spec: ImageVariantsServiceProvider::extensionSpec(),
+            extensionLoadedProbe: fn (): bool => false,
+        ),
+    );
     config()->set('rust_bridge.native.backend', 'native');
 
     expect(fn () => $this->app->make(ImageVariantGenerator::class))
@@ -105,7 +111,7 @@ it('runs an existing-style Horizon job through Laravel DI', function (): void {
 
 it('calls the first-party laravel-rust HTTP client end-to-end through a Laravel controller', function (): void {
     $packageRoot = dirname(__DIR__, 3);
-    $sidecarBinary = $packageRoot.'/target/release/laravel-rust-bridge-sidecar';
+    $sidecarBinary = $packageRoot.'/target/release/laravel-rust-http-sidecar';
     require_once $packageRoot.'/tests/Support/ProcessHelper.php';
 
     if (! is_file($sidecarBinary)) {

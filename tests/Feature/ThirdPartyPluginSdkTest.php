@@ -165,10 +165,10 @@ it('manages named third-party sidecars with secret redaction, config discovery, 
 
 it('connects a third-party sidecar module to a dedicated named sidecar end-to-end and reports diagnostics', function (): void {
     $root = dirname(__DIR__, 2);
-    $sidecarBinary = $root.'/target/release/laravel-rust-bridge-sidecar';
+    $sidecarBinary = $root.'/target/release/laravel-rust-async-fanout-sidecar';
 
     if (! is_file($sidecarBinary)) {
-        $this->markTestSkipped('Build laravel-rust-bridge-sidecar first.');
+        $this->markTestSkipped('Build laravel-rust-async-fanout-sidecar first.');
     }
 
     $token = 'third-party-token-'.bin2hex(random_bytes(8));
@@ -192,7 +192,7 @@ it('connects a third-party sidecar module to a dedicated named sidecar end-to-en
         $contract = 'AcmeWorkerContract';
 
         RustBridge::registerSidecarModule(new SidecarModuleDefinition(
-            name: 'async-fanout',
+            name: 'acme-worker-module',
             factory: fn (Application $app, SidecarTransportInterface $transport): object => new class($transport)
             {
                 public function __construct(private SidecarTransportInterface $transport) {}

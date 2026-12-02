@@ -1,0 +1,40 @@
+# Example Extension: `laravel-http` (First-Party `laravel-rust =0.1.4` Tokio Sidecar)
+
+This standalone example demonstrates how an independent **long-lived Tokio sidecar daemon** powered by official first-party **`laravel-rust = "=0.1.4"`** (`laravel-rust-client`) integrates with `olgunozoktas/laravel-rust-bridge` through `RustBridge::registerSidecarModule()`.
+
+## Layout
+
+- `rust/core/` (`bridge-laravel-http`): Concurrent batched HTTP execution on `laravel-rust = "=0.1.4"` with anti-DNS-rebinding `SafeDnsResolver`, `OutboundHttpPolicy`, URL credential redaction, and response body caps.
+- `rust/sidecar/` (`laravel-rust-http-sidecar`): Standalone Tokio daemon binary embedding the pure `laravel_rust_bridge_sidecar` RPC server library and registering `LaravelHttpModule`.
+- `src/`: Typed PHP contract (`ConcurrentHttpClient`), readonly DTOs (`HttpBatchRequest`, `HttpBatchResponse`, `HttpBatchResult`), sidecar adapter (`LaravelRustHttpClient`), and `LaravelHttpServiceProvider`.
+
+## Build & Run the Sidecar
+
+```bash
+cargo build --release -p laravel-rust-http-sidecar
+
+# Local development
+./target/release/laravel-rust-http-sidecar --listen tcp://127.0.0.1:7878
+
+# Hardened production
+export RUST_BRIDGE_SIDECAR_TOKEN="replace-with-high-entropy-secret"
+./target/release/laravel-rust-http-sidecar \
+  --listen unix:///run/laravel-rust-bridge/http-sidecar.sock \
+  --auth-token-env RUST_BRIDGE_SIDECAR_TOKEN \
+  --block-private-networks \
+  --allowed-hosts api.example.com
+```
+
+## Register in Laravel 13
+
+Register `Olgun\RustBridge\Examples\LaravelHttp\LaravelHttpServiceProvider::class` in `bootstrap/providers.php`, then inject `ConcurrentHttpClient`:
+
+```php
+use Olgun\RustBridge\Examples\LaravelHttp\Contracts\ConcurrentHttpClient;
+use Olgun\RustBridge\Examples\LaravelHttp\Data\HttpBatchRequest;
+
+$result = app(ConcurrentHttpClient::class)->sendBatch([
+    HttpBatchRequest::get('catalog', 'https://internal.service/catalog'),
+    HttpBatchRequest::get('pricing', 'https://internal.service/pricing'),
+], maxConcurrency: 8);
+```

@@ -6,8 +6,8 @@ namespace App\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Olgun\RustBridge\Contracts\ConcurrentHttpClient;
-use Olgun\RustBridge\Data\HttpBatchRequest;
+use Olgun\RustBridge\Examples\LaravelHttp\Contracts\ConcurrentHttpClient;
+use Olgun\RustBridge\Examples\LaravelHttp\Data\HttpBatchRequest;
 
 final class AggregationController
 {

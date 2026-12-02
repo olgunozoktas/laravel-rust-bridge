@@ -9,17 +9,10 @@ use Olgun\RustBridge\Data\NativeExtensionSpec;
 use Olgun\RustBridge\Exceptions\NativeExtensionException;
 
 /**
- * Inspects and ABI-verifies any compiled native Rust PHP extension (built-in or third-party).
+ * Inspects and ABI-verifies any compiled native Rust PHP extension (ext-php-rs).
  */
 final class NativeExtensionDetector
 {
-    /** @var list<string> */
-    private const array DEFAULT_BUNDLED_FUNCTIONS = [
-        'laravel_rust_bridge_version',
-        'laravel_rust_bridge_abi_version',
-        'laravel_rust_bridge_generate_webp_variants',
-    ];
-
     /** @var list<string> */
     private readonly array $requiredFunctions;
 
@@ -34,26 +27,26 @@ final class NativeExtensionDetector
      * @param  (Closure(string): bool)|null  $functionExistsProbe
      * @param  (Closure(): int)|null  $abiVersionProbe
      * @param  (Closure(): string)|null  $versionProbe
-     * @param  list<string>|null  $requiredFunctions
+     * @param  list<string>  $requiredFunctions
      */
     public function __construct(
-        private readonly string $extensionName = 'laravel_rust_bridge',
+        private readonly string $extensionName,
         private readonly int $expectedAbiVersion = 1,
         private readonly ?Closure $extensionLoadedProbe = null,
         private readonly ?Closure $functionExistsProbe = null,
         private readonly ?Closure $abiVersionProbe = null,
         private readonly ?Closure $versionProbe = null,
-        ?array $requiredFunctions = null,
-        ?string $versionFunction = 'laravel_rust_bridge_version',
-        ?string $abiVersionFunction = 'laravel_rust_bridge_abi_version',
+        array $requiredFunctions = [],
+        ?string $versionFunction = null,
+        ?string $abiVersionFunction = null,
     ) {
-        $this->requiredFunctions = $requiredFunctions ?? self::DEFAULT_BUNDLED_FUNCTIONS;
+        $this->requiredFunctions = array_values(array_unique($requiredFunctions));
         $this->versionFunction = $versionFunction !== null && $versionFunction !== '' ? $versionFunction : null;
         $this->abiVersionFunction = $abiVersionFunction !== null && $abiVersionFunction !== '' ? $abiVersionFunction : null;
     }
 
     /**
-     * Builds a detector from a reusable NativeExtensionSpec (recommended for third-party extensions).
+     * Builds a detector from a reusable NativeExtensionSpec.
      *
      * @param  (Closure(string): bool)|null  $extensionLoadedProbe
      * @param  (Closure(string): bool)|null  $functionExistsProbe
