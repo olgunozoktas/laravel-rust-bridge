@@ -1,0 +1,173 @@
+{
+    "measured_at": "2026-12-02T19:45:43+00:00",
+    "php_version": "8.4.24",
+    "os": "Darwin arm64",
+    "fixture": {
+        "path": "benchmarks\/fixtures\/screenshot-1920x1080.png",
+        "bytes": 216452,
+        "dimensions": "1920x1080",
+        "target_widths": "768,960,1536",
+        "quality": 80,
+        "rust_effort": 4
+    },
+    "iterations": 30,
+    "warmup": 5,
+    "tiers": {
+        "php_gd": {
+            "tier": "php_gd",
+            "backend": "php-gd",
+            "extension_version": null,
+            "php_version": "8.4.24",
+            "iterations": 30,
+            "warmup": 5,
+            "fixture_bytes": 216452,
+            "source_width": 1920,
+            "source_height": 1080,
+            "quality": 80,
+            "effort": 4,
+            "variants": [
+                {
+                    "width": 768,
+                    "height": 432,
+                    "size_bytes": 21974
+                },
+                {
+                    "width": 960,
+                    "height": 540,
+                    "size_bytes": 35024
+                },
+                {
+                    "width": 1536,
+                    "height": 864,
+                    "size_bytes": 60004
+                }
+            ],
+            "total_wall_ms": 3936.179916,
+            "mean_wall_ms": 131.20514436666664,
+            "median_wall_ms": 130.574208,
+            "p95_wall_ms": 137.18575,
+            "min_wall_ms": 128.951834,
+            "max_wall_ms": 137.288667,
+            "cpu_user_ms": 3840.432,
+            "cpu_sys_ms": 82.583,
+            "cpu_total_ms": 3923.015,
+            "cpu_per_iter_ms": 130.76716666666667
+        },
+        "php_native_ext": {
+            "tier": "php_native_ext",
+            "backend": "native",
+            "extension_version": "0.1.0",
+            "php_version": "8.4.24",
+            "iterations": 30,
+            "warmup": 5,
+            "fixture_bytes": 216452,
+            "source_width": 1920,
+            "source_height": 1080,
+            "quality": 80,
+            "effort": 4,
+            "variants": [
+                {
+                    "width": 768,
+                    "height": 432,
+                    "size_bytes": 21666
+                },
+                {
+                    "width": 960,
+                    "height": 540,
+                    "size_bytes": 30162
+                },
+                {
+                    "width": 1536,
+                    "height": 864,
+                    "size_bytes": 65584
+                }
+            ],
+            "total_wall_ms": 1733.810708,
+            "mean_wall_ms": 57.792947266666665,
+            "median_wall_ms": 57.779125,
+            "p95_wall_ms": 58.418834,
+            "min_wall_ms": 56.738875,
+            "max_wall_ms": 58.706125,
+            "cpu_user_ms": 2806.453,
+            "cpu_sys_ms": 35.272,
+            "cpu_total_ms": 2841.725,
+            "cpu_per_iter_ms": 94.72416666666666
+        },
+        "direct_rust": {
+            "tier": "direct_rust",
+            "iterations": 30,
+            "warmup": 5,
+            "fixture_bytes": 216452,
+            "source_width": 1920,
+            "source_height": 1080,
+            "quality": 80,
+            "effort": 4,
+            "variants": [
+                {
+                    "width": 768,
+                    "height": 432,
+                    "size_bytes": 21666
+                },
+                {
+                    "width": 960,
+                    "height": 540,
+                    "size_bytes": 30162
+                },
+                {
+                    "width": 1536,
+                    "height": 864,
+                    "size_bytes": 65584
+                }
+            ],
+            "total_wall_ms": 1742.566834,
+            "mean_wall_ms": 58.01845000000001,
+            "median_wall_ms": 57.840917,
+            "p95_wall_ms": 59.172042,
+            "min_wall_ms": 57.274125000000005,
+            "max_wall_ms": 59.353417,
+            "cpu_user_ms": 2812.6059999999998,
+            "cpu_sys_ms": 48.027,
+            "cpu_total_ms": 2860.633,
+            "cpu_per_iter_ms": 95.35443333333333,
+            "stage_profile": {
+                "decode_ms": 4.415334,
+                "variants": [
+                    {
+                        "width": 768,
+                        "height": 432,
+                        "resize_ms": 3.090875,
+                        "encode_ms": 12.648583,
+                        "size_bytes": 21666
+                    },
+                    {
+                        "width": 960,
+                        "height": 540,
+                        "resize_ms": 2.780084,
+                        "encode_ms": 18.576458,
+                        "size_bytes": 30162
+                    },
+                    {
+                        "width": 1536,
+                        "height": 864,
+                        "resize_ms": 7.342874999999999,
+                        "encode_ms": 46.034958,
+                        "size_bytes": 65584
+                    }
+                ],
+                "sequential_total_ms": 94.890666
+            }
+        }
+    },
+    "application_level_gain": {
+        "mean_wall_speedup_x": 2.27,
+        "p95_wall_speedup_x": 2.348,
+        "cpu_speedup_x": 1.381,
+        "mean_wall_saved_ms": 73.412
+    },
+    "integration_overhead_vs_direct_rust": {
+        "mean_wall_delta_ms": -0.226,
+        "mean_wall_overhead_pct": -0.39,
+        "p95_wall_delta_ms": -0.753,
+        "cpu_per_iter_delta_ms": -0.63
+    }
+}

@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "rust/core/async-fanout",
+    "rust/core/image-variants",
+    "rust/core/laravel-http",
+    "rust/ext",
+    "rust/sidecar",
+    "rust/bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+repository = "https://github.com/olgunozoktas/laravel-rust-bridge"
+
+[workspace.dependencies]
+bridge-async-fanout = { path = "rust/core/async-fanout" }
+bridge-image-variants = { path = "rust/core/image-variants" }
+bridge-laravel-http = { path = "rust/core/laravel-http" }
+ext-php-rs = "0.16.5"
+fast_image_resize = "6.2.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+laravel-rust = { version = "=0.1.4", default-features = false }
+libc = "0.2"
+libwebp-sys = "0.9.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+url = "2"
+webp = { version = "0.3.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
