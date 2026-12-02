@@ -1,0 +1,17 @@
+[package]
+name = "laravel-rust-bridge-bench"
+description = "Direct Rust core benchmark harness for bridge-image-variants (no PHP or FFI overhead)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "laravel-rust-bridge-bench"
+path = "src/main.rs"
+
+[dependencies]
+bridge-image-variants.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

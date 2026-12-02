@@ -1,0 +1,89 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Olgun\RustBridge\Jobs;
+
+use Illuminate\Contracts\Filesystem\Factory as FilesystemFactory;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Olgun\RustBridge\Contracts\ImageVariantGenerator;
+use Olgun\RustBridge\Exceptions\InvalidImageInputException;
+
+/**
+ * Existing-style Laravel Horizon job that generates three WebP variants (768, 960, 1536)
+ * from a screenshot in a single call to the container-resolved ImageVariantGenerator.
+ */
+class GenerateScreenshotVariantsJob implements ShouldQueue
+{
+    use Queueable;
+
+    public int $tries = 3;
+
+    /** @var list<int> */
+    public array $backoff = [5, 15, 60];
+
+    public int $timeout = 60;
+
+    /**
+     * @param  list<int>  $widths
+     */
+    public function __construct(
+        public readonly string $sourcePath,
+        public readonly string $outputDirectory,
+        public readonly string $disk = 'local',
+        public readonly array $widths = ImageVariantGenerator::DEFAULT_WIDTHS,
+        public readonly int $quality = ImageVariantGenerator::DEFAULT_QUALITY,
+        public readonly ?string $screenshotId = null,
+    ) {}
+
+    /**
+     * Horizon dashboard tags for filtering and metrics.
+     *
+     * @return list<string>
+     */
+    public function tags(): array
+    {
+        $tags = ['screenshots', 'webp-variants'];
+
+        if ($this->screenshotId !== null && $this->screenshotId !== '') {
+            $tags[] = 'screenshot:'.$this->screenshotId;
+        }
+
+        return $tags;
+    }
+
+    public function handle(ImageVariantGenerator $variants, FilesystemFactory $filesystems): void
+    {
+        $storage = $filesystems->disk($this->disk);
+
+        if (! $storage->exists($this->sourcePath)) {
+            throw new InvalidImageInputException(
+                sprintf('Screenshot "%s" was not found on disk "%s".', $this->sourcePath, $this->disk),
+            );
+        }
+
+        $bytes = $storage->get($this->sourcePath);
+        if (! is_string($bytes) || $bytes === '') {
+            throw new InvalidImageInputException(
+                sprintf('Screenshot "%s" on disk "%s" is empty.', $this->sourcePath, $this->disk),
+            );
+        }
+
+        $batch = $variants->generateWebpVariants(
+            imageBytes: $bytes,
+            widths: $this->widths,
+            quality: $this->quality,
+        );
+
+        $prefix = trim($this->outputDirectory, '/');
+
+        foreach ($batch->variants as $variant) {
+            $targetPath = $prefix === ''
+                ? sprintf('variant-%d.webp', $variant->width)
+                : sprintf('%s/variant-%d.webp', $prefix, $variant->width);
+
+            $storage->put($targetPath, $variant->bytes);
+        }
+    }
+}
