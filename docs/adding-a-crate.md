@@ -1,6 +1,9 @@
 # Integrating a Third Rust Crate
 
-This package separates domain logic, transport/FFI wiring, and Laravel contracts so you can add a new Rust crate with minimal boilerplate.
+> **Building a separate third-party Composer package instead of editing this repository?**
+> You do **not** need to fork `laravel-rust-bridge`. Use the third-party plugin SDK (`RustBridge::registerNativeModule()`, `RustBridge::registerSidecar()`, `RustBridge::registerSidecarModule()`, and the reusable `laravel_rust_bridge_sidecar` Rust library). See [docs/building-a-third-party-package.md](building-a-third-party-package.md) and [docs/protocol-v1.md](protocol-v1.md).
+
+This guide covers adding a crate directly inside this workspace. This package separates domain logic, transport/FFI wiring, and Laravel contracts so you can add a new Rust crate with minimal boilerplate.
 
 First, decide which execution model fits the crate:
 

@@ -11,13 +11,15 @@ Every abstraction exists to solve a concrete integration need across multiple Ru
 | Pattern | Location | Purpose |
 | --- | --- | --- |
 | **Ports & Adapters (Dependency Inversion)** | `src/Contracts/ImageVariantGenerator.php`, `ConcurrentHttpClient.php`, `ConcurrentTaskRunner.php`, `SidecarTransportInterface.php` | Laravel controllers and Horizon jobs depend only on typed interfaces; transport and FFI details stay isolated behind adapters. |
+| **Open/Closed Polymorphic Plugin (`RustModuleDefinition`)** | `src/Contracts/RustModuleDefinition.php`, `src/Modules/{NativeModuleDefinition,SidecarModuleDefinition}.php` | Third-party Composer packages plug in independent `ext-php-rs` extensions, standalone sidecar daemons, or entirely new transports with zero changes to `BridgeManager`. |
+| **Mediator (`BridgeContext`)** | `src/Modules/BridgeContext.php` | Passes extension registries, sidecar managers, and pre-probed health snapshots to module plugins without circular coupling back to `BridgeManager`. |
+| **Flyweight + Observer (`NativeExtensionRegistry`)** | `src/Native/NativeExtensionRegistry.php`, `src/Events/NativeFallbackTriggered.php` | Caches `NativeExtensionDetector` probes per `NativeExtensionSpec` and dispatches `NativeFallbackTriggered` once per unavailable extension. |
+| **Factory + Flyweight + Decorator (`SidecarManager`)** | `src/Sidecar/SidecarManager.php`, `src/Support/CircuitBreakerTransport.php` | Builds and caches persistent transports for `"default"` and any named third-party sidecar daemon, transparently decorating them with `CircuitBreakerTransport` when enabled. |
 | **Strategy** | `NativeImageVariantGenerator` vs `GdImageVariantGenerator` | Interchangeable runtime implementations selected by `BackendMode` (`auto`, `native`, `php`) with identical dimensions and comparable quality settings. |
-| **Laravel Manager + Facade** | `src/BridgeManager.php`, `src/Facades/RustBridge.php` | Central resolution for `images(?string $driver)`, `http()`, `tasks()`, `diagnostics()`, and custom driver registration via `extendImageDriver()`. |
-| **Plugin Registry (Command/Handler)** | `rust/sidecar/src/module.rs`, `rust/sidecar/src/protocol.rs`, `rust/sidecar/src/modules/*.rs` | Dynamic `BTreeMap<&'static str, Arc<dyn SidecarModule>>`. `system.health` derives its module and action inventory directly from the registry. |
-| **Decorator (Circuit Breaker)** | `src/Support/CircuitBreakerTransport.php` | Wraps `SidecarTransportInterface` to fail fast during sidecar outages without tripping on application-level RPC errors (`INVALID_INPUT`, `UNAUTHORIZED`). |
-| **Observer (Domain Event)** | `src/Events/NativeFallbackTriggered.php` | Dispatched once per process when `auto` mode degrades to PHP GD so monitoring alerts on missing or ABI-mismatched extensions. |
+| **Laravel Manager + Facade** | `src/BridgeManager.php`, `src/Facades/RustBridge.php` | Central resolution for `registerModule()`, `registerSidecar()`, `module()`, `sidecar()`, `detector()`, `images()`, `http()`, `tasks()`, and `diagnostics()`. |
+| **Rust Plugin Registry & Reusable Server Library** | `rust/sidecar/src/{lib,module,protocol,server}.rs` | Dynamic `BTreeMap<&'static str, Arc<dyn SidecarModule>>` exported as the `laravel_rust_bridge_sidecar` library so third-party Rust binaries embed the hardened Tokio RPC server directly. |
 | **Single-Responsibility Validator** | `src/Support/ImageInputValidator.php`, `rust/core/image-variants/src/limits.rs` | Enforces identical size, width, quality, effort, and decompression-bomb limits across both PHP and Rust backends (forwarded from Laravel config into Rust). |
-| **Immutable Value Objects** | `src/Data/*` (`final readonly class`) | Type-safe DTOs across FFI and RPC boundaries with zero mutable shared state. |
+| **Immutable Value Objects** | `src/Data/*` (`final readonly class`) | Type-safe DTOs across FFI, RPC, and third-party extension registration boundaries with zero mutable shared state and automatic secret redaction. |
 
 ---
 
