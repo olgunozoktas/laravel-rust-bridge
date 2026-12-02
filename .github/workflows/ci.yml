@@ -34,10 +34,10 @@ jobs:
           coverage: none
 
       - name: Validate composer.json
-        run: composer validate --strict
+        run: composer validate --no-check-lock --strict
 
-      - name: Install Composer dependencies
-        run: composer install --no-interaction --no-progress --prefer-dist
+      - name: Resolve Composer dependencies for PHP ${{ matrix.php }}
+        run: composer update --no-interaction --no-progress --prefer-dist
 
       - name: Lint PHP files
         run: find src config examples tests -maxdepth 4 -name '*.php' -not -path '*/vendor/*' -print0 | xargs -0 -n1 php -l
@@ -124,8 +124,8 @@ jobs:
 
       - name: Install Composer dependencies (package and Laravel example app)
         run: |
-          composer install --no-interaction --no-progress --prefer-dist
-          composer install --working-dir=examples/laravel-app --no-interaction --no-progress --prefer-dist
+          composer update --no-interaction --no-progress --prefer-dist
+          composer update --working-dir=examples/laravel-app --no-interaction --no-progress --prefer-dist
 
       - name: Run Pest package tests WITH native extension
         env:
