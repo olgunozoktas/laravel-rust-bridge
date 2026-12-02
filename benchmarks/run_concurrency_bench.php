@@ -69,7 +69,7 @@ try {
     $taskRunner = new TokioConcurrentTaskRunner($fanoutTransport);
 
     $httpClient = null;
-    $health = $fanoutTransport->call('system', 'health');
+    $health = $fanoutTransport->call('system', 'health', [], idempotent: true);
     if ($httpSidecar !== null) {
         $httpTransport = new SidecarTransport(
             endpoint: $httpSidecar->readyEndpoint,

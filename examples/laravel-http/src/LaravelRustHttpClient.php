@@ -32,6 +32,7 @@ final class LaravelRustHttpClient implements ConcurrentHttpClient
 
         $seenKeys = [];
         $serialized = [];
+        $allSafeReadOnly = true;
 
         foreach ($requests as $request) {
             if (! $request instanceof HttpBatchRequest) {
@@ -57,6 +58,10 @@ final class LaravelRustHttpClient implements ConcurrentHttpClient
                 }
             }
 
+            if (! in_array(strtoupper($request->method), ['GET', 'HEAD', 'OPTIONS'], true)) {
+                $allSafeReadOnly = false;
+            }
+
             $seenKeys[$request->key] = true;
             $serialized[] = $request->toPayload();
         }
@@ -71,7 +76,7 @@ final class LaravelRustHttpClient implements ConcurrentHttpClient
         $result = $this->transport->call('laravel-http', 'send_batch', [
             'requests' => $serialized,
             'max_concurrency' => $concurrency,
-        ]);
+        ], idempotent: $allSafeReadOnly);
 
         $rawResponses = is_array($result['responses'] ?? null) ? $result['responses'] : [];
         $responses = [];
@@ -94,6 +99,6 @@ final class LaravelRustHttpClient implements ConcurrentHttpClient
 
     public function health(): array
     {
-        return $this->transport->call('system', 'health');
+        return $this->transport->call('system', 'health', [], idempotent: true);
     }
 }

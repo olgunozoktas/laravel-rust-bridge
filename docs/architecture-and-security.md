@@ -113,6 +113,7 @@ Every abstraction exists to solve a concrete integration need across multiple Ru
 - **Bounded frame allocation:** Incoming NDJSON lines use `AsyncReadExt::take(MAX_LINE_BYTES + 1)` so a client cannot force unbounded heap allocation by omitting `\n`.
 - **Connection semaphore & idle timeout:** `--max-connections` (default `256`) bounds simultaneous clients via `tokio::sync::Semaphore`; `--idle-timeout-ms` (default `60000`) closes idle sockets.
 - **Atomic `0600` Unix socket creation:** Sets `umask(0o177)` around `UnixListener::bind()` (closing the `bind` → `chmod` race window), enforces `0600` permissions, and unlinks the owned socket cleanly on graceful shutdown.
+- **Idempotent-only transport retry (`SidecarTransport`):** Automatic reconnect-and-retry after a reused persistent socket closes mid-flight is disabled by default (`$idempotent = false`) so write RPCs cannot execute twice if the sidecar completed the first request before disconnecting. Only explicitly marked idempotent calls (`system.health`, `GET`/`HEAD`/`OPTIONS`-only HTTP batches, pure simulated waits) retry automatically.
 
 ### Hardened Production Sidecar Command
 

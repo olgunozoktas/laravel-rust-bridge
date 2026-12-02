@@ -11,7 +11,7 @@ Build fast, memory-safe, SOLID Rust extensions for Laravel 11–13 and PHP 8.2�
 
 Pick `ext-php-rs` or a Tokio sidecar before you write Rust code.
 
-- **Use `ext-php-rs` (in-process native extension)** when the crate runs synchronous CPU work on bytes or strings and needs sub-millisecond FFI latency. Measured 2026-12-02 with `php benchmarks/run_all.php --iterations=30 --warmup=5 --effort=2`: `35.51 ms` vs `146.23 ms` PHP GD (`4.12x` speedup) with `+0.055 ms` FFI overhead.
+- **Use `ext-php-rs` (in-process native extension)** when the crate runs synchronous CPU work on bytes or strings and needs sub-millisecond FFI latency. Measured 2026-12-02 with `php benchmarks/run_all.php --iterations=30 --warmup=5 --effort=2`: `35.51 ms` vs paired `146.23 ms` PHP GD (`4.12x`; `3.70x` vs `131.21 ms` Run A GD) with `+0.055 ms` FFI overhead.
 - **Use a Tokio sidecar (`laravel_rust_bridge_sidecar`)** when the crate needs async I/O, Tokio, persistent connection pools, high concurrency, process isolation, or first-party `laravel-rust`. Measured 2026-12-02 with `NO_PROXY=127.0.0.1,localhost php benchmarks/run_concurrency_bench.php`: `100,000 × 1s` tasks finished in `1,079.3 ms` at `48.34 MB` RSS (`368 B/job`), and `200 × 100ms` HTTP requests used `8.8x` less PHP CPU than `curl_multi`.
 - Never spawn a Tokio runtime inside an `ext-php-rs` function; move async crates to a Tokio sidecar instead.
 - Never send multi-megabyte raw binary files inside JSON sidecar frames; process raw bytes in `ext-php-rs` or pass local file paths instead.

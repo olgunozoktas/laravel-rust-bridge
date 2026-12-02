@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" role="img" aria-labelledby="title">
+  <title id="title">Laravel Rust Bridge</title>
+  <defs>
+    <linearGradient id="lrb-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF2D20" />
+      <stop offset="50%" stop-color="#E54B1A" />
+      <stop offset="100%" stop-color="#9A3412" />
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#lrb-bg)" />
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14.25" stroke="#ffffff" stroke-opacity="0.16" stroke-width="1.5" />
+
+  <!-- Left: Laravel-inspired crisp hollow diamond -->
+  <path d="M17.5 15L24.5 22L17.5 29L10.5 22Z" stroke="#ffffff" stroke-width="3.4" stroke-linejoin="round" />
+
+  <!-- Right: Rust-inspired crisp 6-tooth hollow gear -->
+  <g stroke="#ffffff" stroke-width="3.2" stroke-linecap="round">
+    <circle cx="46.5" cy="22" r="5.8" />
+    <line x1="46.5" y1="13.2" x2="46.5" y2="15.4" />
+    <line x1="46.5" y1="28.6" x2="46.5" y2="30.8" />
+    <line x1="38.9" y1="17.6" x2="40.8" y2="18.7" />
+    <line x1="52.2" y1="25.3" x2="54.1" y2="26.4" />
+    <line x1="38.9" y1="26.4" x2="40.8" y2="25.3" />
+    <line x1="52.2" y1="18.7" x2="54.1" y2="17.6" />
+  </g>
+
+  <!-- Upper curved data-link arc (Laravel <-> Rust) -->
+  <path d="M26.2 21.5Q32 16.5 37.8 21.5" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-opacity="0.92" />
+
+  <!-- Lower bridge piers, sweeping arch, and deck -->
+  <line x1="17.5" y1="30.5" x2="17.5" y2="47.5" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" />
+  <line x1="46.5" y1="32" x2="46.5" y2="47.5" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" />
+  <path d="M17.5 47Q32 32 46.5 47" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" />
+  <line x1="10.5" y1="47.5" x2="53.5" y2="47.5" stroke="#ffffff" stroke-width="3.8" stroke-linecap="round" />
+</svg>
