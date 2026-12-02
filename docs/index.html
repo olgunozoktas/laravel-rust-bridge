@@ -1,0 +1,1144 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>Laravel Rust Bridge — Run Rust Crates &amp; Laravel Rust in PHP 8.2–8.6</title>
+  <meta name="description" content="Pure Laravel 11/12/13 and PHP 8.2–8.6 integration bridge for connecting independent Rust ext-php-rs extensions and long-lived Tokio sidecar daemons — including first-party laravel-rust." />
+  <link rel="icon" type="image/svg+xml" href="assets/logos/laravel-rust-bridge.svg" />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg-light: #fafafa;
+      --bg-dark: #0c0d10;
+      --surface-light: #ffffff;
+      --surface-dark: #14161c;
+      --surface-alt-light: #f3f4f6;
+      --surface-alt-dark: #1b1e27;
+      --border-light: #e2e5ec;
+      --border-dark: #272b37;
+      --text-light: #111318;
+      --text-dark: #f2f4f8;
+      --muted-light: #4b5563;
+      --muted-dark: #9ca3af;
+      --accent-light: #c82818;
+      --accent-dark: #ff6b4a;
+      --accent-soft-light: #fef2f0;
+      --accent-soft-dark: #2a1714;
+      --rust-light: #9a3412;
+      --rust-dark: #fb923c;
+      --code-bg-light: #16181f;
+      --code-bg-dark: #090a0d;
+      --code-fg: #e5e9f0;
+      --ok-light: #166534;
+      --ok-dark: #4ade80;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --surface-alt: var(--surface-alt-light);
+      --border: var(--border-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --accent: var(--accent-light);
+      --accent-soft: var(--accent-soft-light);
+      --rust: var(--rust-light);
+      --code-bg: var(--code-bg-light);
+      --ok: var(--ok-light);
+      accent-color: var(--accent);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --surface-alt: var(--surface-alt-dark);
+        --border: var(--border-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --accent: var(--accent-dark);
+        --accent-soft: var(--accent-soft-dark);
+        --rust: var(--rust-dark);
+        --code-bg: var(--code-bg-dark);
+        --ok: var(--ok-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --surface-alt: light-dark(var(--surface-alt-light), var(--surface-alt-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --accent-soft: light-dark(var(--accent-soft-light), var(--accent-soft-dark));
+        --rust: light-dark(var(--rust-light), var(--rust-dark));
+        --code-bg: light-dark(var(--code-bg-light), var(--code-bg-dark));
+        --ok: light-dark(var(--ok-light), var(--ok-dark));
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html { scroll-behavior: smooth; }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      min-block-size: 100dvh;
+    }
+
+    .skip-link {
+      position: absolute;
+      inset-inline-start: 1rem;
+      inset-block-start: -4rem;
+      z-index: 100;
+      padding: 0.625rem 1rem;
+      background: var(--accent);
+      color: #ffffff;
+      border-radius: 0.5rem;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .skip-link:focus { inset-block-start: 1rem; }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .container {
+      width: min(100% - 2rem, 68rem);
+      margin-inline: auto;
+    }
+
+    header {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 40;
+      background: var(--surface);
+      border-block-end: 1px solid var(--border);
+    }
+
+    .header-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding-block: 0.85rem;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.65rem;
+      text-decoration: none;
+      color: var(--text);
+      font-weight: 700;
+      font-size: 1.05rem;
+    }
+
+    .brand img {
+      width: 32px;
+      height: 32px;
+      aspect-ratio: 1;
+      border-radius: 7px;
+      display: block;
+    }
+
+    nav ul {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 1.15rem;
+      margin: 0;
+      padding: 0;
+      flex-wrap: wrap;
+    }
+
+    nav a {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 0.92rem;
+      font-weight: 500;
+    }
+    nav a:hover { color: var(--accent); }
+
+    .hero {
+      padding-block: clamp(2.5rem, 1.5rem + 4vw, 4.5rem) clamp(2rem, 1rem + 3vw, 3.25rem);
+      border-block-end: 1px solid var(--border);
+    }
+
+    .hero-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.3rem 0.75rem;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 0.84rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      margin-block-end: 1rem;
+    }
+
+    h1 {
+      margin: 0 0 1rem;
+      font-size: clamp(1.9rem, 1.35rem + 2.2vw, 3.1rem);
+      line-height: 1.14;
+      letter-spacing: -0.025em;
+      max-inline-size: 24ch;
+    }
+
+    .hero-lead {
+      margin: 0 0 1.5rem;
+      font-size: clamp(1.02rem, 0.96rem + 0.35vw, 1.2rem);
+      color: var(--muted);
+      max-inline-size: 62ch;
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.75rem;
+      margin-block-end: 1.5rem;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.45rem;
+      min-block-size: 42px;
+      padding: 0.55rem 1.15rem;
+      border-radius: 0.55rem;
+      font-weight: 600;
+      font-size: 0.94rem;
+      text-decoration: none;
+      border: 1px solid var(--border);
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: transparent;
+    }
+    .btn-primary:hover { filter: brightness(1.06); }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+    }
+    .btn-secondary:hover { border-color: var(--accent); color: var(--accent); }
+
+    .install-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      max-inline-size: 34rem;
+      padding: 0.55rem 0.7rem 0.55rem 1rem;
+      border-radius: 0.65rem;
+      background: var(--code-bg);
+      color: var(--code-fg);
+      border: 1px solid var(--border);
+    }
+
+    .install-bar code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.92rem;
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+
+    .copy-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      flex: none;
+    }
+
+    .copy-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.35rem;
+      min-inline-size: 40px;
+      min-block-size: 36px;
+      padding: 0.3rem 0.7rem;
+      border-radius: 0.45rem;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      background: rgba(255, 255, 255, 0.08);
+      color: #ffffff;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: rgba(255, 255, 255, 0.16); }
+
+    .copy-tip {
+      position: absolute;
+      inset-block-end: calc(100% + 6px);
+      inset-inline-end: 0;
+      padding: 0.2rem 0.5rem;
+      border-radius: 0.35rem;
+      background: var(--text);
+      color: var(--bg);
+      font-size: 0.75rem;
+      font-weight: 600;
+      white-space: nowrap;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.15s ease;
+    }
+    .copy-btn[data-copied] + .copy-tip,
+    .copy-btn[data-failed] + .copy-tip { opacity: 1; }
+
+    section {
+      padding-block: clamp(2.25rem, 1.4rem + 2.5vw, 3.5rem);
+      border-block-end: 1px solid var(--border);
+    }
+
+    h2 {
+      margin: 0 0 0.65rem;
+      font-size: clamp(1.35rem, 1.1rem + 1vw, 1.85rem);
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+    }
+
+    h3 {
+      margin: 0 0 0.45rem;
+      font-size: 1.08rem;
+      line-height: 1.35;
+    }
+
+    .section-intro {
+      margin: 0 0 1.5rem;
+      color: var(--muted);
+      max-inline-size: 68ch;
+    }
+
+    .grid-wrap { container-type: inline-size; }
+
+    .card-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 1rem;
+    }
+
+    @container (min-width: 40rem) {
+      .card-grid.two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .card-grid.three-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    @container (min-width: 56rem) {
+      .card-grid.three-col { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.8rem;
+      padding: 1.25rem;
+    }
+
+    .card p { margin: 0.35rem 0 0; color: var(--muted); font-size: 0.95rem; }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+      gap: 1rem;
+      margin-block: 1.25rem 1.75rem;
+    }
+
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.8rem;
+      padding: 1.1rem 1.2rem;
+    }
+
+    .kpi-val {
+      display: block;
+      font-size: clamp(1.45rem, 1.2rem + 1vw, 2rem);
+      font-weight: 800;
+      color: var(--accent);
+      line-height: 1.15;
+    }
+
+    .kpi-label {
+      display: block;
+      margin-block-start: 0.35rem;
+      font-size: 0.86rem;
+      color: var(--muted);
+    }
+
+    .diagram-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.85rem;
+      padding: 1rem;
+      overflow-x: auto;
+    }
+
+    .diagram-card svg {
+      display: block;
+      width: 100%;
+      min-width: 620px;
+      height: auto;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.8rem;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.92rem;
+      text-align: start;
+    }
+
+    caption {
+      text-align: start;
+      padding: 0.85rem 1rem 0.5rem;
+      font-weight: 700;
+      font-size: 0.95rem;
+      color: var(--text);
+    }
+
+    th, td {
+      padding: 0.7rem 1rem;
+      border-block-start: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    thead th {
+      background: var(--surface-alt);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    td.num, th.num { text-align: end; font-variant-numeric: tabular-nums; }
+
+    .tabs-bar {
+      display: flex;
+      gap: 0.25rem;
+      overflow-x: auto;
+      border-block-end: 1px solid var(--border);
+      margin-block-end: 1rem;
+    }
+
+    .tab-btn {
+      position: relative;
+      flex: none;
+      background: transparent;
+      border: 0;
+      color: var(--muted);
+      font: inherit;
+      font-weight: 600;
+      font-size: 0.93rem;
+      padding: 0.65rem 1rem;
+      min-block-size: 42px;
+      cursor: pointer;
+    }
+
+    .tab-btn[aria-selected="true"] {
+      color: var(--accent);
+    }
+
+    .tab-btn[aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 0 0;
+      border-block-end: 3px solid var(--accent);
+    }
+
+    .panel-card {
+      background: var(--code-bg);
+      color: var(--code-fg);
+      border: 1px solid var(--border);
+      border-radius: 0.8rem;
+      overflow: hidden;
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.55rem 0.9rem;
+      background: rgba(255, 255, 255, 0.05);
+      border-block-end: 1px solid rgba(255, 255, 255, 0.1);
+      font-size: 0.84rem;
+      color: #cbd5e1;
+    }
+
+    pre {
+      margin: 0;
+      padding: 1rem 1.1rem;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.86rem;
+      line-height: 1.55;
+    }
+
+    .products-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+      gap: 1rem;
+    }
+
+    .product-card {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.85rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.8rem;
+      padding: 1.1rem;
+      text-decoration: none;
+      color: inherit;
+    }
+    .product-card:hover { border-color: var(--accent); }
+
+    .product-card img {
+      width: 32px;
+      height: 32px;
+      aspect-ratio: 1;
+      flex: none;
+      border-radius: 7px;
+    }
+
+    .product-card strong { display: block; color: var(--text); margin-block-end: 0.2rem; }
+    .product-card span { display: block; font-size: 0.88rem; color: var(--muted); }
+
+    .pill {
+      display: inline-block;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+
+    footer {
+      padding-block: 2rem 2.75rem;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    .footer-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 1rem;
+    }
+
+    footer a { color: var(--text); text-decoration: none; font-weight: 500; }
+    footer a:hover { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to main content</a>
+
+  <header>
+    <div class="container header-inner">
+      <a class="brand" href="#main-content">
+        <img src="assets/logos/laravel-rust-bridge.svg" width="32" height="32" alt="Laravel Rust Bridge logo" />
+        <span>Laravel Rust Bridge</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a href="#compare">ext-php-rs vs Sidecar</a></li>
+          <li><a href="#examples">Code Examples</a></li>
+          <li><a href="#benchmarks">Benchmarks</a></li>
+          <li><a href="#compatibility">PHP &amp; Laravel</a></li>
+          <li><a href="#docs">Docs</a></li>
+          <li><a href="https://packagist.org/packages/olgunozoktas/laravel-rust-bridge">Packagist</a></li>
+          <li><a href="https://github.com/olgunozoktas/laravel-rust-bridge">GitHub</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content" tabindex="-1">
+    <section class="hero">
+      <div class="container">
+        <div class="hero-badge">Pure Bridge Core · PHP 8.2–8.6 · Laravel 11 / 12 / 13 · MIT</div>
+        <h1>Call Rust Crates &amp; Laravel Rust Directly from Laravel DI</h1>
+        <p class="hero-lead">
+          Connect independent <code>ext-php-rs</code> native PHP extensions and long-lived Tokio sidecar daemons —
+          including first-party <code>laravel-rust</code> — without rewriting your Laravel application in Rust.
+          <code>src/</code> holds only the pure bridge core.
+        </p>
+
+        <div class="cta-row">
+          <a class="btn btn-primary" href="https://github.com/olgunozoktas/laravel-rust-bridge">View on GitHub</a>
+          <a class="btn btn-secondary" href="https://packagist.org/packages/olgunozoktas/laravel-rust-bridge">Packagist Package</a>
+          <a class="btn btn-secondary" href="https://github.com/olgunozoktas/laravel-rust-bridge/blob/main/docs/ext-php-rs-vs-sidecar.md">Transport Guide</a>
+        </div>
+
+        <div class="install-bar">
+          <code id="install-cmd">composer require olgunozoktas/laravel-rust-bridge</code>
+          <span class="copy-wrap">
+            <button type="button" class="copy-btn" data-copy-target="install-cmd" aria-label="Copy Composer install command">Copy</button>
+            <span class="copy-tip" role="status"></span>
+          </span>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="arch-heading">
+      <div class="container">
+        <h2 id="arch-heading">Two Execution Models, One Unified Laravel Bridge</h2>
+        <p class="section-intro">
+          Your controllers and Horizon jobs inject normal typed PHP interfaces. Under the hood, <code>RustBridge</code>
+          routes each module to either an in-process native extension or an out-of-process Tokio sidecar daemon.
+        </p>
+
+        <div class="diagram-card">
+          <svg viewBox="0 0 920 310" role="img" aria-labelledby="arch-svg-title arch-svg-desc">
+            <title id="arch-svg-title">Laravel Rust Bridge dual-transport architecture</title>
+            <desc id="arch-svg-desc">Laravel controllers and Horizon jobs resolve typed contracts through BridgeManager into either Path A (in-process ext-php-rs extension with automatic PHP fallback) or Path B (out-of-process Tokio sidecar daemon over Unix socket or TCP with auth and circuit breaker).</desc>
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M0 1L8 5L0 9Z" fill="currentColor" />
+              </marker>
+            </defs>
+
+            <g stroke="currentColor" stroke-opacity="0.32" fill="none">
+              <rect x="14" y="16" width="560" height="278" rx="14" stroke-dasharray="6 5" />
+              <rect x="610" y="156" width="296" height="138" rx="14" stroke-dasharray="6 5" />
+            </g>
+            <text x="30" y="40" fill="currentColor" opacity="0.7" font-size="13" font-weight="600">PHP-FPM / Horizon / CLI Worker (PHP 8.2–8.6)</text>
+            <text x="626" y="180" fill="currentColor" opacity="0.7" font-size="13" font-weight="600">Standalone Tokio Sidecar Process</text>
+
+            <!-- Laravel App -->
+            <rect x="30" y="114" width="154" height="74" rx="10" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="1.5" />
+            <text x="107" y="145" text-anchor="middle" fill="currentColor" font-size="14" font-weight="700">Laravel App</text>
+            <text x="107" y="166" text-anchor="middle" fill="currentColor" opacity="0.72" font-size="12">Controllers &amp; Jobs</text>
+
+            <!-- Pure Bridge -->
+            <rect x="218" y="114" width="156" height="74" rx="10" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.8" />
+            <text x="296" y="145" text-anchor="middle" fill="var(--accent)" font-size="14" font-weight="700">RustBridge Core</text>
+            <text x="296" y="166" text-anchor="middle" fill="currentColor" opacity="0.78" font-size="12">BridgeManager (DI)</text>
+
+            <!-- Path A: Native -->
+            <rect x="410" y="54" width="148" height="86" rx="10" fill="var(--surface-alt)" stroke="var(--rust)" stroke-width="1.6" />
+            <text x="484" y="80" text-anchor="middle" fill="var(--rust)" font-size="13" font-weight="700">Path A: ext-php-rs</text>
+            <text x="484" y="100" text-anchor="middle" fill="currentColor" opacity="0.78" font-size="11.5">In-process C FFI (~55 us)</text>
+            <text x="484" y="118" text-anchor="middle" fill="currentColor" opacity="0.72" font-size="11.5">catch_unwind + PHP auto</text>
+
+            <!-- Path B: Sidecar Transport -->
+            <rect x="410" y="176" width="148" height="94" rx="10" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="1.6" />
+            <text x="484" y="202" text-anchor="middle" fill="currentColor" font-size="13" font-weight="700">Path B: Transport</text>
+            <text x="484" y="222" text-anchor="middle" fill="currentColor" opacity="0.78" font-size="11.5">SidecarManager</text>
+            <text x="484" y="240" text-anchor="middle" fill="currentColor" opacity="0.72" font-size="11.5">Circuit Breaker +</text>
+            <text x="484" y="256" text-anchor="middle" fill="currentColor" opacity="0.72" font-size="11.5">Idempotent-only retry</text>
+
+            <!-- Sidecar Daemon -->
+            <rect x="628" y="194" width="260" height="82" rx="10" fill="var(--surface-alt)" stroke="var(--accent)" stroke-width="1.6" />
+            <text x="758" y="220" text-anchor="middle" fill="var(--accent)" font-size="13.5" font-weight="700">laravel_rust_bridge_sidecar</text>
+            <text x="758" y="240" text-anchor="middle" fill="currentColor" opacity="0.8" font-size="11.5">AuthGuard · NDJSON v1 · Tokio Pool</text>
+            <text x="758" y="258" text-anchor="middle" fill="currentColor" opacity="0.72" font-size="11.5">laravel-rust =0.1.4 · SafeDnsResolver</text>
+
+            <!-- Arrows -->
+            <g stroke="currentColor" stroke-width="1.8" fill="none" marker-end="url(#arrow)">
+              <line x1="184" y1="151" x2="215" y2="151" />
+              <path d="M374 134L407 98" />
+              <path d="M374 168L407 220" />
+              <line x1="558" y1="230" x2="625" y2="230" />
+            </g>
+            <text x="592" y="218" text-anchor="middle" fill="currentColor" opacity="0.72" font-size="10.5">Unix / TCP</text>
+          </svg>
+        </div>
+      </div>
+    </section>
+
+    <section id="compare" aria-labelledby="compare-heading">
+      <div class="container">
+        <h2 id="compare-heading"><code>ext-php-rs</code> Native Extension vs Tokio Sidecar</h2>
+        <p class="section-intro">
+          Pick the transport that fits your crate before writing code. Need both? Inject both contracts into the same Laravel controller or Horizon job.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <caption>Comparison between in-process ext-php-rs extensions and out-of-process Tokio sidecar daemons</caption>
+            <thead>
+              <tr>
+                <th scope="col">Dimension</th>
+                <th scope="col">Native Extension (<code>ext-php-rs</code>)</th>
+                <th scope="col">Tokio Sidecar (<code>SidecarModule</code>)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Execution boundary</th>
+                <td>Inside PHP-FPM / Horizon / CLI process</td>
+                <td>Separate long-lived Rust daemon process</td>
+              </tr>
+              <tr>
+                <th scope="row">Call overhead</th>
+                <td><strong>~55 µs</strong> (direct Zend C FFI, zero IPC)</td>
+                <td>~0.2–1.5 ms (persistent Unix socket <code>0600</code> or TCP NDJSON)</td>
+              </tr>
+              <tr>
+                <th scope="row">Best workload</th>
+                <td>Synchronous CPU work on bytes/strings (WebP, Markdown, HTML, CSV, PDF, BLAKE3, Zstd)</td>
+                <td>Async I/O, persistent pools, 100k concurrent tasks, gRPC, first-party <code>laravel-rust</code></td>
+              </tr>
+              <tr>
+                <th scope="row">PHP version upgrades</th>
+                <td>Compile once per target PHP minor (8.2–8.6)</td>
+                <td><strong>Zero recompilation</strong> across PHP 8.2 → 8.6</td>
+              </tr>
+              <tr>
+                <th scope="row">Fault &amp; retry safety</th>
+                <td><code>catch_unwind</code> FFI panic guard + automatic PHP fallback (<code>auto</code> mode)</td>
+                <td>OS process isolation + <code>CircuitBreakerTransport</code> + idempotent-only socket retries</td>
+              </tr>
+              <tr>
+                <th scope="row">Reference examples</th>
+                <td><code>examples/image-variants</code></td>
+                <td><code>examples/laravel-http</code>, <code>examples/async-fanout</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="examples" aria-labelledby="examples-heading">
+      <div class="container">
+        <h2 id="examples-heading">Clean Laravel Integration Examples</h2>
+        <p class="section-intro">
+          Switch between the three core usage patterns: in-process native extensions, Tokio sidecar modules, and registering your own third-party Rust package without forking.
+        </p>
+
+        <div class="tabs-bar" role="tablist" aria-label="Laravel Rust Bridge code examples">
+          <button type="button" class="tab-btn" role="tab" id="tab-native" aria-selected="true">Native ext-php-rs</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-sidecar" aria-selected="false">Tokio Sidecar (laravel-rust)</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-plugin" aria-selected="false">Third-Party Package SDK</button>
+        </div>
+
+        <div role="tabpanel" aria-labelledby="tab-native" id="panel-native">
+          <div class="panel-card">
+            <div class="panel-head">
+              <span>examples/image-variants — Single-decode [768, 960, 1536] WebP with auto PHP GD fallback</span>
+              <span class="copy-wrap">
+                <button type="button" class="copy-btn" data-copy-target="code-native" aria-label="Copy native ext-php-rs PHP example">Copy</button>
+                <span class="copy-tip" role="status"></span>
+              </span>
+            </div>
+            <pre><code id="code-native">use Illuminate\Http\Request;
+use Olgun\RustBridge\Examples\ImageVariants\Contracts\ImageVariantGenerator;
+
+final class ScreenshotController
+{
+    public function store(Request $request, ImageVariantGenerator $variants)
+    {
+        $batch = $variants->generateWebpVariants(
+            imageBytes: (string) $request->getContent(),
+            widths: [768, 960, 1536],
+            quality: 80,
+        );
+
+        return response()->json([
+            'backend' => $batch->backend, // "native" or "php-gd"
+            'sizes' => array_map(fn ($v) => [$v->width, $v->height, $v->sizeBytes], $batch->variants),
+        ]);
+    }
+}</code></pre>
+          </div>
+        </div>
+
+        <div role="tabpanel" aria-labelledby="tab-sidecar" id="panel-sidecar" hidden="until-found">
+          <div class="panel-card">
+            <div class="panel-head">
+              <span>examples/laravel-http — Concurrent HTTP batch via pinned laravel-rust =0.1.4 sidecar</span>
+              <span class="copy-wrap">
+                <button type="button" class="copy-btn" data-copy-target="code-sidecar" aria-label="Copy Tokio sidecar HTTP example">Copy</button>
+                <span class="copy-tip" role="status"></span>
+              </span>
+            </div>
+            <pre><code id="code-sidecar">use Olgun\RustBridge\Examples\LaravelHttp\Contracts\ConcurrentHttpClient;
+use Olgun\RustBridge\Examples\LaravelHttp\Data\HttpBatchRequest;
+
+final class CatalogAggregator
+{
+    public function __construct(private ConcurrentHttpClient $http) {}
+
+    public function fetchDashboard(): array
+    {
+        $batch = $this->http->sendBatch([
+            HttpBatchRequest::get('catalog', 'https://internal.service/catalog'),
+            HttpBatchRequest::get('pricing', 'https://internal.service/pricing'),
+            HttpBatchRequest::postJson('audit', 'https://internal.service/events', ['type' => 'view']),
+        ], maxConcurrency: 8);
+
+        return [
+            'laravel_rust_version' => $batch->crateVersion, // "0.1.4"
+            'catalog' => $batch->get('catalog')?->json(),
+            'pricing' => $batch->get('pricing')?->json(),
+        ];
+    }
+}</code></pre>
+          </div>
+        </div>
+
+        <div role="tabpanel" aria-labelledby="tab-plugin" id="panel-plugin" hidden="until-found">
+          <div class="panel-card">
+            <div class="panel-head">
+              <span>Third-Party Package ServiceProvider — Zero changes to src/ required</span>
+              <span class="copy-wrap">
+                <button type="button" class="copy-btn" data-copy-target="code-plugin" aria-label="Copy third-party plugin SDK example">Copy</button>
+                <span class="copy-tip" role="status"></span>
+              </span>
+            </div>
+            <pre><code id="code-plugin">use Illuminate\Contracts\Foundation\Application;
+use Olgun\RustBridge\Data\NativeExtensionSpec;
+use Olgun\RustBridge\Facades\RustBridge;
+use Olgun\RustBridge\Modules\NativeModuleDefinition;
+use Olgun\RustBridge\Native\NativeExtensionDetector;
+
+RustBridge::registerNativeModule(new NativeModuleDefinition(
+    name: 'acme-markdown',
+    extension: NativeExtensionSpec::forExtension(
+        extensionName: 'acme_markdown',
+        expectedAbiVersion: 1,
+        requiredFunctions: ['acme_markdown_to_html'],
+    ),
+    nativeFactory: fn (Application $app, NativeExtensionDetector $detector) => new NativeMarkdownRenderer($detector),
+    fallbackFactory: fn (Application $app) => new PhpMarkdownRenderer(),
+    contract: MarkdownRenderer::class,
+    package: 'acme/laravel-rust-markdown',
+));</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks" aria-labelledby="bench-heading">
+      <div class="container">
+        <h2 id="bench-heading">Measured Benchmarks (2026-12-02)</h2>
+        <p class="section-intro">
+          Measured uncontended on macOS <code>arm64</code>, PHP <code>8.4.24</code>, and Rust <code>1.99.1 --release</code>.
+          Each WebP preset shows its own paired PHP GD baseline so speedup denominators stay transparent.
+        </p>
+
+        <div class="kpi-grid">
+          <div class="kpi">
+            <span class="kpi-val">+55 µs</span>
+            <span class="kpi-label">ext-php-rs FFI overhead vs direct Rust (effort 2)</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-val">2.27× – 4.12×</span>
+            <span class="kpi-label">WebP speedup (2.27× effort 4; 4.12× vs Run B GD / 3.70× vs Run A GD)</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-val">100,000 jobs</span>
+            <span class="kpi-label">1s concurrent tasks in 1.08s &amp; 48.34 MB RSS (47.3× smaller than PHP Fibers)</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-val">8.8× less CPU</span>
+            <span class="kpi-label">PHP CPU for 200 × 100ms HTTP calls via laravel-rust 0.1.4 vs curl_multi</span>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <caption>Three-tier WebP benchmark (1920x1080 PNG to [768, 960, 1536] WebP, 30 iterations)</caption>
+            <thead>
+              <tr>
+                <th scope="col">Benchmark Run &amp; Tier</th>
+                <th scope="col" class="num">Mean (ms)</th>
+                <th scope="col" class="num">p95 (ms)</th>
+                <th scope="col" class="num">CPU / iter (ms)</th>
+                <th scope="col">Comparison vs Paired Baseline</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Run A: Pure PHP GD baseline (<code>results-latest.json</code>)</th>
+                <td class="num">131.205</td>
+                <td class="num">137.186</td>
+                <td class="num">130.767</td>
+                <td>Run A baseline (<code>effort = 4</code> parity)</td>
+              </tr>
+              <tr>
+                <th scope="row">Run A: PHP → <code>ext-php-rs</code> (<code>effort = 4</code>)</th>
+                <td class="num"><strong>57.793</strong></td>
+                <td class="num"><strong>58.419</strong></td>
+                <td class="num"><strong>94.724</strong></td>
+                <td><strong>2.27× mean</strong> · 2.35× p95 · 1.38× CPU</td>
+              </tr>
+              <tr>
+                <th scope="row">Run B: Pure PHP GD baseline (<code>results-effort2.json</code>)</th>
+                <td class="num">146.227</td>
+                <td class="num">290.091</td>
+                <td class="num">136.822</td>
+                <td>Run B paired baseline</td>
+              </tr>
+              <tr>
+                <th scope="row">Run B: PHP → <code>ext-php-rs</code> (<code>effort = 2</code>)</th>
+                <td class="num"><strong>35.512</strong></td>
+                <td class="num"><strong>35.928</strong></td>
+                <td class="num"><strong>57.677</strong></td>
+                <td><strong>4.12× vs Run B GD (146.227 ms)</strong> · <strong>3.70× vs Run A GD (131.205 ms)</strong> · +55 µs FFI delta</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="compatibility" aria-labelledby="compat-heading">
+      <div class="container">
+        <h2 id="compat-heading">Verified PHP 8.2–8.6 &amp; Laravel 11–13 Compatibility</h2>
+        <p class="section-intro">
+          Tested across real Linux (Debian 12 &amp; Ubuntu 24.04) and macOS runtimes. Native <code>ext-php-rs</code>
+          compiles against each PHP minor's Zend API; Tokio sidecars run unchanged across all PHP versions.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <caption>Verified PHP and Laravel compatibility matrix</caption>
+            <thead>
+              <tr>
+                <th scope="col">PHP Version</th>
+                <th scope="col">Zend API</th>
+                <th scope="col">Laravel</th>
+                <th scope="col">Verification</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">PHP 8.2.36</th>
+                <td><code>20220829</code></td>
+                <td>11, 12</td>
+                <td>Linux <code>.so</code> compiled &amp; executed WebP + 72-file lint</td>
+              </tr>
+              <tr>
+                <th scope="row">PHP 8.3.6</th>
+                <td><code>20230831</code></td>
+                <td>11, 12</td>
+                <td>Linux <code>.so</code> compiled &amp; executed WebP + 72-file lint</td>
+              </tr>
+              <tr>
+                <th scope="row">PHP 8.4.24 / 8.4.28</th>
+                <td><code>20240924</code></td>
+                <td>11, 12, 13</td>
+                <td>Full Pest (native + sidecars + Laravel 13 app) &amp; benchmarks</td>
+              </tr>
+              <tr>
+                <th scope="row">PHP 8.5.13</th>
+                <td><code>20250925</code></td>
+                <td>12, 13</td>
+                <td>Full Pest (bridge + both Tokio sidecars + GD fallback) &amp; lint</td>
+              </tr>
+              <tr>
+                <th scope="row">PHP 8.6.0</th>
+                <td><code>20260924</code></td>
+                <td>Dev / future</td>
+                <td>Full Pest (bridge + both Tokio sidecars + GD fallback) &amp; lint</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="docs" aria-labelledby="docs-heading">
+      <div class="container grid-wrap">
+        <h2 id="docs-heading">Documentation &amp; Bundled AI Skill</h2>
+        <p class="section-intro">
+          Every architecture decision, security control, wire protocol detail, and third-party integration guide is documented in <code>docs/</code>.
+        </p>
+
+        <div class="card-grid three-col">
+          <div class="card">
+            <span class="pill">Start Here</span>
+            <h3><a href="https://github.com/olgunozoktas/laravel-rust-bridge/blob/main/docs/ext-php-rs-vs-sidecar.md">ext-php-rs vs Tokio Sidecar</a></h3>
+            <p>Decision tree, sequence diagrams, workload catalog, and common pitfalls.</p>
+          </div>
+          <div class="card">
+            <span class="pill">Plugin SDK</span>
+            <h3><a href="https://github.com/olgunozoktas/laravel-rust-bridge/blob/main/docs/building-a-third-party-package.md">Build a Third-Party Package</a></h3>
+            <p>Ship your own Laravel + Rust Composer package without forking the bridge.</p>
+          </div>
+          <div class="card">
+            <span class="pill">Operations</span>
+            <h3><a href="https://github.com/olgunozoktas/laravel-rust-bridge/blob/main/docs/building-the-extension.md">Linux &amp; macOS Build Guide</a></h3>
+            <p>Multi-PHP compilation commands, <code>phpenmod</code>, PHP-FPM, and Horizon setup.</p>
+          </div>
+          <div class="card">
+            <span class="pill">Security</span>
+            <h3><a href="https://github.com/olgunozoktas/laravel-rust-bridge/blob/main/docs/architecture-and-security.md">Architecture &amp; Security</a></h3>
+            <p>SOLID plugin hierarchy, panic guards, anti-DNS-rebinding SSRF, auth, and idempotent retries.</p>
+          </div>
+          <div class="card">
+            <span class="pill">Protocol</span>
+            <h3><a href="https://github.com/olgunozoktas/laravel-rust-bridge/blob/main/docs/protocol-v1.md">Sidecar NDJSON Protocol v1</a></h3>
+            <p>Implement compatible sidecar daemons in Rust or any other language.</p>
+          </div>
+          <div class="card">
+            <span class="pill">AI Skill</span>
+            <h3><a href="https://github.com/olgunozoktas/laravel-rust-bridge/blob/main/.claude/skills/laravel-rust-bridge/SKILL.md">Bundled Extension Builder Skill</a></h3>
+            <p>Agent skill with <code>ext-php-rs</code> and Tokio sidecar optimization references.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="products-heading">
+      <div class="container">
+        <h2 id="products-heading">More Products by the Same Author</h2>
+        <p class="section-intro">Other production web applications and developer tools maintained by Olgun Ozoktas:</p>
+
+        <div class="products-grid">
+          <a class="product-card" href="https://main.app">
+            <img src="assets/logos/main-app.svg" width="32" height="32" alt="Main App logo" />
+            <div>
+              <strong>Main App</strong>
+              <span>Curated multi-platform application directory (macOS, web, iOS, Windows) running Laravel + Livewire.</span>
+            </div>
+          </a>
+          <a class="product-card" href="https://findutils.com">
+            <img src="assets/logos/findutils.svg" width="32" height="32" alt="FindUtils logo" />
+            <div>
+              <strong>FindUtils</strong>
+              <span>460+ free browser tools — converters, formatters, PDF tools, generators, and calculators with local-first processing.</span>
+            </div>
+          </a>
+          <a class="product-card" href="https://emojifavicons.com">
+            <img src="assets/logos/emojifavicons.svg" width="32" height="32" alt="Emoji Favicons logo" />
+            <div>
+              <strong>Emoji Favicons</strong>
+              <span>Turn any of 3,773 Unicode emojis into an edge-hosted SVG, PNG, or ICO favicon with one link tag and API.</span>
+            </div>
+          </a>
+          <a class="product-card" href="https://datavisitors.com">
+            <img src="assets/logos/datavisitors.svg" width="32" height="32" alt="DataVisitors logo" />
+            <div>
+              <strong>DataVisitors</strong>
+              <span>Privacy-first software analytics for websites, apps, and servers — no visitor cookies by default.</span>
+            </div>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <span>MIT License · <code>olgunozoktas/laravel-rust-bridge</code></span>
+      <span>
+        <a href="https://github.com/olgunozoktas/laravel-rust-bridge">GitHub</a> ·
+        <a href="https://packagist.org/packages/olgunozoktas/laravel-rust-bridge">Packagist</a> ·
+        <a href="https://github.com/olgunozoktas/laravel-rust-bridge/blob/main/docs/README.md">Full Docs</a>
+      </span>
+    </div>
+  </footer>
+
+  <script>
+    (() => {
+      // Accessible copy buttons with live status region (never disables button during feedback).
+      const timers = new WeakMap();
+      function reportCopy(button, ok) {
+        const tip = button.nextElementSibling;
+        clearTimeout(timers.get(button));
+        button.removeAttribute('data-copied');
+        button.removeAttribute('data-failed');
+        tip.textContent = '';
+        void button.offsetWidth;
+        button.setAttribute(ok ? 'data-copied' : 'data-failed', '');
+        requestAnimationFrame(() => { tip.textContent = ok ? 'Copied' : 'Copy failed'; });
+        timers.set(button, setTimeout(() => {
+          button.removeAttribute('data-copied');
+          button.removeAttribute('data-failed');
+          tip.textContent = '';
+        }, 2000));
+      }
+
+      document.addEventListener('click', async (event) => {
+        const btn = event.target.closest('[data-copy-target]');
+        if (!btn) return;
+        const target = document.getElementById(btn.getAttribute('data-copy-target'));
+        if (!target) return;
+        const text = target.innerText.trim();
+        if (!text) return;
+        try {
+          await navigator.clipboard.writeText(text);
+          reportCopy(btn, true);
+        } catch {
+          reportCopy(btn, false);
+        }
+      });
+
+      // Accessible tabs with keyboard arrows, hidden="until-found", and beforematch sync.
+      const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+      const panels = tabs.map((tab) => document.querySelector(`[role="tabpanel"][aria-labelledby="${tab.id}"]`));
+
+      function activateTab(index, moveFocus = false) {
+        tabs.forEach((tab, i) => {
+          const active = i === index;
+          tab.setAttribute('aria-selected', String(active));
+          tab.tabIndex = active ? 0 : -1;
+          const panel = panels[i];
+          if (panel) {
+            if (active) {
+              panel.removeAttribute('hidden');
+            } else {
+              panel.setAttribute('hidden', 'until-found');
+            }
+          }
+        });
+        if (moveFocus && tabs[index]) {
+          tabs[index].focus();
+          tabs[index].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
+      }
+
+      tabs.forEach((tab, idx) => {
+        tab.tabIndex = tab.getAttribute('aria-selected') === 'true' ? 0 : -1;
+        tab.addEventListener('click', () => activateTab(idx, false));
+        tab.addEventListener('keydown', (e) => {
+          if (e.key === 'ArrowRight') { e.preventDefault(); activateTab((idx + 1) % tabs.length, true); }
+          if (e.key === 'ArrowLeft') { e.preventDefault(); activateTab((idx - 1 + tabs.length) % tabs.length, true); }
+          if (e.key === 'Home') { e.preventDefault(); activateTab(0, true); }
+          if (e.key === 'End') { e.preventDefault(); activateTab(tabs.length - 1, true); }
+        });
+      });
+
+      panels.forEach((panel, idx) => {
+        if (!panel) return;
+        panel.addEventListener('beforematch', () => activateTab(idx, false));
+      });
+    })();
+  </script>
+</body>
+</html>

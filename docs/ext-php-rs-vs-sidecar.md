@@ -185,11 +185,14 @@ Measured uncontended on macOS `arm64`, PHP `8.4.24`, Rust `1.99.1 --release` (fu
 
 ### Native `ext-php-rs` (`examples/image-variants`, `1920x1080` PNG → `[768, 960, 1536]` WebP)
 
-| Path | Mean Wall | p95 Wall | CPU / Iter | Overhead vs Direct Rust |
-| --- | ---: | ---: | ---: | ---: |
-| Pure PHP GD (fallback) | `131.21 ms` | `137.19 ms` | `130.77 ms` | baseline |
-| **PHP → `ext-php-rs` (`effort = 4`)** | **`57.79 ms`** (`2.27x`) | **`58.42 ms`** (`2.35x`) | **`94.72 ms`** (`1.38x`) | within noise (`-0.23 ms`) |
-| **PHP → `ext-php-rs` (`effort = 2`)** | **`35.51 ms`** (`4.12x`) | **`35.93 ms`** | **`57.68 ms`** (`2.37x`) | **`+0.055 ms` (55 µs)** |
+Each preset was run with its own paired PHP GD baseline (`results-latest.json` and `results-effort2.json`):
+
+| Run & Path | Mean Wall | p95 Wall | CPU / Iter | Gain & FFI Overhead |
+| --- | ---: | ---: | ---: | --- |
+| Run A: Pure PHP GD baseline (`effort = 4` run) | `131.21 ms` | `137.19 ms` | `130.77 ms` | Run A baseline |
+| **Run A: PHP → `ext-php-rs` (`effort = 4`)** | **`57.79 ms`** | **`58.42 ms`** | **`94.72 ms`** | **`2.27x` vs Run A GD** (`-0.23 ms` noise vs direct Rust) |
+| Run B: Pure PHP GD baseline (`effort = 2` run) | `146.23 ms` | `290.09 ms` | `136.82 ms` | Run B baseline |
+| **Run B: PHP → `ext-php-rs` (`effort = 2`)** | **`35.51 ms`** | **`35.93 ms`** | **`57.68 ms`** | **`4.12x` vs Run B GD (`3.70x` vs Run A GD)**, **`+0.055 ms` (55 µs)** FFI delta |
 
 ### Tokio Sidecar (`examples/async-fanout` & `examples/laravel-http`)
 

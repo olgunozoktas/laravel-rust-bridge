@@ -1,10 +1,10 @@
-# Laravel Rust Bridge
+# <img src="assets/logos/laravel-rust-bridge.svg" width="36" height="36" alt="Laravel Rust Bridge" /> Laravel Rust Bridge
 
 Use any Rust crate — including first-party **Laravel for Rust** (`laravel-rust`) crates — inside **Laravel 11 / 12 / 13** and **PHP 8.2 / 8.3 / 8.4 / 8.5 / 8.6** applications through typed PHP interfaces and Laravel dependency injection.
 
 `src/` contains **only the pure bridge core** (no image, HTTP, or domain logic). Every Rust feature plugs in as an independent native extension or Tokio sidecar — including the standalone examples in [`examples/`](examples/).
 
-[Quick Start](#quick-start) · [`ext-php-rs` vs Tokio Sidecar](#ext-php-rs-vs-tokio-sidecar) · [PHP & Laravel Compatibility](#php--laravel-compatibility) · [Examples](#standalone-examples-examples) · [Build Your Own Extension](#build-your-own-rust-extension-no-fork-needed) · [AI Agent Skill](#ai-agent-skill) · [Benchmarks](#benchmarks) · [Documentation](docs/README.md)
+[Quick Start](#quick-start) · [`ext-php-rs` vs Tokio Sidecar](#ext-php-rs-vs-tokio-sidecar) · [PHP & Laravel Compatibility](#php--laravel-compatibility) · [Examples](#standalone-examples-examples) · [Build Your Own Extension](#build-your-own-rust-extension-no-fork-needed) · [Benchmarks](#benchmarks) · [Website](https://olgunozoktas.github.io/laravel-rust-bridge/) · [Documentation](docs/README.md)
 
 ---
 
@@ -338,11 +338,14 @@ Measured uncontended on 2026-12-02 (macOS `arm64`, PHP `8.4.24`, Rust `1.99.1 --
 
 ### 1. Native `ext-php-rs` (`examples/image-variants`, `1920x1080` PNG → `[768, 960, 1536]` WebP, 30 iterations)
 
-| Tier | Mean wall (ms) | p95 wall (ms) | CPU / iter (ms) | Gain / Overhead |
+Each preset (`effort = 4` and `effort = 2`) was run in its own paired three-tier benchmark (`benchmarks/results-latest.json` and `benchmarks/results-effort2.json`). Both paired PHP GD baselines are shown below so the speedup denominators stay explicit:
+
+| Run & Tier | Mean wall (ms) | p95 wall (ms) | CPU / iter (ms) | Gain vs Paired GD Baseline |
 | --- | ---: | ---: | ---: | --- |
-| Pure PHP GD (fallback) | `131.205` | `137.186` | `130.767` | baseline |
-| **PHP → `ext-php-rs` (`effort = 4`, GD parity)** | **`57.793`** | **`58.419`** | **`94.724`** | **`2.27x` mean, `2.35x` p95** |
-| **PHP → `ext-php-rs` (`effort = 2`, fast preset)** | **`35.512`** | **`35.928`** | **`57.677`** | **`4.12x` mean, `+55 µs` FFI delta** |
+| **Run A (`effort = 4`):** Pure PHP GD baseline (`results-latest.json`) | `131.205` | `137.186` | `130.767` | Run A baseline |
+| **Run A:** PHP → `ext-php-rs` (`effort = 4`, strict GD parity) | **`57.793`** | **`58.419`** | **`94.724`** | **`2.27x` mean** (`2.35x` p95, `1.38x` CPU) |
+| **Run B (`effort = 2`):** Pure PHP GD baseline (`results-effort2.json`) | `146.227` | `290.091` | `136.822` | Run B baseline |
+| **Run B:** PHP → `ext-php-rs` (`effort = 2`, fast Horizon preset) | **`35.512`** | **`35.928`** | **`57.677`** | **`4.12x` vs Run B GD (`146.227 ms`)** · **`3.70x` vs Run A GD (`131.205 ms`)** · `+55 µs` FFI delta |
 
 ### 2. Tokio Sidecar Concurrency (`examples/async-fanout`, `100,000 × 1s` Async Jobs)
 
@@ -400,6 +403,17 @@ Browse the complete index at **[`docs/README.md`](docs/README.md)**:
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Full methodology, hardware specs, and stage profiles |
 | [`docs/adr/0001-dual-transport-and-laravel-rust-integration.md`](docs/adr/0001-dual-transport-and-laravel-rust-integration.md) | Architecture Decision Record for dual transport & `laravel-rust` |
 | [`docs/laravel-rust-ecosystem-audit.md`](docs/laravel-rust-ecosystem-audit.md) | Verified public APIs and features of official `laravel-rust` crates |
+
+## More products by the same author
+
+Other production web applications and developer tools maintained by the same author:
+
+| Logo | Product | What it is |
+| --- | --- | --- |
+| <img src="assets/logos/main-app.svg" width="24" height="24" alt="Main App" /> | [**Main App**](https://main.app) | Curated multi-platform application directory (macOS, web, iOS, Windows) running Laravel + Livewire. |
+| <img src="assets/logos/findutils.svg" width="24" height="24" alt="FindUtils" /> | [**FindUtils**](https://findutils.com) | 460+ free browser tools — converters, formatters, PDF tools, generators, and calculators with no signup and local-first browser processing. |
+| <img src="assets/logos/emojifavicons.svg" width="24" height="24" alt="Emoji Favicons" /> | [**Emoji Favicons**](https://emojifavicons.com) | Turn any of 3,773 Unicode emojis into an edge-hosted SVG, PNG, or ICO favicon with one `<link>` tag and a documented API. |
+| <img src="assets/logos/datavisitors.svg" width="24" height="24" alt="DataVisitors" /> | [**DataVisitors**](https://datavisitors.com) | Privacy-first software analytics for websites, apps, and servers — no cookies on visitors by default, tracking sources, behavior, and conversions. |
 
 ## License
 

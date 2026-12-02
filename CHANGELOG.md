@@ -4,6 +4,28 @@ All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-03
+
+### Fixed
+
+- **Idempotent-only sidecar reconnect retries (`SidecarTransport`):**
+  - Updated `SidecarTransportInterface::call(string $module, string $action, array $payload = [], bool $idempotent = false)` so automatic retry after a reused persistent socket closes mid-flight is opt-in (`$idempotent = false` by default). Non-idempotent write operations now fail fast instead of risking duplicate execution if the sidecar already completed the first request.
+  - Updated `CircuitBreakerTransport` to forward `$idempotent`, marked read-only health checks (`system.health`) and simulated fan-out jobs as `idempotent: true`, and updated `LaravelRustHttpClient::sendBatch()` to retry only when every request in the batch uses `GET`, `HEAD`, or `OPTIONS`.
+  - Added deterministic mid-flight disconnect tests (`tests/Support/drop_after_first_sidecar.php` and `tests/Feature/SecurityAndDesignPatternsTest.php`).
+
+### Added
+
+- **GitHub Pages documentation site:**
+  - Added a zero-dependency static landing page (`docs/index.html`, `docs/.nojekyll`, `docs/assets/logos/*.svg`) published directly from `main /docs` with light/dark mode, accessible code-copy buttons, interactive `ext-php-rs` vs Tokio sidecar tabs, architecture diagram, benchmark breakdown, PHP 8.2–8.6 compatibility matrix, and `/docs` links.
+- **Project branding and author ecosystem:**
+  - Added the custom Laravel Rust Bridge SVG icon (`assets/logos/laravel-rust-bridge.svg`) in `README.md` and `docs/index.html`.
+  - Added the author's other apps (`Main App`, `FindUtils`, `Emoji Favicons`, `DataVisitors`) with SVG logos (`assets/logos/*.svg`) in `README.md` and `docs/index.html`.
+
+### Changed
+
+- **Transparent paired PHP GD benchmark baselines:**
+  - Clarified WebP benchmark tables in `README.md`, `docs/ext-php-rs-vs-sidecar.md`, and `docs/index.html` by showing both paired PHP GD baselines separately: Run A (`131.205 ms` GD → `57.793 ms` at `effort = 4`, `2.27x`) and Run B (`146.227 ms` GD → `35.512 ms` at `effort = 2`, `4.12x` vs paired Run B GD and `3.70x` vs Run A GD).
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

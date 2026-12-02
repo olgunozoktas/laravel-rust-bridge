@@ -4,6 +4,8 @@
 
 Welcome to the documentation for **`olgunozoktas/laravel-rust-bridge`** — a pure Laravel `11 / 12 / 13` + PHP `8.2–8.6` bridge for connecting independent Rust native extensions (`ext-php-rs`) and long-lived Tokio sidecar daemons.
 
+- **Project Website (GitHub Pages):** [olgunozoktas.github.io/laravel-rust-bridge](https://olgunozoktas.github.io/laravel-rust-bridge/) (`docs/index.html`)
+
 ---
 
 ## Start Here

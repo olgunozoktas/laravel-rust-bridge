@@ -73,7 +73,7 @@ it('handles HTTP controller DI with native Rust extension when loaded', function
 
     $response->assertOk()
         ->assertJsonPath('backend', 'native')
-        ->assertJsonPath('extension_version', '0.3.0')
+        ->assertJsonPath('extension_version', '0.3.1')
         ->assertJsonPath('variants.768.height', 432)
         ->assertJsonPath('variants.960.height', 540)
         ->assertJsonPath('variants.1536.height', 864);

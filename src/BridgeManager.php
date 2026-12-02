@@ -163,7 +163,7 @@ final class BridgeManager
         $sidecarError = null;
         if ($probeSidecar) {
             try {
-                $sidecarHealth = $this->sidecar('default')->call('system', 'health');
+                $sidecarHealth = $this->sidecar('default')->call('system', 'health', [], idempotent: true);
             } catch (Throwable $exception) {
                 $sidecarError = $exception->getMessage();
             }

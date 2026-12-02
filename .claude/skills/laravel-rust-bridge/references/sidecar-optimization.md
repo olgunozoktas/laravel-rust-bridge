@@ -94,4 +94,5 @@ $bridge->registerSidecarModule(new SidecarModuleDefinition(
 
 - Never register `"default"` with `registerSidecar()` (reserved for `config('rust_bridge.sidecar')`).
 - Enable `circuitBreakerEnabled: true` in production: `CircuitBreakerTransport` trips only on transport/socket failures and never on application-level RPC validation errors (`INVALID_INPUT`).
+- Keep automatic reconnect-and-retry disabled (`idempotent: false`, the default) for any write or non-idempotent RPC call so a dropped reused socket never executes a mutation twice. Pass `idempotent: true` only for safe read-only or repeatable calls (such as `system.health` or `GET`/`HEAD`/`OPTIONS` batches).
 - In local tests, bind `tcp://127.0.0.1:0`, wait for `READY <endpoint>`, and set `NO_PROXY=127.0.0.1,localhost`.

@@ -200,7 +200,7 @@ it('connects a third-party sidecar module to a dedicated named sidecar end-to-en
                 /** @return array<string, mixed> */
                 public function ping(): array
                 {
-                    return $this->transport->call('system', 'health');
+                    return $this->transport->call('system', 'health', [], idempotent: true);
                 }
             },
             contract: $contract,

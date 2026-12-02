@@ -32,7 +32,7 @@ final class TokioConcurrentTaskRunner implements ConcurrentTaskRunner
         $result = $this->transport->call('async-fanout', 'run_simulated_jobs', [
             'count' => $count,
             'delay_ms' => $delayMs,
-        ]);
+        ], idempotent: true);
 
         return ConcurrentTaskReport::fromPayload($result);
     }
