@@ -12,10 +12,16 @@ use Olgun\RustBridge\Contracts\ConcurrentHttpClient;
 use Olgun\RustBridge\Contracts\ConcurrentTaskRunner;
 use Olgun\RustBridge\Contracts\ImageVariantGenerator;
 use Olgun\RustBridge\Contracts\SidecarTransportInterface;
+use Olgun\RustBridge\Data\NativeExtensionSpec;
+use Olgun\RustBridge\Enums\BackendMode;
+use Olgun\RustBridge\Modules\NativeModuleDefinition;
+use Olgun\RustBridge\Modules\SidecarModuleDefinition;
 use Olgun\RustBridge\Native\NativeExtensionDetector;
+use Olgun\RustBridge\Native\NativeExtensionRegistry;
 use Olgun\RustBridge\Native\NativeImageVariantGenerator;
 use Olgun\RustBridge\Php\GdImageVariantGenerator;
 use Olgun\RustBridge\Sidecar\LaravelRustHttpClient;
+use Olgun\RustBridge\Sidecar\SidecarManager;
 use Olgun\RustBridge\Sidecar\SidecarTransport;
 use Olgun\RustBridge\Sidecar\TokioConcurrentTaskRunner;
 use Olgun\RustBridge\Support\CircuitBreakerTransport;
@@ -61,8 +67,58 @@ final class RustBridgeServiceProvider extends ServiceProvider
             );
         });
 
+        $this->app->singleton(NativeExtensionRegistry::class, function (Application $app): NativeExtensionRegistry {
+            return new NativeExtensionRegistry($app);
+        });
+
+        $this->app->singleton(SidecarManager::class, function (Application $app): SidecarManager {
+            return new SidecarManager($app);
+        });
+
         $this->app->singleton(BridgeManager::class, function (Application $app): BridgeManager {
-            return new BridgeManager($app);
+            /** @var ConfigRepository $config */
+            $config = $app->make('config');
+            $manager = new BridgeManager(
+                app: $app,
+                nativeExtensions: $app->make(NativeExtensionRegistry::class),
+                sidecars: $app->make(SidecarManager::class),
+            );
+
+            // Register built-in reference modules through the exact same plugin API third-party packages use.
+            $extensionSpec = NativeExtensionSpec::bundled(
+                extensionName: (string) $config->get('rust_bridge.native.extension', 'laravel_rust_bridge'),
+                expectedAbiVersion: (int) $config->get('rust_bridge.native.expected_abi_version', 1),
+            );
+
+            $manager->registerNativeModule(new NativeModuleDefinition(
+                name: 'image-variants',
+                extension: $extensionSpec,
+                nativeFactory: static fn (Application $container): object => $container->make(NativeImageVariantGenerator::class),
+                fallbackFactory: static fn (Application $container): object => $container->make(GdImageVariantGenerator::class),
+                contract: null,
+                mode: static fn (Application $container): BackendMode => BackendMode::fromConfig(
+                    $container->make('config')->get('rust_bridge.native.backend', BackendMode::Auto->value),
+                ),
+                package: 'olgunozoktas/laravel-rust-bridge',
+            ));
+
+            $manager->registerSidecarModule(new SidecarModuleDefinition(
+                name: 'laravel-http',
+                factory: static fn (Application $container): object => $container->make(ConcurrentHttpClient::class),
+                contract: null,
+                sidecarConnection: 'default',
+                package: 'olgunozoktas/laravel-rust-bridge',
+            ));
+
+            $manager->registerSidecarModule(new SidecarModuleDefinition(
+                name: 'async-fanout',
+                factory: static fn (Application $container): object => $container->make(ConcurrentTaskRunner::class),
+                contract: null,
+                sidecarConnection: 'default',
+                package: 'olgunozoktas/laravel-rust-bridge',
+            ));
+
+            return $manager;
         });
 
         $this->app->bind(ImageVariantGenerator::class, function (Application $app): ImageVariantGenerator {

@@ -63,4 +63,28 @@ return [
             'default_max_concurrency' => (int) env('RUST_BRIDGE_HTTP_MAX_CONCURRENCY', 16),
         ],
     ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Additional Third-Party Sidecar Connections
+    |--------------------------------------------------------------------------
+    |
+    | Third-party Composer packages shipping their own Rust Tokio sidecar daemon
+    | speaking the Laravel Rust Bridge NDJSON RPC Protocol v1 can be configured
+    | here (or registered programmatically via RustBridge::registerSidecar()).
+    |
+    | Example:
+    | 'sidecars' => [
+    |     'acme-search' => [
+    |         'endpoint' => env('ACME_SEARCH_ENDPOINT', 'unix:///run/acme-search.sock'),
+    |         'auth_token' => env('ACME_SEARCH_TOKEN'),
+    |         'connect_timeout_seconds' => 2.0,
+    |         'read_timeout_seconds' => 30.0,
+    |         'persistent' => true,
+    |         'circuit_breaker' => ['enabled' => true, 'failure_threshold' => 5, 'cooldown_seconds' => 10.0],
+    |     ],
+    | ],
+    |
+    */
+    'sidecars' => [],
 ];
