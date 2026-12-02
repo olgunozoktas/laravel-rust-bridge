@@ -6,7 +6,7 @@
     "repositories": [
         {
             "type": "path",
-            "url": "../",
+            "url": "../..",
             "options": {
                 "symlink": true
             }
@@ -24,9 +24,9 @@
     "autoload": {
         "psr-4": {
             "App\\": "app/",
-            "Olgun\\RustBridge\\Examples\\AsyncFanout\\": "../examples/async-fanout/src/",
-            "Olgun\\RustBridge\\Examples\\ImageVariants\\": "../examples/image-variants/src/",
-            "Olgun\\RustBridge\\Examples\\LaravelHttp\\": "../examples/laravel-http/src/"
+            "Olgun\\RustBridge\\Examples\\AsyncFanout\\": "../async-fanout/src/",
+            "Olgun\\RustBridge\\Examples\\ImageVariants\\": "../image-variants/src/",
+            "Olgun\\RustBridge\\Examples\\LaravelHttp\\": "../laravel-http/src/"
         }
     },
     "autoload-dev": {

@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "614066a1bc3997be6a961a1d11bbec2f",
+    "content-hash": "9033f57604c3b323818f0dbe91fac192",
     "packages": [
         {
             "name": "brick/math",
@@ -2463,14 +2463,12 @@
             "version": "dev-main",
             "dist": {
                 "type": "path",
-                "url": "..",
-                "reference": "7b3f0f6688af6f8a1616851c887360167342bf4f"
+                "url": "../..",
+                "reference": "e74ab2c2cc892f012b907d2b47bfde67837faa01"
             },
             "require": {
                 "ext-json": "*",
-                "illuminate/bus": "^13.0",
                 "illuminate/contracts": "^13.0",
-                "illuminate/queue": "^13.0",
                 "illuminate/support": "^13.0",
                 "php": "^8.4"
             },
@@ -2480,16 +2478,18 @@
                 "phpunit/phpunit": "^12.0"
             },
             "suggest": {
-                "ext-gd": "Required for the pure PHP fallback of ImageVariantGenerator when the native Rust extension is unavailable.",
-                "ext-laravel_rust_bridge": "Native PHP 8.4 extension compiled from rust/ext for accelerated WebP variant generation.",
-                "laravel/horizon": "Monitor and scale GenerateScreenshotVariantsJob on Redis queues."
+                "ext-gd": "Required only if you run the pure PHP fallback inside examples/image-variants.",
+                "laravel/horizon": "Monitor and scale queued Laravel jobs backed by native Rust extensions."
             },
             "type": "library",
             "extra": {
                 "laravel": {
                     "providers": [
                         "Olgun\\RustBridge\\RustBridgeServiceProvider"
-                    ]
+                    ],
+                    "aliases": {
+                        "RustBridge": "Olgun\\RustBridge\\Facades\\RustBridge"
+                    }
                 }
             },
             "autoload": {
@@ -2499,21 +2499,31 @@
             },
             "autoload-dev": {
                 "psr-4": {
+                    "Olgun\\RustBridge\\Examples\\AsyncFanout\\": "examples/async-fanout/src/",
+                    "Olgun\\RustBridge\\Examples\\ImageVariants\\": "examples/image-variants/src/",
+                    "Olgun\\RustBridge\\Examples\\LaravelHttp\\": "examples/laravel-http/src/",
                     "Olgun\\RustBridge\\Tests\\": "tests/"
                 }
+            },
+            "scripts": {
+                "test": [
+                    "vendor/bin/pest"
+                ]
             },
             "license": [
                 "MIT"
             ],
-            "description": "Use selected Rust crates and first-party Laravel Rust components from Laravel 13 and PHP 8.4 applications via native ext-php-rs extensions and a long-lived Tokio sidecar.",
+            "description": "Pure Laravel 13 and PHP 8.4 integration bridge for connecting independent Rust ext-php-rs extensions and Tokio sidecar daemons — including first-party Laravel Rust components.",
+            "homepage": "https://github.com/olgunozoktas/laravel-rust-bridge",
             "keywords": [
                 "ext-php-rs",
+                "ffi",
                 "laravel",
                 "laravel-rust",
                 "php84",
                 "rust",
-                "tokio",
-                "webp"
+                "sidecar",
+                "tokio"
             ],
             "transport-options": {
                 "symlink": true,

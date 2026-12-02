@@ -19,7 +19,7 @@ use Olgun\RustBridge\Modules\SidecarModuleDefinition;
  */
 final class LaravelHttpServiceProvider extends ServiceProvider
 {
-    public const string MODULE_NAME = 'laravel-http';
+    public const MODULE_NAME = 'laravel-http';
 
     public function boot(BridgeManager $bridge): void
     {

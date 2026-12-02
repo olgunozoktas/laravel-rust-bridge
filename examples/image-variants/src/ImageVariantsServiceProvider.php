@@ -23,11 +23,11 @@ use Olgun\RustBridge\Native\NativeExtensionDetector;
  */
 final class ImageVariantsServiceProvider extends ServiceProvider
 {
-    public const string MODULE_NAME = 'image-variants';
+    public const MODULE_NAME = 'image-variants';
 
-    public const string EXTENSION_NAME = 'laravel_rust_image_variants';
+    public const EXTENSION_NAME = 'laravel_rust_image_variants';
 
-    public const int EXPECTED_ABI_VERSION = 1;
+    public const EXPECTED_ABI_VERSION = 1;
 
     public static function extensionSpec(): NativeExtensionSpec
     {
