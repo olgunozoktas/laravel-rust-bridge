@@ -12,11 +12,13 @@ declare(strict_types=1);
  * and integration overhead (PHP->Rust vs Direct Rust) separately.
  */
 $root = dirname(__DIR__);
-$options = getopt('', ['iterations::', 'warmup::', 'quality::', 'widths::', 'extension::', 'bench-bin::', 'json-out::']);
+$options = getopt('', ['iterations::', 'warmup::', 'quality::', 'effort::', 'widths::', 'extension::', 'bench-bin::', 'json-out::', 'profile']);
 
 $iterations = max(1, (int) ($options['iterations'] ?? 20));
 $warmup = max(0, (int) ($options['warmup'] ?? 3));
 $quality = (int) ($options['quality'] ?? 80);
+$effort = (int) ($options['effort'] ?? 4);
+$profile = array_key_exists('profile', $options);
 $widths = (string) ($options['widths'] ?? '768,960,1536');
 $jsonOut = isset($options['json-out']) ? (string) $options['json-out'] : null;
 
@@ -70,9 +72,10 @@ $phpNative = runJsonCommand([
     '--warmup='.(string) $warmup,
     '--widths='.$widths,
     '--quality='.(string) $quality,
+    '--effort='.(string) $effort,
 ]);
 
-$directRust = runJsonCommand([
+$directCmd = [
     $benchBinary,
     '--fixture',
     $fixturePath,
@@ -84,7 +87,13 @@ $directRust = runJsonCommand([
     $widths,
     '--quality',
     (string) $quality,
-]);
+    '--effort',
+    (string) $effort,
+];
+if ($profile) {
+    $directCmd[] = '--profile';
+}
+$directRust = runJsonCommand($directCmd);
 
 // Verify identical output dimensions across all three tiers.
 assertSameDimensions($phpGd['variants'], $phpNative['variants'], 'php_gd vs php_native_ext');
@@ -110,6 +119,7 @@ $summary = [
         'dimensions' => sprintf('%dx%d', $phpGd['source_width'], $phpGd['source_height']),
         'target_widths' => $widths,
         'quality' => $quality,
+        'rust_effort' => $effort,
     ],
     'iterations' => $iterations,
     'warmup' => $warmup,
@@ -142,12 +152,13 @@ if ($jsonOut !== null && $jsonOut !== '') {
 
 echo "\n=== Laravel Rust Bridge Three-Tier WebP Benchmark ===\n";
 echo sprintf(
-    "Fixture: %dx%d PNG (%s bytes) | Widths: [%s] | Quality: %d | Iterations: %d (warmup %d)\n\n",
+    "Fixture: %dx%d PNG (%s bytes) | Widths: [%s] | Quality: %d | Rust effort: %d | Iterations: %d (warmup %d)\n\n",
     $phpGd['source_width'],
     $phpGd['source_height'],
     number_format((int) $phpGd['fixture_bytes']),
     $widths,
     $quality,
+    $effort,
     $iterations,
     $warmup,
 );

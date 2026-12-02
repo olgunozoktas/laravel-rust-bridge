@@ -17,9 +17,10 @@ final class GdImageVariantGenerator implements ImageVariantGenerator
         string $imageBytes,
         array $widths = self::DEFAULT_WIDTHS,
         int $quality = self::DEFAULT_QUALITY,
+        int $effort = self::DEFAULT_EFFORT,
     ): ImageVariantBatch {
         $this->assertGdWebpSupport();
-        $this->validateInputs($imageBytes, $widths, $quality);
+        $this->validateInputs($imageBytes, $widths, $quality, $effort);
 
         // Decode input bytes once and reuse the source GdImage across every target width.
         $source = @imagecreatefromstring($imageBytes);
@@ -150,7 +151,7 @@ final class GdImageVariantGenerator implements ImageVariantGenerator
     /**
      * @param  list<int>  $widths
      */
-    private function validateInputs(string $imageBytes, array $widths, int $quality): void
+    private function validateInputs(string $imageBytes, array $widths, int $quality, int $effort): void
     {
         if ($imageBytes === '') {
             throw new InvalidImageInputException('Input image bytes cannot be empty.');
@@ -159,6 +160,12 @@ final class GdImageVariantGenerator implements ImageVariantGenerator
         if ($quality < 1 || $quality > 100) {
             throw new InvalidImageInputException(
                 sprintf('Invalid WebP quality %d: expected an integer between 1 and 100.', $quality),
+            );
+        }
+
+        if ($effort < 0 || $effort > 6) {
+            throw new InvalidImageInputException(
+                sprintf('Invalid WebP effort %d: expected an integer between 0 and 6.', $effort),
             );
         }
 

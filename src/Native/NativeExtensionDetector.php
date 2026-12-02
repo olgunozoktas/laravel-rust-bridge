@@ -16,6 +16,8 @@ final class NativeExtensionDetector
         'laravel_rust_bridge_generate_webp_variants',
     ];
 
+    private ?NativeExtensionStatus $cachedStatus = null;
+
     /**
      * @param  (Closure(string): bool)|null  $extensionLoadedProbe
      * @param  (Closure(string): bool)|null  $functionExistsProbe
@@ -33,8 +35,12 @@ final class NativeExtensionDetector
 
     public function inspect(): NativeExtensionStatus
     {
+        if ($this->cachedStatus !== null) {
+            return $this->cachedStatus;
+        }
+
         if (! $this->isLoaded()) {
-            return new NativeExtensionStatus(
+            return $this->cachedStatus = new NativeExtensionStatus(
                 extension: $this->extensionName,
                 loaded: false,
                 compatible: false,
@@ -47,7 +53,7 @@ final class NativeExtensionDetector
 
         foreach (self::REQUIRED_FUNCTIONS as $function) {
             if (! $this->hasFunction($function)) {
-                return new NativeExtensionStatus(
+                return $this->cachedStatus = new NativeExtensionStatus(
                     extension: $this->extensionName,
                     loaded: true,
                     compatible: false,
@@ -63,7 +69,7 @@ final class NativeExtensionDetector
         $abiVersion = $this->readAbiVersion();
 
         if ($abiVersion !== $this->expectedAbiVersion) {
-            return new NativeExtensionStatus(
+            return $this->cachedStatus = new NativeExtensionStatus(
                 extension: $this->extensionName,
                 loaded: true,
                 compatible: false,
@@ -74,7 +80,7 @@ final class NativeExtensionDetector
             );
         }
 
-        return new NativeExtensionStatus(
+        return $this->cachedStatus = new NativeExtensionStatus(
             extension: $this->extensionName,
             loaded: true,
             compatible: true,

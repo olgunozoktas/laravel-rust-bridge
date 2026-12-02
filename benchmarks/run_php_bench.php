@@ -14,13 +14,14 @@ use Olgun\RustBridge\Php\GdImageVariantGenerator;
 
 require dirname(__DIR__).'/vendor/autoload.php';
 
-$options = getopt('', ['backend:', 'fixture:', 'iterations::', 'warmup::', 'widths::', 'quality::']);
+$options = getopt('', ['backend:', 'fixture:', 'iterations::', 'warmup::', 'widths::', 'quality::', 'effort::']);
 
 $backend = (string) ($options['backend'] ?? '');
 $fixture = (string) ($options['fixture'] ?? '');
 $iterations = max(1, (int) ($options['iterations'] ?? 20));
 $warmup = max(0, (int) ($options['warmup'] ?? 3));
 $quality = (int) ($options['quality'] ?? 80);
+$effort = (int) ($options['effort'] ?? 4);
 $widthsRaw = (string) ($options['widths'] ?? '768,960,1536');
 $widths = array_values(array_map(static fn (string $w): int => (int) trim($w), explode(',', $widthsRaw)));
 
@@ -42,7 +43,7 @@ $generator = match ($backend) {
 };
 
 for ($i = 0; $i < $warmup; $i++) {
-    $generator->generateWebpVariants($bytes, $widths, $quality);
+    $generator->generateWebpVariants($bytes, $widths, $quality, $effort);
 }
 
 /** @return array{0: float, 1: float} */
@@ -73,7 +74,7 @@ $totalStartNs = hrtime(true);
 
 for ($i = 0; $i < $iterations; $i++) {
     $iterStartNs = hrtime(true);
-    $lastBatch = $generator->generateWebpVariants($bytes, $widths, $quality);
+    $lastBatch = $generator->generateWebpVariants($bytes, $widths, $quality, $effort);
     $samplesMs[] = (hrtime(true) - $iterStartNs) / 1_000_000.0;
 }
 
@@ -106,6 +107,7 @@ $report = [
     'source_width' => $lastBatch->sourceWidth,
     'source_height' => $lastBatch->sourceHeight,
     'quality' => $quality,
+    'effort' => $effort,
     'variants' => $variantsSummary,
     'total_wall_ms' => $totalWallMs,
     'mean_wall_ms' => array_sum($samplesMs) / count($samplesMs),

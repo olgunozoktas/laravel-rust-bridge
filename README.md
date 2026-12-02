@@ -15,11 +15,15 @@ Laravel 13 App (Controllers, Services, Horizon Jobs)
   │     ├── auto / native ──► ext-php-rs (rust/ext) ──► bridge-image-variants (pure Rust)
   │     └── php / fallback ─► GdImageVariantGenerator (pure PHP ext-gd)
   │
-  └── ConcurrentHttpClient (interface)
-        └── LaravelRustHttpClient ──► SidecarTransport (NDJSON TCP/Unix)
-                                         └── laravel-rust-bridge-sidecar (Tokio runtime)
-                                               └── bridge-laravel-http ──► laravel-rust =0.1.4
-                                                                           (laravel-rust-client =0.1.4)
+  ├── ConcurrentHttpClient (interface)
+  │     └── LaravelRustHttpClient ──► SidecarTransport (NDJSON TCP/Unix)
+  │                                      └── laravel-rust-bridge-sidecar (Tokio runtime)
+  │                                            └── bridge-laravel-http ──► laravel-rust =0.1.4
+  │                                                                        (laravel-rust-client =0.1.4)
+  │
+  └── ConcurrentTaskRunner (interface)
+        └── TokioConcurrentTaskRunner ──► SidecarTransport (shared)
+                                             └── bridge-async-fanout (100,000+ Tokio tasks)
 ```
 
 ### What Release v0.1.0 Proves
@@ -185,25 +189,66 @@ final class CatalogAggregator
 }
 ```
 
+### Massive Async Fan-Out (100,000 Concurrent 1-Second Jobs)
+
+The package also includes `ConcurrentTaskRunner` (`bridge-async-fanout`) to demonstrate how a third Rust crate plugs into the shared `SidecarTransport` and runs 100,000 concurrent async waits in ~1.1s and ~44 MB RSS:
+
+```php
+use Olgun\RustBridge\Contracts\ConcurrentTaskRunner;
+
+final class ConcurrencyDemoController
+{
+    public function run(ConcurrentTaskRunner $runner)
+    {
+        $report = $runner->runSimulatedIoJobs(count: 100_000, delayMs: 1000);
+
+        return response()->json([
+            'completed_jobs' => $report->completedJobs,
+            'wall_ms' => $report->wallMs,
+            'rss_peak_mb' => $report->rssPeakMb,
+            'effective_speedup_x' => $report->effectiveSpeedupX,
+        ]);
+    }
+}
+```
+
 ---
 
 ## Benchmark Summary
 
-Measured on 2026-12-02 (macOS `arm64`, PHP `8.4.24`, Rust `1.99.1 --release`, 30 iterations + 5 warmup, `1920x1080` PNG screenshot `216,452` bytes → `[768, 960, 1536]` lossy WebP quality `80`):
+Measured on 2026-12-02 (macOS `arm64`, PHP `8.4.24`, Rust `1.99.1 --release`):
+
+### 1. Image Variants (`1920x1080` PNG → `[768, 960, 1536]` WebP, quality `80`, 30 iterations)
 
 | Tier | Mean wall (ms) | Median wall (ms) | p95 wall (ms) | CPU / iter (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Pure PHP GD | `392.014` | `370.298` | `482.061` | `303.434` |
-| PHP → `ext-php-rs` | `213.695` | `187.355` | `367.900` | `235.748` |
-| Direct Rust core | `187.309` | `175.557` | `284.604` | `233.183` |
+| Pure PHP GD | `394.063` | `375.561` | `543.854` | `295.481` |
+| PHP → `ext-php-rs` (`effort = 4`, strict GD parity) | `213.539` | `177.287` | `518.560` | `224.938` |
+| PHP → `ext-php-rs` (`effort = 2`, fast Horizon preset) | `117.793` | `111.934` | `160.510` | `133.008` |
+| Direct Rust core (`effort = 2`) | `103.741` | `97.266` | `155.061` | `128.201` |
 
-- **Application-level gain (PHP GD → PHP + `ext-php-rs`):** `1.83x` mean wall speedup (`1.98x` median, `1.31x` p95, `1.29x` CPU).
-- **Integration overhead (PHP + `ext-php-rs` vs Direct Rust core):** `+2.565 ms` CPU/iter (`+1.10%`), `+11.798 ms` median wall (`+6.72%`).
+- **Strict parity (`effort = 4`):** `177.3 ms` median wall (`+3.86 ms` / `+1.84%` mean integration overhead vs direct Rust).
+- **Fast preset (`effort = 2`, `+6.05%` WebP bytes):** **`3.35x` mean wall speedup**, **`3.39x` p95 speedup**, and **`2.22x` CPU speedup** over PHP GD.
 
-Run it yourself:
+### 2. Massive Async Concurrency (100,000 Concurrent 1-Second Jobs)
+
+| Runner | Jobs | Wall (ms) | CPU (ms) | Peak Mem (MB) | Bytes / Job |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PHP sequential (exact math) | `100,000` | `100,000,000` (`27h 46m 40s`) | n/a | n/a | n/a |
+| PHP 8.4 Fibers | `10,000` | `1,208.2` | `258.2` | `168.00` | `17,406` |
+| **PHP → Rust Tokio sidecar** | **`100,000`** | **`1,105.4`** | **`455.4`** | **`44.36`** | **`329`** |
+
+### 3. Real Concurrent HTTP (`200 × 100ms` Local Async Server)
+
+- **PHP `curl_multi` (`Http::pool` engine):** `158.8 ms` wall, `15.64 ms` PHP CPU.
+- **PHP → `laravel-rust =0.1.4` sidecar:** **`114.6 ms` wall (`1.39x` faster)**, **`1.11 ms` PHP CPU (`14.1x` less PHP CPU)**.
+
+Run both benchmarks yourself:
 
 ```bash
-php benchmarks/run_all.php --iterations=30 --warmup=5
+php benchmarks/run_all.php --iterations=30 --warmup=5 --effort=4 --profile
+php benchmarks/run_all.php --iterations=30 --warmup=5 --effort=2 --profile
+NO_PROXY=127.0.0.1,localhost php benchmarks/run_concurrency_bench.php
 ```
 
 Full numbers and methodology: [docs/benchmarks.md](docs/benchmarks.md).

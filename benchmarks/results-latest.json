@@ -1,5 +1,5 @@
 {
-    "measured_at": "2026-12-02T18:06:17+00:00",
+    "measured_at": "2026-12-02T18:56:15+00:00",
     "php_version": "8.4.24",
     "os": "Darwin arm64",
     "fixture": {
@@ -7,7 +7,8 @@
         "bytes": 216452,
         "dimensions": "1920x1080",
         "target_widths": "768,960,1536",
-        "quality": 80
+        "quality": 80,
+        "rust_effort": 4
     },
     "iterations": 30,
     "warmup": 5,
@@ -23,6 +24,7 @@
             "source_width": 1920,
             "source_height": 1080,
             "quality": 80,
+            "effort": 4,
             "variants": [
                 {
                     "width": 768,
@@ -40,16 +42,16 @@
                     "size_bytes": 60004
                 }
             ],
-            "total_wall_ms": 11760.477625,
-            "mean_wall_ms": 392.0143264666667,
-            "median_wall_ms": 370.298,
-            "p95_wall_ms": 482.060625,
-            "min_wall_ms": 338.738375,
-            "max_wall_ms": 736.837834,
-            "cpu_user_ms": 8654.172,
-            "cpu_sys_ms": 448.8380000000001,
-            "cpu_total_ms": 9103.01,
-            "cpu_per_iter_ms": 303.4336666666667
+            "total_wall_ms": 17862.485,
+            "mean_wall_ms": 595.4147237,
+            "median_wall_ms": 579.842167,
+            "p95_wall_ms": 936.515417,
+            "min_wall_ms": 319.901458,
+            "max_wall_ms": 1060.066583,
+            "cpu_user_ms": 8078.866000000001,
+            "cpu_sys_ms": 260.825,
+            "cpu_total_ms": 8339.691,
+            "cpu_per_iter_ms": 277.9897
         },
         "php_native_ext": {
             "tier": "php_native_ext",
@@ -62,6 +64,7 @@
             "source_width": 1920,
             "source_height": 1080,
             "quality": 80,
+            "effort": 4,
             "variants": [
                 {
                     "width": 768,
@@ -79,16 +82,16 @@
                     "size_bytes": 65584
                 }
             ],
-            "total_wall_ms": 6410.917834,
-            "mean_wall_ms": 213.69540006666662,
-            "median_wall_ms": 187.3545,
-            "p95_wall_ms": 367.900334,
-            "min_wall_ms": 147.165209,
-            "max_wall_ms": 432.07025,
-            "cpu_user_ms": 6608.022999999999,
-            "cpu_sys_ms": 464.41900000000004,
-            "cpu_total_ms": 7072.441999999999,
-            "cpu_per_iter_ms": 235.74806666666663
+            "total_wall_ms": 6406.320833,
+            "mean_wall_ms": 213.53915976666667,
+            "median_wall_ms": 177.287208,
+            "p95_wall_ms": 518.559542,
+            "min_wall_ms": 133.430917,
+            "max_wall_ms": 621.144917,
+            "cpu_user_ms": 6396.978,
+            "cpu_sys_ms": 351.16200000000003,
+            "cpu_total_ms": 6748.14,
+            "cpu_per_iter_ms": 224.93800000000002
         },
         "direct_rust": {
             "tier": "direct_rust",
@@ -98,6 +101,7 @@
             "source_width": 1920,
             "source_height": 1080,
             "quality": 80,
+            "effort": 4,
             "variants": [
                 {
                     "width": 768,
@@ -115,28 +119,55 @@
                     "size_bytes": 65584
                 }
             ],
-            "total_wall_ms": 5627.3367499999995,
-            "mean_wall_ms": 187.30879583333336,
-            "median_wall_ms": 175.556958,
-            "p95_wall_ms": 284.6045,
-            "min_wall_ms": 154.990459,
-            "max_wall_ms": 375.844583,
-            "cpu_user_ms": 6544.2300000000005,
-            "cpu_sys_ms": 451.247,
-            "cpu_total_ms": 6995.477000000001,
-            "cpu_per_iter_ms": 233.1825666666667
+            "total_wall_ms": 6308.6979169999995,
+            "mean_wall_ms": 209.67596103333332,
+            "median_wall_ms": 188.453333,
+            "p95_wall_ms": 367.300792,
+            "min_wall_ms": 155.693417,
+            "max_wall_ms": 423.05775,
+            "cpu_user_ms": 6427.3460000000005,
+            "cpu_sys_ms": 350.56899999999996,
+            "cpu_total_ms": 6777.915000000001,
+            "cpu_per_iter_ms": 225.93050000000002,
+            "stage_profile": {
+                "decode_ms": 12.926583,
+                "variants": [
+                    {
+                        "width": 768,
+                        "height": 432,
+                        "resize_ms": 6.730625,
+                        "encode_ms": 29.611208,
+                        "size_bytes": 21666
+                    },
+                    {
+                        "width": 960,
+                        "height": 540,
+                        "resize_ms": 5.859375,
+                        "encode_ms": 45.263708,
+                        "size_bytes": 30162
+                    },
+                    {
+                        "width": 1536,
+                        "height": 864,
+                        "resize_ms": 17.625583,
+                        "encode_ms": 102.32525000000001,
+                        "size_bytes": 65584
+                    }
+                ],
+                "sequential_total_ms": 220.424792
+            }
         }
     },
     "application_level_gain": {
-        "mean_wall_speedup_x": 1.834,
-        "p95_wall_speedup_x": 1.31,
-        "cpu_speedup_x": 1.287,
-        "mean_wall_saved_ms": 178.319
+        "mean_wall_speedup_x": 2.788,
+        "p95_wall_speedup_x": 1.806,
+        "cpu_speedup_x": 1.236,
+        "mean_wall_saved_ms": 381.876
     },
     "integration_overhead_vs_direct_rust": {
-        "mean_wall_delta_ms": 26.387,
-        "mean_wall_overhead_pct": 14.09,
-        "p95_wall_delta_ms": 83.296,
-        "cpu_per_iter_delta_ms": 2.565
+        "mean_wall_delta_ms": 3.863,
+        "mean_wall_overhead_pct": 1.84,
+        "p95_wall_delta_ms": 151.259,
+        "cpu_per_iter_delta_ms": -0.993
     }
 }

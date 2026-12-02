@@ -11,6 +11,7 @@ name = "laravel-rust-bridge-sidecar"
 path = "src/main.rs"
 
 [dependencies]
+bridge-async-fanout.workspace = true
 bridge-laravel-http.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -19,7 +19,7 @@ use thiserror::Error;
 pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
 
 /// Upper bound on batch concurrency to prevent accidental socket exhaustion.
-pub const MAX_ALLOWED_CONCURRENCY: usize = 128;
+pub const MAX_ALLOWED_CONCURRENCY: usize = 1024;
 
 /// Validation errors returned before requests are dispatched.
 #[derive(Debug, Error)]

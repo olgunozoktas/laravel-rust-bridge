@@ -8,6 +8,7 @@ use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Support\ServiceProvider;
 use Olgun\RustBridge\Contracts\ConcurrentHttpClient;
+use Olgun\RustBridge\Contracts\ConcurrentTaskRunner;
 use Olgun\RustBridge\Contracts\ImageVariantGenerator;
 use Olgun\RustBridge\Enums\BackendMode;
 use Olgun\RustBridge\Native\NativeExtensionDetector;
@@ -15,6 +16,7 @@ use Olgun\RustBridge\Native\NativeImageVariantGenerator;
 use Olgun\RustBridge\Php\GdImageVariantGenerator;
 use Olgun\RustBridge\Sidecar\LaravelRustHttpClient;
 use Olgun\RustBridge\Sidecar\SidecarTransport;
+use Olgun\RustBridge\Sidecar\TokioConcurrentTaskRunner;
 
 final class RustBridgeServiceProvider extends ServiceProvider
 {
@@ -76,6 +78,12 @@ final class RustBridgeServiceProvider extends ServiceProvider
             return new LaravelRustHttpClient(
                 transport: $app->make(SidecarTransport::class),
                 defaultMaxConcurrency: (int) $config->get('rust_bridge.sidecar.http.default_max_concurrency', 16),
+            );
+        });
+
+        $this->app->singleton(ConcurrentTaskRunner::class, function (Application $app): ConcurrentTaskRunner {
+            return new TokioConcurrentTaskRunner(
+                transport: $app->make(SidecarTransport::class),
             );
         });
     }

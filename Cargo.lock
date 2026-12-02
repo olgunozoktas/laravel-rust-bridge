@@ -318,13 +318,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge-async-fanout"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "bridge-image-variants"
 version = "0.1.0"
 dependencies = [
  "fast_image_resize",
  "image",
+ "libwebp-sys",
  "thiserror 2.0.21",
- "webp",
 ]
 
 [[package]]
@@ -1896,6 +1906,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1910,6 +1921,7 @@ dependencies = [
 name = "laravel-rust-bridge-sidecar"
 version = "0.1.0"
 dependencies = [
+ "bridge-async-fanout",
  "bridge-laravel-http",
  "serde",
  "serde_json",
@@ -4192,15 +4204,6 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "webp"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c071456adef4aca59bf6a583c46b90ff5eb0b4f758fc347cea81290288f37ce1"
-dependencies = [
- "libwebp-sys",
 ]
 
 [[package]]

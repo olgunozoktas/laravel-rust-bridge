@@ -5,7 +5,9 @@
 
 #![cfg_attr(windows, feature(abi_vectorcall))]
 
-use bridge_image_variants::{ImageVariantError, generate_webp_variants};
+use bridge_image_variants::{
+    DEFAULT_EFFORT, ImageVariantError, generate_webp_variants_with_effort,
+};
 use ext_php_rs::binary::Binary;
 use ext_php_rs::binary_slice::BinarySlice;
 use ext_php_rs::prelude::*;
@@ -29,22 +31,14 @@ pub fn laravel_rust_bridge_abi_version() -> i64 {
 
 /// Decodes screenshot bytes once and returns lossy WebP variants for all requested widths.
 ///
-/// Return shape:
-/// ```php
-/// [
-///     'source_width' => int,
-///     'source_height' => int,
-///     'variants' => [
-///         768 => ['width' => 768, 'height' => 432, 'bytes' => string, 'size_bytes' => int],
-///         ...
-///     ],
-/// ]
-/// ```
+/// Optional `effort` (`0..=6`, default `4`) controls libwebp's compression method; `4` matches PHP
+/// GD's fixed default while lower values (e.g. `2`) trade a small byte increase for faster encoding.
 #[php_function]
 pub fn laravel_rust_bridge_generate_webp_variants(
     image_bytes: BinarySlice<'_, u8>,
     widths: Vec<i64>,
     quality: i64,
+    effort: Option<i64>,
 ) -> PhpResult<ext_php_rs::boxed::ZBox<ZendHashTable>> {
     let mut target_widths = Vec::with_capacity(widths.len());
     for width in widths {
@@ -65,8 +59,22 @@ pub fn laravel_rust_bridge_generate_webp_variants(
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let quality_u8 = quality as u8;
 
-    let batch = generate_webp_variants(image_bytes.as_ref(), &target_widths, quality_u8)
-        .map_err(map_image_error)?;
+    let effort_i64 = effort.unwrap_or(i64::from(DEFAULT_EFFORT));
+    if !(0..=6).contains(&effort_i64) {
+        return Err(PhpException::from_message(format!(
+            "INVALID_INPUT: invalid WebP effort {effort_i64}: expected an integer between 0 and 6"
+        )));
+    }
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let effort_u8 = effort_i64 as u8;
+
+    let batch = generate_webp_variants_with_effort(
+        image_bytes.as_ref(),
+        &target_widths,
+        quality_u8,
+        effort_u8,
+    )
+    .map_err(map_image_error)?;
 
     let mut variants_table =
         ZendHashTable::with_capacity(u32::try_from(batch.variants.len()).unwrap_or(u32::MAX));
@@ -94,6 +102,7 @@ fn map_image_error(error: ImageVariantError) -> PhpException {
         ImageVariantError::EmptyInput
         | ImageVariantError::InvalidWidths(_)
         | ImageVariantError::InvalidQuality(_)
+        | ImageVariantError::InvalidEffort(_)
         | ImageVariantError::Decode(_) => {
             PhpException::from_message(format!("INVALID_INPUT: {error}"))
         }

@@ -9,5 +9,8 @@ license.workspace = true
 [dependencies]
 fast_image_resize.workspace = true
 image.workspace = true
+libwebp-sys.workspace = true
 thiserror.workspace = true
-webp.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+libwebp-sys = { version = "0.9.6", features = ["sse41"] }

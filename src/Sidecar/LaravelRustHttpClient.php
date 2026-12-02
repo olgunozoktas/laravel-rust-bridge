@@ -40,9 +40,9 @@ final class LaravelRustHttpClient implements ConcurrentHttpClient
         }
 
         $concurrency = $maxConcurrency ?? $this->defaultMaxConcurrency;
-        if ($concurrency <= 0 || $concurrency > 128) {
+        if ($concurrency <= 0 || $concurrency > 1024) {
             throw new InvalidArgumentException(
-                sprintf('Invalid maxConcurrency %d: expected an integer between 1 and 128.', $concurrency),
+                sprintf('Invalid maxConcurrency %d: expected an integer between 1 and 1024.', $concurrency),
             );
         }
 
