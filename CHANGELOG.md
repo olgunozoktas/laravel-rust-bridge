@@ -4,6 +4,22 @@ All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-03
+
+### Security & Reliability
+
+- **Hardened Tokio sidecar server (`rust/sidecar/src/server.rs`):**
+  - Close connections immediately after returning `MALFORMED_JSON`, preventing cross-protocol HTTP requests from smuggling an RPC frame on a later line or resetting consecutive auth-failure counters.
+  - Cap consecutive blank lines per connection at 16 so idle clients cannot hold connection slots indefinitely.
+  - Log and back off `100 ms` on transient `accept()` errors (such as `EMFILE`) instead of terminating the listener loop.
+  - Clean up stale Unix domain socket files on startup (only when no listener answers) and remove the socket file on every exit path via an RAII guard.
+  - Emit a stderr warning when binding a TCP listener without an authentication token.
+
+### Changed
+
+- **Cleaner public repository tree (`.gitignore`):**
+  - Untracked internal snapshot files under `docs/context/` and ignored `docs/context/` in `.gitignore`.
+
 ## [0.3.2] - 2026-12-03
 
 ### Added
