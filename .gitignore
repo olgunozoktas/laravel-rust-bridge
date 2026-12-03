@@ -9,6 +9,7 @@
 /examples/laravel-app/bootstrap/cache/*.php
 !/examples/laravel-app/bootstrap/cache/.gitignore
 /benchmarks/output/
+docs/context/
 .phpunit.result.cache
 .DS_Store
 .env
