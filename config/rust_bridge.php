@@ -41,6 +41,8 @@ return [
         'connect_timeout_seconds' => (float) env('RUST_BRIDGE_SIDECAR_CONNECT_TIMEOUT', 2.0),
         'read_timeout_seconds' => (float) env('RUST_BRIDGE_SIDECAR_READ_TIMEOUT', 30.0),
         'persistent' => (bool) env('RUST_BRIDGE_SIDECAR_PERSISTENT', true),
+        // Largest accepted response line in bytes (default 16 MiB); a longer line closes the connection.
+        'max_response_bytes' => (int) env('RUST_BRIDGE_SIDECAR_MAX_RESPONSE_BYTES', 16 * 1024 * 1024),
         'circuit_breaker' => [
             'enabled' => (bool) env('RUST_BRIDGE_CIRCUIT_BREAKER', false),
             'failure_threshold' => (int) env('RUST_BRIDGE_CIRCUIT_FAILURE_THRESHOLD', 5),

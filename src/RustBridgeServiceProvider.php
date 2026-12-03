@@ -40,6 +40,7 @@ final class RustBridgeServiceProvider extends ServiceProvider
                 readTimeoutSeconds: (float) $config->get('rust_bridge.sidecar.read_timeout_seconds', 30.0),
                 persistent: (bool) $config->get('rust_bridge.sidecar.persistent', true),
                 authToken: $authToken,
+                maxResponseBytes: (int) $config->get('rust_bridge.sidecar.max_response_bytes', SidecarTransport::DEFAULT_MAX_RESPONSE_BYTES),
             );
         });
 
