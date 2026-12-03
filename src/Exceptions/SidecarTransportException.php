@@ -79,6 +79,22 @@ final class SidecarTransportException extends RustBridgeException
         );
     }
 
+    /**
+     * A request that the transport refused before sending it (for example a payload that cannot be JSON-encoded).
+     * It is not a transport failure, so it never opens the circuit breaker.
+     */
+    public static function invalidRequest(string $endpoint, string $reason): self
+    {
+        return new self(
+            sprintf('Invalid sidecar request for "%s": %s', $endpoint, $reason),
+            [
+                'endpoint' => $endpoint,
+                'reason' => $reason,
+                'transport_failure' => false,
+            ],
+        );
+    }
+
     public static function rpcError(string $module, string $action, string $errorCode, string $message): self
     {
         return new self(
