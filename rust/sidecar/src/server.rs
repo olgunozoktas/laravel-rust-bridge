@@ -465,4 +465,126 @@ mod tests {
         assert!(validate_tcp_bind_policy("0.0.0.0:7878", true, false).is_ok());
         assert!(validate_tcp_bind_policy("0.0.0.0:7878", false, true).is_ok());
     }
+
+    use crate::auth::AuthGuard;
+
+    /// Writes `input` to a fresh connection, closes the write side, and returns every response line.
+    async fn exchange(auth: AuthGuard, input: &str) -> Vec<String> {
+        let registry = Arc::new(ModuleRegistry::new(auth, serde_json::json!({})));
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(handle_connection(server, registry, Duration::from_secs(2)));
+        client.write_all(input.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut text = String::new();
+        client.read_to_string(&mut text).await.unwrap();
+        task.await.unwrap().unwrap();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    const HEALTH: &str = "{\"id\":\"x\",\"module\":\"system\",\"action\":\"health\"}\n";
+
+    #[tokio::test]
+    async fn hardening_http_request_gets_one_error_and_its_body_never_runs() {
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{HEALTH}",
+            HEALTH.len()
+        );
+        let lines = exchange(AuthGuard::disabled(), &request).await;
+        assert_eq!(lines.len(), 1, "expected one reply, got {lines:?}");
+        assert!(lines[0].contains("MALFORMED_JSON"));
+        assert!(!lines.iter().any(|line| line.contains("\"ok\":true")));
+    }
+
+    #[tokio::test]
+    async fn hardening_valid_frames_still_run_on_one_connection() {
+        let lines = exchange(AuthGuard::disabled(), &format!("{HEALTH}\n{HEALTH}")).await;
+        assert_eq!(lines.len(), 2, "got {lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.contains("\"id\":\"x\"") && line.contains("\"ok\":true"))
+        );
+    }
+
+    #[tokio::test]
+    async fn hardening_blank_lines_close_the_connection() {
+        let registry = Arc::new(ModuleRegistry::new(
+            AuthGuard::disabled(),
+            serde_json::json!({}),
+        ));
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(handle_connection(server, registry, Duration::from_secs(30)));
+        // The write side stays open: only the blank-line limit can end the connection before the 30 s idle timeout.
+        client
+            .write_all(
+                "\n".repeat(usize::from(MAX_CONSECUTIVE_BLANK_LINES))
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(2), task).await;
+        assert!(
+            ended.is_ok(),
+            "the connection stayed open after {MAX_CONSECUTIVE_BLANK_LINES} blank lines"
+        );
+        let mut text = String::new();
+        client.read_to_string(&mut text).await.unwrap();
+        assert!(text.is_empty());
+    }
+
+    #[cfg(unix)]
+    fn socket_dir(name: &str) -> PathBuf {
+        // A short, relative path (cargo runs tests in the package folder): a Unix socket path must be shorter
+        // than SUN_LEN (104 bytes on macOS), also inside a deep copy of the repository.
+        let dir = PathBuf::from("../../target/sts").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(dir.join("s.sock"));
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardening_stale_socket_file_is_removed() {
+        let path = socket_dir("stale").join("s.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(
+            path.exists(),
+            "a dropped std listener leaves its socket file"
+        );
+        clear_stale_socket(&path).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardening_live_socket_is_refused() {
+        let path = socket_dir("live").join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let error = clear_stale_socket(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert!(path.exists());
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardening_regular_file_is_refused() {
+        let path = socket_dir("file").join("s.sock");
+        std::fs::write(&path, b"not a socket").unwrap();
+        let error = clear_stale_socket(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(path.exists());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardening_socket_file_guard_removes_the_file() {
+        let path = socket_dir("guard").join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(SocketFileGuard(path.clone()));
+        assert!(!path.exists());
+        drop(listener);
+    }
 }
