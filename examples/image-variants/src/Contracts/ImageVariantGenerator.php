@@ -18,7 +18,7 @@ interface ImageVariantGenerator
     /** Default libwebp compression effort (method 4 matches PHP GD's fixed default). */
     public const DEFAULT_EFFORT = 4;
 
-    public const MAX_DIMENSION = 16384;
+    public const MAX_DIMENSION = 16383;
 
     /**
      * Decodes the input screenshot once and produces WebP variants for every width in one call.

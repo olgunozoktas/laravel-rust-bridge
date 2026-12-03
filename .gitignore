@@ -1,13 +1,5 @@
 /vendor/
 /target/
-/examples/laravel-app/vendor/
-/examples/laravel-app/storage/logs/*.log
-/examples/laravel-app/storage/framework/cache/data/*
-/examples/laravel-app/storage/framework/sessions/*
-/examples/laravel-app/storage/framework/testing/
-/examples/laravel-app/storage/framework/views/*.php
-/examples/laravel-app/bootstrap/cache/*.php
-!/examples/laravel-app/bootstrap/cache/.gitignore
 /benchmarks/output/
 docs/context/
 .phpunit.result.cache

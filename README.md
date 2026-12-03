@@ -202,8 +202,7 @@ laravel-rust-bridge/
 └── examples/
     ├── image-variants/         # Standalone ext-php-rs WebP extension + PHP GD fallback
     ├── laravel-http/           # Standalone Tokio sidecar powered by laravel-rust =0.1.4
-    ├── async-fanout/           # Standalone Tokio sidecar (100,000 concurrent async jobs)
-    └── laravel-app/            # Complete Laravel 13 app integrating all three examples
+    └── async-fanout/           # Standalone Tokio sidecar (100,000 concurrent async jobs)
 ```
 
 ### Example 1: Horizon Job & Native `ext-php-rs` (`examples/image-variants`)
@@ -264,8 +263,6 @@ use Olgun\RustBridge\Examples\AsyncFanout\Contracts\ConcurrentTaskRunner;
 $report = app(ConcurrentTaskRunner::class)->runSimulatedIoJobs(count: 100_000, delayMs: 1000);
 // ~1,079 ms wall, ~48.3 MB peak RSS (368 bytes/job)
 ```
-
-See [`examples/laravel-app/README.md`](examples/laravel-app/README.md) to run the full Laravel 13 example application.
 
 ---
 
@@ -421,11 +418,6 @@ cargo test --release -p laravel-rust-bridge-sidecar -p bridge-image-variants -p 
 # Package Pest suite (without and with native extension)
 php vendor/bin/pest
 php -d extension=./target/release/liblaravel_rust_image_variants.dylib vendor/bin/pest
-
-# Real Laravel 13 example application tests
-cd examples/laravel-app
-php vendor/bin/pest
-php -d extension=../../target/release/liblaravel_rust_image_variants.dylib vendor/bin/pest
 ```
 
 ---

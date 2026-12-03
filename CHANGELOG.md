@@ -4,6 +4,28 @@ All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-03
+
+### Security & Reliability
+
+- **PHP sidecar client (`src/Sidecar/SidecarTransport.php`, PR #22):**
+  - Close the persistent socket before every protocol error (wrong response id, bad JSON, missing `result`), so a late answer can never be read as the answer to the next request.
+  - Read each response line in 64 KiB chunks: the line must end in `\n` and may not pass `rust_bridge.sidecar.max_response_bytes` (env `RUST_BRIDGE_SIDECAR_MAX_RESPONSE_BYTES`, default 16 MiB).
+  - A payload that `json_encode` refuses (new `SidecarTransportException::invalidRequest`) and the sidecar's own `MALFORMED_JSON` / `FRAME_TOO_LARGE` replies are request errors, not transport failures, so they no longer open the circuit breaker.
+  - Mark the auth token parameter `#[\SensitiveParameter]`.
+- **Image variants example (`examples/image-variants`, PR #21):**
+  - Check the decoder buffer plus the 8-bit conversion buffer against the allocation limit before decoding (`DynamicImage::from_decoder` does not apply `max_alloc` itself).
+  - `MAX_DIMENSION` is now `16383` (libwebp `WEBP_MAX_DIMENSION`) in Rust and PHP; a variant taller than that is refused before any scratch buffer grows.
+  - Shrink the per-thread scratch buffer on every exit through an RAII guard, also after a resize or encode error.
+
+### Changed
+
+- **Rust example dependencies (PR #23):** `libwebp-sys` `0.9.6` → `0.14.5` and the newest compatible patch versions in `Cargo.lock`. `laravel-rust` stays pinned at `=0.1.4`.
+
+### Removed
+
+- **Full Laravel example application (`examples/laravel-app`, PR #24):** removed with its CI steps, `.gitignore` lines and documentation links. The package and the three standalone examples (`image-variants`, `laravel-http`, `async-fanout`) stay.
+
 ## [0.3.3] - 2026-12-03
 
 ### Security & Reliability

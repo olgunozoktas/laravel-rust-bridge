@@ -13,4 +13,4 @@ libwebp-sys.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-libwebp-sys = { version = "0.9.6", features = ["sse41"] }
+libwebp-sys = { version = "0.14.5", features = ["sse41"] }

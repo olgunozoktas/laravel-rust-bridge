@@ -10,6 +10,15 @@ use Olgun\RustBridge\Exceptions\SidecarTransportException;
 
 final class SidecarTransport implements SidecarTransportInterface
 {
+    /** Default cap on one response line (16 MiB), so a faulty or hostile peer cannot exhaust PHP memory. */
+    public const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+    /** Bytes read per `fgets()` call while a response line is collected. */
+    private const READ_CHUNK_BYTES = 65_536;
+
+    /** Server error codes that the sidecar sends with an empty `id`, because it could not read the request. */
+    private const REQUEST_REJECTION_CODES = ['MALFORMED_JSON', 'FRAME_TOO_LARGE'];
+
     /** @var resource|null */
     private $stream = null;
 
@@ -20,7 +29,9 @@ final class SidecarTransport implements SidecarTransportInterface
         private readonly float $connectTimeoutSeconds = 2.0,
         private readonly float $readTimeoutSeconds = 30.0,
         private readonly bool $persistent = true,
+        #[\SensitiveParameter]
         private readonly ?string $authToken = null,
+        private readonly int $maxResponseBytes = self::DEFAULT_MAX_RESPONSE_BYTES,
     ) {}
 
     public function __destruct()
@@ -76,7 +87,8 @@ final class SidecarTransport implements SidecarTransportInterface
         try {
             $frame = json_encode($envelope, JSON_THROW_ON_ERROR)."\n";
         } catch (JsonException $exception) {
-            throw SidecarTransportException::protocolError(
+            // A payload that PHP cannot encode is the caller's fault, not a sidecar failure.
+            throw SidecarTransportException::invalidRequest(
                 $this->endpoint,
                 'Failed to encode request JSON: '.$exception->getMessage(),
             );
@@ -107,46 +119,62 @@ final class SidecarTransport implements SidecarTransportInterface
         try {
             $decoded = json_decode($rawLine, true, 512, JSON_THROW_ON_ERROR);
         } catch (JsonException $exception) {
-            throw SidecarTransportException::protocolError(
-                $this->endpoint,
-                'Malformed JSON response from sidecar: '.$exception->getMessage(),
-            );
+            throw $this->protocolFailure('Malformed JSON response from sidecar: '.$exception->getMessage());
         }
 
         if (! is_array($decoded)) {
-            throw SidecarTransportException::protocolError(
-                $this->endpoint,
-                'Expected a JSON object response from sidecar.',
+            throw $this->protocolFailure('Expected a JSON object response from sidecar.');
+        }
+
+        $error = is_array($decoded['error'] ?? null) ? $decoded['error'] : [];
+        $errorCode = (string) ($error['code'] ?? 'UNKNOWN_ERROR');
+
+        // The sidecar could not read this request (it sends an empty id) and closes the connection: the request was
+        // bad, the sidecar is healthy.
+        if (($decoded['id'] ?? null) === '' && ($decoded['ok'] ?? null) === false
+            && in_array($errorCode, self::REQUEST_REJECTION_CODES, true)) {
+            $this->disconnect();
+
+            throw SidecarTransportException::rpcError(
+                module: $module,
+                action: $action,
+                errorCode: $errorCode,
+                message: (string) ($error['message'] ?? 'Sidecar could not read the request'),
             );
         }
 
         if (($decoded['id'] ?? null) !== $requestId) {
-            throw SidecarTransportException::protocolError(
-                $this->endpoint,
+            throw $this->protocolFailure(
                 sprintf('Mismatched response ID (expected %s, got %s).', $requestId, (string) ($decoded['id'] ?? 'null')),
             );
         }
 
         if (($decoded['ok'] ?? false) !== true) {
-            $error = is_array($decoded['error'] ?? null) ? $decoded['error'] : [];
-
             throw SidecarTransportException::rpcError(
                 module: $module,
                 action: $action,
-                errorCode: (string) ($error['code'] ?? 'UNKNOWN_ERROR'),
+                errorCode: $errorCode,
                 message: (string) ($error['message'] ?? 'Unknown sidecar error'),
             );
         }
 
         $result = $decoded['result'] ?? null;
         if (! is_array($result)) {
-            throw SidecarTransportException::protocolError(
-                $this->endpoint,
-                'Missing or invalid `result` object in sidecar response.',
-            );
+            throw $this->protocolFailure('Missing or invalid `result` object in sidecar response.');
         }
 
         return $result;
+    }
+
+    /**
+     * Closes the socket before a protocol error is thrown: after a bad or unexpected line, the next line on this
+     * connection could be the answer to an earlier request.
+     */
+    private function protocolFailure(string $reason): SidecarTransportException
+    {
+        $this->disconnect();
+
+        return SidecarTransportException::protocolError($this->endpoint, $reason);
     }
 
     public function disconnect(): void
@@ -184,24 +212,44 @@ final class SidecarTransport implements SidecarTransportInterface
 
         @fflush($stream);
 
-        $line = @fgets($stream);
-        if ($line === false) {
-            $meta = stream_get_meta_data($stream);
-            $this->disconnect();
+        // Collect one line in bounded chunks: a line counts only when it ends in "\n", and it may not grow past
+        // $maxResponseBytes.
+        $line = '';
+        while (true) {
+            $chunk = @fgets($stream, self::READ_CHUNK_BYTES + 1);
+            if ($chunk === false) {
+                $meta = stream_get_meta_data($stream);
+                $this->disconnect();
 
-            if (($meta['timed_out'] ?? false) === true) {
-                throw SidecarTransportException::timeout(
-                    $this->endpoint,
-                    $this->readTimeoutSeconds,
-                    $module,
-                    $action,
-                );
+                if (($meta['timed_out'] ?? false) === true) {
+                    throw SidecarTransportException::timeout(
+                        $this->endpoint,
+                        $this->readTimeoutSeconds,
+                        $module,
+                        $action,
+                    );
+                }
+
+                if ($line !== '') {
+                    // The sidecar received the request and then stopped mid-answer: no retry.
+                    throw $this->protocolFailure('Sidecar closed the connection in the middle of a response line.');
+                }
+
+                return null;
             }
 
-            return null;
-        }
+            $line .= $chunk;
+            if (str_ends_with($chunk, "\n")) {
+                return $line;
+            }
 
-        return $line;
+            if (strlen($line) > max(1, $this->maxResponseBytes)) {
+                throw $this->protocolFailure(sprintf(
+                    'Response line exceeds the %d byte limit (rust_bridge.sidecar.max_response_bytes).',
+                    $this->maxResponseBytes,
+                ));
+            }
+        }
     }
 
     /**

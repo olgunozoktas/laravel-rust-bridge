@@ -40,7 +40,7 @@ cargo build --release -p laravel-rust-image-variants-ext
 
 ## Register in Laravel (11 / 12 / 13)
 
-Register `Olgun\RustBridge\Examples\ImageVariants\ImageVariantsServiceProvider::class` in `bootstrap/providers.php` (as shown in `examples/laravel-app/bootstrap/providers.php`), then inject `ImageVariantGenerator` anywhere in controllers or Horizon jobs:
+Register `Olgun\RustBridge\Examples\ImageVariants\ImageVariantsServiceProvider::class` in your app's `bootstrap/providers.php`, then inject `ImageVariantGenerator` anywhere in controllers or Horizon jobs:
 
 ```php
 use Olgun\RustBridge\Examples\ImageVariants\Contracts\ImageVariantGenerator;
