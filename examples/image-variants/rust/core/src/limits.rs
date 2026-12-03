@@ -89,18 +89,40 @@ impl ImageLimits {
         Ok(())
     }
 
+    /// The memory budget for one decode: 4 bytes/pixel RGBA plus modest decoder working headroom.
+    #[must_use]
+    pub(crate) fn max_alloc_bytes(&self) -> u64 {
+        self.max_source_pixels
+            .saturating_mul(4)
+            .saturating_add(32 * 1024 * 1024)
+    }
+
+    /// Checks the decoder's output buffer plus the 8-bit conversion buffer against [`Self::max_alloc_bytes`].
+    ///
+    /// `DynamicImage::from_decoder` does not apply `max_alloc` itself (only `ImageReader::decode` does), so a
+    /// 16-bit image could allocate twice the RGBA8 size and then a second buffer for the conversion.
+    pub(crate) fn check_decode_budget(
+        &self,
+        decoder_bytes: u64,
+        conversion_bytes: u64,
+    ) -> Result<(), ImageVariantError> {
+        let needed = decoder_bytes.saturating_add(conversion_bytes);
+        let budget = self.max_alloc_bytes();
+        if needed > budget {
+            return Err(ImageVariantError::LimitExceeded(format!(
+                "decoding needs {needed} bytes, exceeding the allocation limit {budget} bytes"
+            )));
+        }
+        Ok(())
+    }
+
     /// Builds an `image::Limits` instance matching these bounds for the underlying codec.
     #[must_use]
     pub(crate) fn to_codec_limits(&self) -> image::Limits {
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(self.max_source_width);
         limits.max_image_height = Some(self.max_source_height);
-        // Allow up to 4 bytes/pixel RGBA + modest decoder working headroom.
-        let alloc_bytes = self
-            .max_source_pixels
-            .saturating_mul(4)
-            .saturating_add(32 * 1024 * 1024);
-        limits.max_alloc = Some(alloc_bytes);
+        limits.max_alloc = Some(self.max_alloc_bytes());
         limits
     }
 }
