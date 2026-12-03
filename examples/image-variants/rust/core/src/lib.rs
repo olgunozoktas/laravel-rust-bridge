@@ -35,8 +35,9 @@ pub const DEFAULT_QUALITY: u8 = 80;
 /// Default libwebp compression effort (`method = 4`, identical to PHP GD's fixed `libwebp` default).
 pub const DEFAULT_EFFORT: u8 = 4;
 
-/// Maximum permitted output width or height in pixels.
-pub const MAX_DIMENSION: u32 = 16_384;
+/// Maximum permitted source or output width or height in pixels: libwebp's `WEBP_MAX_DIMENSION` (16383), so no
+/// buffer is allocated for an image that the encoder must refuse.
+pub const MAX_DIMENSION: u32 = 16_383;
 
 /// Maximum scratch buffer retained per worker thread between calls (16 MiB).
 const MAX_RETAINED_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
@@ -342,6 +343,19 @@ fn decode_once(
     let (header_w, header_h) = decoder.dimensions();
     limits.check_dimensions(header_w, header_h)?;
 
+    // The decoder's own buffer, plus a second buffer when the pixels are not already RGB8/RGBA8.
+    let color = decoder.color_type();
+    let conversion_bytes = match color {
+        image::ColorType::Rgb8 | image::ColorType::Rgba8 => 0,
+        other => {
+            let channels: u64 = if other.has_alpha() { 4 } else { 3 };
+            u64::from(header_w)
+                .saturating_mul(u64::from(header_h))
+                .saturating_mul(channels)
+        }
+    };
+    limits.check_decode_budget(decoder.total_bytes(), conversion_bytes)?;
+
     let decoded = DynamicImage::from_decoder(decoder)
         .map_err(|error| ImageVariantError::Decode(error.to_string()))?;
 
@@ -370,6 +384,18 @@ fn decode_once(
     Ok(source)
 }
 
+/// Holds the thread's scratch buffer and shrinks it to [`MAX_RETAINED_SCRATCH_BYTES`] when dropped (RAII guard).
+struct ScratchGuard<'a>(std::cell::RefMut<'a, Vec<u8>>);
+
+impl Drop for ScratchGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+            self.0.truncate(MAX_RETAINED_SCRATCH_BYTES);
+            self.0.shrink_to_fit();
+        }
+    }
+}
+
 pub(crate) fn render_variant(
     source: &DecodedPixels,
     target_width: u32,
@@ -378,6 +404,15 @@ pub(crate) fn render_variant(
 ) -> Result<(WebpVariant, VariantStageTiming), ImageVariantError> {
     let (source_width, source_height) = source.dimensions();
     let target_height = proportional_height(source_width, source_height, target_width);
+    // `proportional_height` clamps to MAX_DIMENSION; refuse a variant whose true height is larger instead of
+    // allocating and encoding a distorted image.
+    if u64::from(source_height) * u64::from(target_width)
+        > u64::from(MAX_DIMENSION) * u64::from(source_width)
+    {
+        return Err(ImageVariantError::LimitExceeded(format!(
+            "variant {target_width}px wide would be taller than {MAX_DIMENSION}px"
+        )));
+    }
 
     let (resize_ms, encode_ms, encoded) =
         if target_width == source_width && target_height == source_height {
@@ -418,7 +453,9 @@ pub(crate) fn render_variant(
 
             // Reuse a per-thread scratch buffer to eliminate per-call multi-MiB mmap/page-fault overhead.
             THREAD_SCRATCH.with(|scratch_cell| {
-                let mut scratch = scratch_cell.borrow_mut();
+                // The guard shrinks the buffer on every exit, also after a resize or encode error.
+                let mut guard = ScratchGuard(scratch_cell.borrow_mut());
+                let scratch = &mut *guard.0;
                 if scratch.len() < needed_bytes {
                     scratch.resize(needed_bytes, 0);
                 }
@@ -456,11 +493,6 @@ pub(crate) fn render_variant(
                     effort,
                 )?;
                 let encode_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
-
-                if scratch.capacity() > MAX_RETAINED_SCRATCH_BYTES {
-                    scratch.truncate(MAX_RETAINED_SCRATCH_BYTES);
-                    scratch.shrink_to_fit();
-                }
 
                 Ok::<(f64, f64, Vec<u8>), ImageVariantError>((resize_ms, encode_ms, bytes))
             })?
@@ -640,6 +672,89 @@ mod tests {
     use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 
     use super::*;
+
+    fn png_of(image: &DynamicImage) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .expect("png");
+        bytes
+    }
+
+    fn scratch_capacity() -> usize {
+        THREAD_SCRATCH.with(|cell| cell.borrow().capacity())
+    }
+
+    fn rgb_source(width: u32, height: u32) -> DecodedPixels {
+        DecodedPixels::Rgb {
+            width,
+            height,
+            data: vec![128; width as usize * height as usize * 3],
+        }
+    }
+
+    #[test]
+    fn hardening_16_bit_image_over_the_alloc_budget_is_refused_before_decode() {
+        // 2500x2500 px: within the pixel limit, but 16-bit RGBA needs 50 MB plus 25 MB for the 8-bit copy,
+        // over the 58.5 MB budget (4 bytes/px + 32 MiB).
+        let limits = ImageLimits {
+            max_source_pixels: 6_250_000,
+            ..ImageLimits::default()
+        };
+        let wide = DynamicImage::ImageRgba16(image::ImageBuffer::new(2500, 2500));
+        let error = generate_webp_variants_with_limits(&png_of(&wide), &[64], 80, 0, limits)
+            .expect_err("a 16-bit image over the budget must be refused");
+        assert!(
+            matches!(error, ImageVariantError::LimitExceeded(ref m) if m.contains("allocation limit")),
+            "{error}"
+        );
+
+        let narrow = DynamicImage::ImageRgba8(RgbaImage::new(2500, 2500));
+        generate_webp_variants_with_limits(&png_of(&narrow), &[64], 80, 0, limits)
+            .expect("the same size as 8-bit RGBA fits the budget");
+    }
+
+    #[test]
+    fn hardening_source_dimension_follows_the_libwebp_limit() {
+        let too_tall = DynamicImage::ImageRgb8(RgbImage::new(1, 16_384));
+        let error = generate_webp_variants(&png_of(&too_tall), &[1], 80)
+            .expect_err("16384 px is over libwebp's limit");
+        // The codec's own size limit (set from ImageLimits) refuses it before any pixels are decoded.
+        assert!(error.to_string().contains("size exceeds limit"), "{error}");
+
+        let tallest = DynamicImage::ImageRgb8(RgbImage::new(1, 16_383));
+        generate_webp_variants(&png_of(&tallest), &[1], 80).expect("16383 px encodes");
+    }
+
+    #[test]
+    fn hardening_variant_taller_than_the_limit_is_refused_before_allocation() {
+        let before = scratch_capacity();
+        let error = render_variant(&rgb_source(100, 16_000), 1536, 80, 0)
+            .expect_err("the variant would be 245760 px tall");
+        assert!(
+            matches!(error, ImageVariantError::LimitExceeded(_)),
+            "{error}"
+        );
+        assert_eq!(
+            scratch_capacity(),
+            before,
+            "no scratch buffer for a refused variant"
+        );
+    }
+
+    #[test]
+    fn hardening_scratch_buffer_shrinks_after_an_encode_error() {
+        // 2400x2400 RGB needs 17.3 MB of scratch, over the 16 MiB kept; effort 7 makes libwebp refuse the config
+        // after the resize.
+        let error = render_variant(&rgb_source(3000, 3000), 2400, 80, 7)
+            .expect_err("libwebp refuses effort 7");
+        assert!(matches!(error, ImageVariantError::Encode { .. }), "{error}");
+        assert!(
+            scratch_capacity() <= MAX_RETAINED_SCRATCH_BYTES,
+            "scratch kept {} bytes after the error",
+            scratch_capacity()
+        );
+    }
 
     fn synthetic_rgb_png(width: u32, height: u32) -> Vec<u8> {
         let mut img = RgbImage::new(width, height);
