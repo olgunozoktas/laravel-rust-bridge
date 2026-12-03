@@ -27,6 +27,14 @@ const MAX_RETAINED_BUFFER_BYTES: usize = 256 * 1024;
 /// Maximum consecutive authentication failures tolerated before closing a client connection.
 const MAX_AUTH_FAILURES_PER_CONNECTION: u8 = 3;
 
+/// Maximum consecutive blank lines tolerated before closing a client connection, so blank lines cannot keep an
+/// unauthenticated connection (and its connection slot) open by restarting the idle timer forever.
+const MAX_CONSECUTIVE_BLANK_LINES: u8 = 16;
+
+/// Pause after a failed `accept()` (for example `EMFILE`: too many open files) before the next try, so the
+/// listener keeps running without a busy loop.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
 /// Runtime listener and resilience settings for [`serve_with_config`].
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -67,6 +75,7 @@ pub async fn serve_with_config(
             registry.is_auth_enabled(),
             config.allow_unauthenticated_network,
         )?;
+        warn_if_unauthenticated_tcp(registry.is_auth_enabled());
         serve_tcp(addr, registry, permits, idle_timeout).await
     } else if let Some(path) = config.listen.strip_prefix("unix://") {
         #[cfg(unix)]
@@ -87,8 +96,30 @@ pub async fn serve_with_config(
             registry.is_auth_enabled(),
             config.allow_unauthenticated_network,
         )?;
+        warn_if_unauthenticated_tcp(registry.is_auth_enabled());
         serve_tcp(&config.listen, registry, permits, idle_timeout).await
     }
+}
+
+/// Any local process (or a web page that makes the browser post to loopback) can reach a TCP listener, so a
+/// TCP sidecar without a token is a risk even on loopback. `unix://` (owner-only `0600`) or a token closes it.
+fn warn_if_unauthenticated_tcp(auth_enabled: bool) {
+    if !auth_enabled {
+        eprintln!(
+            "WARNING: TCP listener without an auth token: any local process can call this sidecar. \
+             Use unix:// or set --auth-token-env."
+        );
+    }
+}
+
+/// Handles a failed `accept()`: writes the reason to stderr and waits [`ACCEPT_ERROR_BACKOFF`]. The listener keeps
+/// running: one failure (for example `EMFILE` under load) must not stop the whole daemon.
+async fn accept_error_backoff(error: &io::Error) {
+    eprintln!(
+        "accept failed: {error}; retrying in {} ms",
+        ACCEPT_ERROR_BACKOFF.as_millis()
+    );
+    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
 }
 
 /// Refuses binding a non-loopback TCP interface without authentication unless explicitly allowed.
@@ -151,7 +182,13 @@ pub async fn serve_tcp(
                 break;
             }
             accepted = listener.accept() => {
-                let (stream, _peer) = accepted?;
+                let (stream, _peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        accept_error_backoff(&error).await;
+                        continue;
+                    }
+                };
                 let _ = stream.set_nodelay(true);
                 let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                     drop(stream);
@@ -186,11 +223,54 @@ fn bind_private_unix_socket(path: &PathBuf) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// Removes the sidecar's Unix socket file when the server stops, on every exit path (RAII guard).
+#[cfg(unix)]
+struct SocketFileGuard(PathBuf);
+
+#[cfg(unix)]
+impl Drop for SocketFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Makes `path` free for a new listener. A socket file that no process listens on (left by a crash or
+/// `SIGKILL`) is stale and is removed. A live listener, or a path that is not a socket, is refused.
+#[cfg(unix)]
+fn clear_stale_socket(path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("path exists and is not a socket: {}", path.display()),
+        ));
+    }
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("another process listens on socket: {}", path.display()),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+            std::fs::remove_file(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Binds an owner-only (`0600`) Unix domain socket and serves NDJSON RPC connections until shutdown.
+///
+/// A stale socket file from a crashed run is removed first; the socket file is removed again when the
+/// server stops.
 ///
 /// # Errors
 ///
-/// Returns an [`io::Error`] if the socket path already exists or binding fails.
+/// Returns an [`io::Error`] if another process listens on the path, the path is not a socket, or binding fails.
 #[cfg(unix)]
 pub async fn serve_unix(
     path: PathBuf,
@@ -198,14 +278,9 @@ pub async fn serve_unix(
     permits: Arc<Semaphore>,
     idle_timeout: Duration,
 ) -> io::Result<()> {
-    if path.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            format!("socket path already exists: {}", path.display()),
-        ));
-    }
-
+    clear_stale_socket(&path)?;
     let listener = bind_private_unix_socket(&path)?;
+    let _socket_file = SocketFileGuard(path.clone());
 
     println!("READY unix://{}", path.display());
     io::stdout().flush()?;
@@ -216,7 +291,13 @@ pub async fn serve_unix(
                 break;
             }
             accepted = listener.accept() => {
-                let (stream, _peer) = accepted?;
+                let (stream, _peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        accept_error_backoff(&error).await;
+                        continue;
+                    }
+                };
                 let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                     drop(stream);
                     continue;
@@ -231,7 +312,6 @@ pub async fn serve_unix(
     }
 
     drop(listener);
-    let _ = std::fs::remove_file(&path);
     Ok(())
 }
 
@@ -248,6 +328,7 @@ where
     let mut line = String::with_capacity(4096);
     let mut write_buf = Vec::with_capacity(4096);
     let mut consecutive_auth_failures: u8 = 0;
+    let mut consecutive_blank_lines: u8 = 0;
 
     loop {
         line.clear();
@@ -280,17 +361,29 @@ where
 
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            consecutive_blank_lines = consecutive_blank_lines.saturating_add(1);
+            if consecutive_blank_lines >= MAX_CONSECUTIVE_BLANK_LINES {
+                break;
+            }
             continue;
         }
+        consecutive_blank_lines = 0;
 
-        let response = match serde_json::from_str::<RpcRequest>(trimmed) {
-            Ok(request) => registry.dispatch(request).await,
-            Err(error) => RpcResponse::err(
-                String::new(),
-                "MALFORMED_JSON",
-                format!("invalid JSON request: {error}"),
-            ),
+        let request = match serde_json::from_str::<RpcRequest>(trimmed) {
+            Ok(request) => request,
+            Err(error) => {
+                // A peer that does not speak NDJSON RPC (for example an HTTP request sent to this port) gets one
+                // error and then the connection ends, so no later line of its input runs as an RPC frame.
+                let response = RpcResponse::err(
+                    String::new(),
+                    "MALFORMED_JSON",
+                    format!("invalid JSON request: {error}"),
+                );
+                write_response(&mut write_half, &mut write_buf, &response).await?;
+                break;
+            }
         };
+        let response = registry.dispatch(request).await;
 
         let is_unauthorized = response
             .error
