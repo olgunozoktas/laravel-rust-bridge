@@ -4,6 +4,18 @@ All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-03
+
+### Added
+
+- **Cross-platform GitHub Actions CI & Prebuilt Release Binaries (`.github/workflows/ci.yml`, `.github/workflows/release-binaries.yml`):**
+  - Added automated CI running package tests across PHP `8.2`, `8.3`, `8.4`, and `8.5`, Rust builds and unit tests across Linux `x86_64`, macOS `arm64`, and Windows `x86_64`, plus a full Laravel integration job compiling and smoke-testing `ext-php-rs` and Tokio sidecars.
+  - Added a tag-triggered Release Binaries workflow publishing prebuilt native extensions (`.so` for Linux `x86_64`/`arm64`, `.dylib` for macOS `arm64`/`x86_64`, `.dll` for Windows `x86_64` across PHP `8.2`–`8.5`) and prebuilt Tokio sidecar binaries with `SHA256SUMS.txt` directly to GitHub Releases.
+- **Top-of-README Quick Install, System Requirements & Prebuilt Downloads (`README.md`, `docs/index.html`, `docs/building-the-extension.md`):**
+  - Moved `composer require olgunozoktas/laravel-rust-bridge`, system requirements (runtime vs build-from-source), and prebuilt binary download instructions to the top of the README and GitHub Pages site.
+- **Windows Cross-Platform RSS Telemetry & Test (`examples/async-fanout/rust/core/`):**
+  - Implemented native Windows live RSS measurement (`K32GetProcessMemoryInfo` via `kernel32`) in `current_rss_bytes()`, scoped `libc` dependencies to `[target.'cfg(unix)'.dependencies]`, added `#[cfg(unix)]` on Unix socket imports in `rust/sidecar/src/server.rs`, and added `examples/async-fanout/rust/core/tests/rss_telemetry.rs`.
+
 ## [0.3.1] - 2026-12-03
 
 ### Fixed
