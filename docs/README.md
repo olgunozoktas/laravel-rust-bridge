@@ -14,7 +14,6 @@ Welcome to the documentation for **`olgunozoktas/laravel-rust-bridge`** — a pu
 | --- | --- |
 | **[`ext-php-rs` vs Tokio Sidecar](ext-php-rs-vs-sidecar.md)** | Understand the differences between native extensions and sidecar modules, compare latency/memory/isolation, and choose the right transport for your crate. |
 | **[Building & Installing Extensions and Sidecars](building-the-extension.md)** | Compile the Rust binaries on Linux (PHP 8.4 primary target) and macOS, enable `.so`/`.dylib` modules, and supervise sidecar daemons. |
-| **[Laravel 13 Example Application](../examples/laravel-app/README.md)** | Run a full Laravel 13 app that wires all three standalone extensions (`image-variants`, `laravel-http`, `async-fanout`) via DI and Horizon jobs. |
 
 ---
 
@@ -36,7 +35,6 @@ Welcome to the documentation for **`olgunozoktas/laravel-rust-bridge`** — a pu
 | `examples/image-variants` | In-process `ext-php-rs` + PHP GD fallback | [examples/image-variants/README.md](../examples/image-variants/README.md) |
 | `examples/laravel-http` | Standalone Tokio sidecar (`laravel-rust =0.1.4`) | [examples/laravel-http/README.md](../examples/laravel-http/README.md) |
 | `examples/async-fanout` | Standalone Tokio sidecar (100k concurrent tasks) | [examples/async-fanout/README.md](../examples/async-fanout/README.md) |
-| `examples/laravel-app` | Real Laravel 13 application integrating all three | [examples/laravel-app/README.md](../examples/laravel-app/README.md) |
 
 ---
 

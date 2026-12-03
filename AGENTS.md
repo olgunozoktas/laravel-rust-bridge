@@ -38,13 +38,12 @@ One source per project. `CLAUDE.md` and `GEMINI.md` import this file. This file 
 
 ### 3. Keep this public repository clean (2026-12-02)
 - Never commit `.env` files, hardcoded `base64:` `APP_KEY` values, secrets, logs, database dumps, or local machine paths.
-- Keep `examples/laravel-app/.env.example` and `examples/laravel-app/config/app.php` free of hardcoded `base64:` keys.
 - Redact secrets as `[REDACTED]` in both Rust `fmt::Debug` and PHP `__debugInfo()`.
 
 ### 4. Commands in order
 - Build all reference Rust extensions and sidecars: `cargo build --release -p laravel-rust-image-variants-ext -p laravel-rust-http-sidecar -p laravel-rust-async-fanout-sidecar`
 - Format Rust workspace: `cargo fmt --all`
 - Lint PHP files: `php -l <file>`
-- Inspect runtime bridge status: `php examples/laravel-app/artisan rust-bridge:status --no-probe`
+- Inspect runtime bridge status (in a Laravel app that requires the package): `php artisan rust-bridge:status --no-probe`
 - Run package tests (only when requested or at merge): `php -d extension=./target/release/liblaravel_rust_image_variants.dylib vendor/bin/pest <explicit test paths>`
 - Run Rust unit tests (only when requested or at merge): `cargo test --release -p <crate>`
