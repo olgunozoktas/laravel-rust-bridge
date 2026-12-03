@@ -1,14 +1,14 @@
 # Building and Installing the Native Extension and Sidecar
 
-Composer installs only the pure PHP bridge core (`src/` and `config/rust_bridge.php`). You build and install each Rust native PHP extension (for example `examples/image-variants` → `laravel_rust_image_variants`) and each standalone Tokio sidecar binary (`laravel-rust-http-sidecar`, `laravel-rust-async-fanout-sidecar`, or your own daemon built on `laravel_rust_bridge_sidecar`) separately.
+Composer installs only the pure PHP bridge core (`src/` and `config/rust_bridge.php`). You can either **download prebuilt binaries** (Linux `.so`, macOS `.dylib`, Windows `.dll`, and Tokio sidecar executables with `SHA256SUMS.txt`) directly from **[GitHub Releases](https://github.com/olgunozoktas/laravel-rust-bridge/releases/latest)** without installing Rust, or compile from source using the steps below.
 
-## Prerequisites
+## Prerequisites (Compiling from Source)
 
 - **PHP 8.2, 8.3, 8.4, 8.5, or 8.6** (NTS or ZTS headers matching the target PHP binary; `ext-php-rs 0.16.5` supports `ZEND_MODULE_API` `20220829` through `20260924`)
 - **Laravel 11, 12, or 13** (bridge package core supports `illuminate/support ^11.0|^12.0|^13.0`)
-- **Rust toolchain `>= 1.99`** (required by `laravel-rust = "=0.1.4"` in the workspace; pure native crates without `laravel-rust` build on Rust `>= 1.85`)
-- **libclang** (required by `bindgen` inside `ext-php-rs`)
-- **C compiler** (`gcc` or `clang`) for compiling `libwebp-sys`
+- **Rust toolchain `>= 1.99`** (`stable` on Linux/macOS; `nightly` + `rust-lld` on Windows for `ext-php-rs` `abi_vectorcall`)
+- **libclang** (required only for `ext-php-rs` via `bindgen`: `libclang-dev` on Linux, Xcode CLT on macOS, LLVM `libclang.dll` on Windows; not needed for Tokio sidecars)
+- **C compiler** (`gcc`, `clang`, or MSVC) for compiling `libwebp-sys`
 
 ### Supported PHP Versions & Zend Module APIs
 

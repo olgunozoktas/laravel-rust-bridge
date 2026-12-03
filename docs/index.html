@@ -572,6 +572,7 @@
       </a>
       <nav aria-label="Primary">
         <ul>
+          <li><a href="#requirements">Requirements &amp; Downloads</a></li>
           <li><a href="#compare">ext-php-rs vs Sidecar</a></li>
           <li><a href="#examples">Code Examples</a></li>
           <li><a href="#benchmarks">Benchmarks</a></li>
@@ -596,8 +597,9 @@
         </p>
 
         <div class="cta-row">
-          <a class="btn btn-primary" href="https://github.com/olgunozoktas/laravel-rust-bridge">View on GitHub</a>
+          <a class="btn btn-primary" href="https://github.com/olgunozoktas/laravel-rust-bridge/releases/latest">Download Prebuilt Binaries</a>
           <a class="btn btn-secondary" href="https://packagist.org/packages/olgunozoktas/laravel-rust-bridge">Packagist Package</a>
+          <a class="btn btn-secondary" href="https://github.com/olgunozoktas/laravel-rust-bridge">View on GitHub</a>
           <a class="btn btn-secondary" href="https://github.com/olgunozoktas/laravel-rust-bridge/blob/main/docs/ext-php-rs-vs-sidecar.md">Transport Guide</a>
         </div>
 
@@ -607,6 +609,82 @@
             <button type="button" class="copy-btn" data-copy-target="install-cmd" aria-label="Copy Composer install command">Copy</button>
             <span class="copy-tip" role="status"></span>
           </span>
+        </div>
+      </div>
+    </section>
+
+    <section id="requirements" aria-labelledby="requirements-heading">
+      <div class="container">
+        <h2 id="requirements-heading">System Requirements &amp; Prebuilt Downloads</h2>
+        <p class="section-intro">
+          Install the PHP bridge with Composer and download prebuilt binaries for Linux, macOS, and Windows — no Rust
+          compiler required unless you compile custom crates from source.
+        </p>
+
+        <div class="table-wrap" style="margin-block-end: 1.5rem;">
+          <table>
+            <caption>What You Need on Your Machine</caption>
+            <thead>
+              <tr>
+                <th scope="col">Use Case</th>
+                <th scope="col">Required Software</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>PHP Bridge + Prebuilt Binaries</strong> (no compiling)</td>
+                <td>PHP <code>8.2–8.6</code> (<code>ext-json</code>), Composer <code>2.x</code>, Laravel <code>11 / 12 / 13</code>. Optional: <code>ext-gd</code> with WebP for pure-PHP fallback.</td>
+              </tr>
+              <tr>
+                <td><strong>Compile Tokio Sidecars from Source</strong></td>
+                <td>Rust <code>1.99+</code> (<code>rustup</code> / <code>cargo</code>, Edition 2024). Zero PHP headers and zero <code>libclang</code> needed on Linux, macOS, or Windows.</td>
+              </tr>
+              <tr>
+                <td><strong>Compile Native <code>ext-php-rs</code> Extensions from Source</strong></td>
+                <td><strong>Linux:</strong> Rust <code>1.99+</code>, <code>php8.x-dev</code>, <code>clang</code>, <code>libclang-dev</code>.<br /><strong>macOS:</strong> Rust <code>1.99+</code>, Homebrew <code>php</code>, Xcode Command Line Tools.<br /><strong>Windows:</strong> Rust <code>nightly</code> (<code>abi_vectorcall</code>) + <code>rust-lld</code>, LLVM (<code>libclang.dll</code>), PHP <code>8.2–8.4</code> NTS.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <caption>Automated GitHub Release Artifacts (Linux, macOS, Windows + SHA256SUMS.txt)</caption>
+            <thead>
+              <tr>
+                <th scope="col">Platform</th>
+                <th scope="col">Tokio Sidecars (PHP 8.2–8.6)</th>
+                <th scope="col">Native <code>ext-php-rs</code> Extension</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Linux <code>x86_64</code></strong></td>
+                <td><code>laravel-rust-http-sidecar-linux-x86_64</code><br /><code>laravel-rust-async-fanout-sidecar-linux-x86_64</code></td>
+                <td><code>liblaravel_rust_image_variants-linux-x86_64-php8.{2,3,4,5}-nts.so</code></td>
+              </tr>
+              <tr>
+                <td><strong>Linux <code>arm64</code></strong></td>
+                <td><code>laravel-rust-http-sidecar-linux-arm64</code><br /><code>laravel-rust-async-fanout-sidecar-linux-arm64</code></td>
+                <td><code>liblaravel_rust_image_variants-linux-arm64-php8.{2,3,4,5}-nts.so</code></td>
+              </tr>
+              <tr>
+                <td><strong>macOS Apple Silicon (<code>arm64</code>)</strong></td>
+                <td><code>laravel-rust-http-sidecar-macos-arm64</code><br /><code>laravel-rust-async-fanout-sidecar-macos-arm64</code></td>
+                <td><code>liblaravel_rust_image_variants-macos-arm64-php8.{2,3,4,5}-nts.dylib</code></td>
+              </tr>
+              <tr>
+                <td><strong>macOS Intel (<code>x86_64</code>)</strong></td>
+                <td><code>laravel-rust-http-sidecar-macos-x86_64</code><br /><code>laravel-rust-async-fanout-sidecar-macos-x86_64</code></td>
+                <td><code>liblaravel_rust_image_variants-macos-x86_64-php8.{2,3,4,5}-nts.dylib</code></td>
+              </tr>
+              <tr>
+                <td><strong>Windows <code>x86_64</code> (NTS)</strong></td>
+                <td><code>laravel-rust-http-sidecar-windows-x86_64.exe</code><br /><code>laravel-rust-async-fanout-sidecar-windows-x86_64.exe</code></td>
+                <td><code>laravel_rust_image_variants-windows-x86_64-php8.{2,3,4}-nts.dll</code></td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </section>
