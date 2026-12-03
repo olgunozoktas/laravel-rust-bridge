@@ -168,6 +168,10 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         return is_blocked_v4(v4);
     }
 
+    if let Some(v4) = embedded_ipv4(ip) {
+        return is_blocked_v4(v4);
+    }
+
     let segments = ip.segments();
     ip.is_loopback()
         || ip.is_unspecified()
@@ -176,11 +180,70 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         || (segments[0] & 0xfe00) == 0xfc00
         // Link-local unicast (fe80::/10)
         || (segments[0] & 0xffc0) == 0xfe80
+        // Deprecated site-local (fec0::/10)
+        || (segments[0] & 0xffc0) == 0xfec0
+        // Teredo (2001::/32): the tunnel can reach an IPv4 address that this policy never checks
+        || (segments[0] == 0x2001 && segments[1] == 0x0000)
+        // Documentation (2001:db8::/32)
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+}
+
+/// Returns the IPv4 address that an IPv6 translation or tunnel prefix carries, so that the IPv4 rules also apply to
+/// it: NAT64 `64:ff9b::/96` (RFC 6052) and `64:ff9b:1::/48` (RFC 8215), IPv4-compatible `::/96` and 6to4 `2002::/16`.
+fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = ip.segments();
+    let low =
+        |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+        return Some(low(s[6], s[7]));
+    }
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
+        // RFC 8215 leaves the embedding to the operator: check the common /96 position.
+        return Some(low(s[6], s[7]));
+    }
+    if s[0..6] == [0, 0, 0, 0, 0, 0] && !(s[6] == 0 && s[7] <= 1) {
+        // IPv4-compatible (::a.b.c.d); `::` and `::1` keep their own rules.
+        return Some(low(s[6], s[7]));
+    }
+    if s[0] == 0x2002 {
+        return Some(low(s[1], s[2]));
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardening_blocks_ipv6_prefixes_that_carry_or_hide_a_private_ipv4() {
+        let blocked = [
+            "64:ff9b::a00:1",     // NAT64 of 10.0.0.1
+            "64:ff9b::a9fe:a9fe", // NAT64 of 169.254.169.254 (metadata)
+            "64:ff9b:1::a00:1",   // local-use NAT64 (RFC 8215)
+            "::7f00:1",           // IPv4-compatible 127.0.0.1
+            "2002:a00:1::",       // 6to4 of 10.0.0.1
+            "2002:a9fe:a9fe::1",  // 6to4 of 169.254.169.254
+            "fec0::1",            // site-local
+            "2001::1",            // Teredo
+            "2001:db8::1",        // documentation
+        ];
+        for raw in blocked {
+            let ip: IpAddr = raw.parse().expect("valid IP literal");
+            assert!(is_blocked_ip(ip), "expected {raw} to be blocked");
+        }
+
+        let allowed = [
+            "64:ff9b::808:808",     // NAT64 of public 8.8.8.8
+            "2002:808:808::1",      // 6to4 of public 8.8.8.8
+            "2001:4860:4860::8888", // public, inside 2001::/16 but outside Teredo
+            "2606:4700:4700::1111",
+        ];
+        for raw in allowed {
+            let ip: IpAddr = raw.parse().expect("valid IP literal");
+            assert!(!is_blocked_ip(ip), "expected {raw} to be allowed");
+        }
+    }
 
     #[test]
     fn blocks_private_loopback_metadata_and_mapped_ipv6_addresses() {

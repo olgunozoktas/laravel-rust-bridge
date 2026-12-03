@@ -111,6 +111,7 @@ pub struct HttpBatchOutput {
 pub struct LaravelHttpBridge {
     app: Application,
     policy: Arc<OutboundHttpPolicy>,
+    default_timeout: Duration,
 }
 
 impl LaravelHttpBridge {
@@ -152,6 +153,9 @@ impl LaravelHttpBridge {
 
                 if disable_redirects || block_private {
                     client = client.configure_transport(move |mut transport| {
+                        // A system proxy (HTTP(S)_PROXY) would resolve and connect for us, so the policy's
+                        // resolver would check only the proxy's address, not the real target.
+                        transport = transport.no_proxy();
                         if disable_redirects {
                             transport = transport
                                 .redirect(laravel::http::client::reqwest::redirect::Policy::none());
@@ -171,6 +175,7 @@ impl LaravelHttpBridge {
         Self {
             app,
             policy: Arc::new(policy),
+            default_timeout: timeout,
         }
     }
 
@@ -241,12 +246,15 @@ impl LaravelHttpBridge {
         }
 
         let policy = Arc::clone(&self.policy);
+        let default_timeout = self.default_timeout;
         let batch_started = Instant::now();
         let responses = self
             .app
             .scope(async move || {
                 stream::iter(parsed_items)
-                    .map(|(item, method)| execute_single(item, method, Arc::clone(&policy)))
+                    .map(|(item, method)| {
+                        execute_single(item, method, Arc::clone(&policy), default_timeout)
+                    })
                     .buffered(concurrency)
                     .collect::<Vec<_>>()
                     .await
@@ -266,8 +274,14 @@ async fn execute_single(
     item: HttpBatchItem,
     method: Method,
     policy: Arc<OutboundHttpPolicy>,
+    default_timeout: Duration,
 ) -> HttpBatchItemResponse {
     let started = Instant::now();
+    // In a streamed send the client's timeout limits each wait for a chunk; this deadline limits the whole request,
+    // so a server that sends one byte at a time cannot hold the request open.
+    let deadline = item
+        .timeout_ms
+        .map_or(default_timeout, |ms| Duration::from_millis(ms.max(1)));
     let safe_requested_url = policy::redact_url_credentials(&item.url);
 
     if let Err(reason) = policy.validate_url_preflight(&item.url) {
@@ -328,27 +342,12 @@ async fn execute_single(
         pending = pending.timeout(Duration::from_millis(timeout_ms.max(1)));
     }
 
-    match pending.send().await {
+    // A streamed send: the body is read chunk by chunk and the read stops at the limit, so a large (or endless)
+    // response never sits whole in memory.
+    match pending.stream().await {
         Ok(response) => {
+            let status = response.status().as_u16();
             let safe_response_url = policy::redact_url_credentials(response.url());
-            if response.bytes().len() > policy.max_response_body_bytes {
-                return HttpBatchItemResponse {
-                    key: item.key,
-                    ok: false,
-                    status: Some(response.status().as_u16()),
-                    url: safe_response_url,
-                    headers: BTreeMap::new(),
-                    body: None,
-                    error_kind: Some("response_too_large".to_owned()),
-                    error_message: Some(format!(
-                        "response body ({} bytes) exceeds configured limit ({} bytes)",
-                        response.bytes().len(),
-                        policy.max_response_body_bytes
-                    )),
-                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                };
-            }
-
             let mut headers = BTreeMap::new();
             for (name, value) in response.headers() {
                 if let Ok(text) = value.to_str() {
@@ -356,31 +355,79 @@ async fn execute_single(
                 }
             }
 
+            let limit = policy.max_response_body_bytes;
+            let mut body = Vec::new();
+            let mut chunks = response.chunks();
+            loop {
+                let remaining = deadline.saturating_sub(started.elapsed());
+                let chunk = match tokio::time::timeout(remaining, chunks.next()).await {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => break,
+                    Err(_) => {
+                        return HttpBatchItemResponse {
+                            key: item.key,
+                            ok: false,
+                            status: Some(status),
+                            url: safe_response_url,
+                            headers: BTreeMap::new(),
+                            body: None,
+                            error_kind: Some("timeout".to_owned()),
+                            error_message: Some(format!(
+                                "response body not complete within {} ms",
+                                deadline.as_millis()
+                            )),
+                            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        };
+                    }
+                };
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        return HttpBatchItemResponse {
+                            key: item.key,
+                            ok: false,
+                            status: Some(status),
+                            url: safe_response_url,
+                            headers: BTreeMap::new(),
+                            body: None,
+                            error_kind: Some(classify_error(&error).to_owned()),
+                            error_message: Some(error.to_string()),
+                            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        };
+                    }
+                };
+                if body.len() + chunk.len() > limit {
+                    return HttpBatchItemResponse {
+                        key: item.key,
+                        ok: false,
+                        status: Some(status),
+                        url: safe_response_url,
+                        headers: BTreeMap::new(),
+                        body: None,
+                        error_kind: Some("response_too_large".to_owned()),
+                        error_message: Some(format!(
+                            "response body exceeds configured limit ({limit} bytes); the read stopped at the limit"
+                        )),
+                        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    };
+                }
+                body.extend_from_slice(&chunk);
+            }
+
             HttpBatchItemResponse {
                 key: item.key,
                 ok: true,
-                status: Some(response.status().as_u16()),
+                status: Some(status),
                 url: safe_response_url,
                 headers,
-                body: Some(response.text().into_owned()),
+                body: Some(String::from_utf8_lossy(&body).into_owned()),
                 error_kind: None,
                 error_message: None,
                 duration_ms: started.elapsed().as_secs_f64() * 1000.0,
             }
         }
         Err(error) => {
-            let error_kind = if dns::is_ssrf_dns_error(&error) {
-                "policy_blocked"
-            } else {
-                match &error {
-                    client::Error::Connection(conn) if conn.is_timeout() => "timeout",
-                    client::Error::Connection(_) => "connection",
-                    client::Error::Status(_) => "status",
-                    client::Error::Decode(_) => "decode",
-                    client::Error::Invalid(_) => "invalid",
-                    _ => "unknown",
-                }
-            };
+            let error_kind = classify_error(&error);
 
             HttpBatchItemResponse {
                 key: item.key,
@@ -397,12 +444,125 @@ async fn execute_single(
     }
 }
 
+/// Maps a client error to the batch item's `error_kind`.
+fn classify_error(error: &client::Error) -> &'static str {
+    if dns::is_ssrf_dns_error(error) {
+        return "policy_blocked";
+    }
+    match error {
+        client::Error::Connection(conn) if conn.is_timeout() => "timeout",
+        client::Error::Connection(_) => "connection",
+        client::Error::Status(_) => "status",
+        client::Error::Decode(_) => "decode",
+        client::Error::Invalid(_) => "invalid",
+        _ => "unknown",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     use super::*;
+
+    /// Serves one fixed answer to every connection: `head` then `body_len` bytes of `x`, one chunk per `gap`.
+    async fn spawn_body_server(body_len: usize, chunk: usize, gap: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let mut sent = 0;
+                    while sent < body_len {
+                        let n = chunk.min(body_len - sent);
+                        if socket.write_all(&vec![b'x'; n]).await.is_err() {
+                            return;
+                        }
+                        sent += n;
+                        tokio::time::sleep(gap).await;
+                    }
+                });
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    fn one_get(url: &str, timeout_ms: Option<u64>) -> Vec<HttpBatchItem> {
+        vec![HttpBatchItem {
+            key: "a".to_owned(),
+            method: "GET".to_owned(),
+            url: url.to_owned(),
+            headers: BTreeMap::new(),
+            body: None,
+            content_type: None,
+            timeout_ms,
+        }]
+    }
+
+    #[tokio::test]
+    async fn hardening_response_over_the_limit_stops_the_read() {
+        let url = spawn_body_server(64 * 1024, 4096, Duration::ZERO).await;
+        let policy = OutboundHttpPolicy {
+            max_response_body_bytes: 10 * 1024,
+            ..OutboundHttpPolicy::default()
+        };
+        let bridge = LaravelHttpBridge::with_policy(5_000, 1_000, "test", policy);
+        let out = bridge
+            .send_batch(one_get(&url, None), None)
+            .await
+            .expect("batch");
+        let item = &out.responses[0];
+        assert!(!item.ok);
+        assert_eq!(item.error_kind.as_deref(), Some("response_too_large"));
+        assert!(item.body.is_none());
+    }
+
+    #[tokio::test]
+    async fn hardening_response_under_the_limit_is_returned_whole() {
+        let url = spawn_body_server(8 * 1024, 1024, Duration::ZERO).await;
+        let policy = OutboundHttpPolicy {
+            max_response_body_bytes: 10 * 1024,
+            ..OutboundHttpPolicy::default()
+        };
+        let bridge = LaravelHttpBridge::with_policy(5_000, 1_000, "test", policy);
+        let out = bridge
+            .send_batch(one_get(&url, None), None)
+            .await
+            .expect("batch");
+        let item = &out.responses[0];
+        assert!(item.ok, "{:?}", item.error_message);
+        assert_eq!(item.body.as_deref().map(str::len), Some(8 * 1024));
+    }
+
+    #[tokio::test]
+    async fn hardening_slow_body_is_stopped_by_the_total_deadline() {
+        // 100 chunks of 1 byte, 50 ms apart: each wait is short, the whole body takes about 5 s.
+        let url = spawn_body_server(100, 1, Duration::from_millis(50)).await;
+        let bridge =
+            LaravelHttpBridge::with_policy(5_000, 1_000, "test", OutboundHttpPolicy::default());
+        let started = Instant::now();
+        let out = bridge
+            .send_batch(one_get(&url, Some(400)), None)
+            .await
+            .expect("batch");
+        let item = &out.responses[0];
+        assert!(!item.ok);
+        assert_eq!(item.error_kind.as_deref(), Some("timeout"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
 
     async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0")
