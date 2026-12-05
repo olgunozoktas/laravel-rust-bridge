@@ -66,3 +66,6 @@ fn fanout_error_code(error: &FanoutError) -> &'static str {
         FanoutError::TaskJoin(_) => "RUNTIME_ERROR",
     }
 }
+
+#[cfg(test)]
+mod tests;

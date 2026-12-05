@@ -126,3 +126,6 @@ impl ImageLimits {
         limits
     }
 }
+
+#[cfg(test)]
+mod tests;
