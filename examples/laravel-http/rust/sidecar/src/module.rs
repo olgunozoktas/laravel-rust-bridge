@@ -78,3 +78,6 @@ fn http_error_code(error: &HttpBridgeError) -> &'static str {
         | HttpBridgeError::InvalidConcurrency(_) => "INVALID_INPUT",
     }
 }
+
+#[cfg(test)]
+mod tests;

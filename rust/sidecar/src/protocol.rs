@@ -143,3 +143,6 @@ impl ModuleRegistry {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
