@@ -4,6 +4,23 @@ All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Named sidecar connections honour `max_response_bytes`:** `SidecarEndpointConfig` has a new `maxResponseBytes` field (array key `max_response_bytes`, default 16 MiB), and `SidecarManager` passes it to `SidecarTransport`. Before, a named sidecar always used the 16 MiB default.
+- **Sidecar server (`rust/sidecar`):** the accept loop installs its `SIGINT`/`SIGTERM` listener once. Before, it made a new listener on each loop pass, so a signal that arrived between two passes could be lost.
+
+### Changed
+
+- **Sidecar server connections** read and write through one `BufReader` in place of `tokio::io::split`, which added a lock to each read and write. A connection runs its requests one after another, so it needs no split.
+- **`BridgeManager::module()`** reuses one immutable `BridgeContext` in place of a new one on each call.
+
+### Added
+
+- **`benchmarks/run_sidecar_rtt_bench.php`:** measures the sidecar round trip on TCP loopback and on a Unix socket. On macOS `arm64` the Unix socket cut the mean round trip by 48% (`23.0 µs` to `11.9 µs`) and the sidecar CPU per call by 31% ([docs/benchmarks.md §4](docs/benchmarks.md#4-sidecar-round-trip-tcp-loopback-vs-unix-domain-socket)).
+- **Docs:** when to use `unix://`, and `TOKIO_WORKER_THREADS` for fewer sidecar threads on a small host.
+
 ## [0.3.4] - 2026-12-03
 
 ### Security & Reliability

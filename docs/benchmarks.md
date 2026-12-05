@@ -99,6 +99,21 @@ Command: `php benchmarks/run_all.php --iterations=30 --warmup=5 --effort=2 --pro
 
 ---
 
+## 4. Sidecar Round Trip: TCP Loopback vs Unix Domain Socket
+
+- **Workload:** `100,000` `system.health` calls through `SidecarTransport` on one persistent connection, after `2,000` warmup calls, against the async-fanout reference sidecar.
+- **Command:** `php benchmarks/run_sidecar_rtt_bench.php --iterations=100000` (add `--json-out=<path>` for JSON). Measured 2026-12-05T23:16Z (third of three runs; the other two gave TCP `21.9`/`23.6 µs` and Unix `12.4`/`15.8 µs` mean) on macOS `arm64` (14 cores), PHP `8.4.24`, Rust `1.99.1` `--release`.
+
+| Transport | Mean (µs) | Median (µs) | p95 (µs) | Sidecar CPU per call (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| `tcp://127.0.0.1` | `22.957` | `20.500` | `36.042` | `10.100` |
+| **`unix://` socket** | **`11.868`** | **`10.083`** | **`19.875`** | **`7.000`** |
+
+- **Use `unix://` when PHP and the sidecar run on the same host:** the mean round trip falls by `48%` and the sidecar CPU per call by `31%`. The socket is created with mode `0600`, so only the owner of the sidecar process can connect to it.
+- **Fewer Tokio worker threads on a small host:** the sidecar starts one Tokio worker thread for each CPU core. Set `TOKIO_WORKER_THREADS=2` in the sidecar's environment to keep 3 threads in place of 15 on a 14-core machine. In the same run, idle RSS fell from `4.2 MB` to `3.8 MB`, and the mean round trip stayed the same (`22.8 µs` TCP, `13.7 µs` Unix). Keep the default when one sidecar serves many parallel PHP workers.
+
+---
+
 ## Measurements Not Collected
 
 - **Linux x86_64 / arm64 PHP 8.4 production numbers:** All measurements above ran on macOS `arm64`. The same benchmark commands run unchanged on Linux.
