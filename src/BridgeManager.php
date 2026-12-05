@@ -38,6 +38,9 @@ final class BridgeManager
 
     private readonly SidecarManager $sidecars;
 
+    /** One immutable context for every module() call: it holds only the two shared registries. */
+    private ?BridgeContext $runtimeContext = null;
+
     public function __construct(
         private readonly Application $app,
         ?NativeExtensionRegistry $nativeExtensions = null,
@@ -199,7 +202,7 @@ final class BridgeManager
 
     private function runtimeContext(): BridgeContext
     {
-        return new BridgeContext(
+        return $this->runtimeContext ??= new BridgeContext(
             nativeExtensions: $this->nativeExtensions,
             sidecars: $this->sidecars,
         );

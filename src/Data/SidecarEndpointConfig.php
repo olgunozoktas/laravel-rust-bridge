@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Olgun\RustBridge\Data;
 
 use InvalidArgumentException;
+use Olgun\RustBridge\Sidecar\SidecarTransport;
 
 /**
  * Connection and resilience settings for a named Rust sidecar daemon speaking
@@ -21,6 +22,7 @@ final readonly class SidecarEndpointConfig
         public bool $circuitBreakerEnabled = false,
         public int $circuitBreakerFailureThreshold = 5,
         public float $circuitBreakerCooldownSeconds = 10.0,
+        public int $maxResponseBytes = SidecarTransport::DEFAULT_MAX_RESPONSE_BYTES,
     ) {
         if (trim($this->endpoint) === '') {
             throw new InvalidArgumentException('Sidecar endpoint cannot be empty.');
@@ -45,6 +47,7 @@ final readonly class SidecarEndpointConfig
             circuitBreakerEnabled: (bool) ($breaker['enabled'] ?? ($config['circuit_breaker_enabled'] ?? false)),
             circuitBreakerFailureThreshold: (int) ($breaker['failure_threshold'] ?? ($config['circuit_breaker_failure_threshold'] ?? 5)),
             circuitBreakerCooldownSeconds: (float) ($breaker['cooldown_seconds'] ?? ($config['circuit_breaker_cooldown_seconds'] ?? 10.0)),
+            maxResponseBytes: (int) ($config['max_response_bytes'] ?? SidecarTransport::DEFAULT_MAX_RESPONSE_BYTES),
         );
     }
 
@@ -69,6 +72,7 @@ final readonly class SidecarEndpointConfig
             'circuitBreakerEnabled' => $this->circuitBreakerEnabled,
             'circuitBreakerFailureThreshold' => $this->circuitBreakerFailureThreshold,
             'circuitBreakerCooldownSeconds' => $this->circuitBreakerCooldownSeconds,
+            'maxResponseBytes' => $this->maxResponseBytes,
         ];
     }
 }

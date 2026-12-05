@@ -87,11 +87,13 @@ Run under systemd or Supervisor alongside your Laravel app:
   --connect-timeout-ms 10000
 ```
 
-You can also bind a Unix domain socket:
+You can also bind a Unix domain socket. When PHP and the sidecar run on the same host, prefer it: it halves the round trip of a small call (`23.0 µs` to `11.9 µs`, [benchmarks.md §4](benchmarks.md#4-sidecar-round-trip-tcp-loopback-vs-unix-domain-socket)), and its `0600` mode lets only the sidecar's user connect.
 
 ```bash
 ./target/release/laravel-rust-http-sidecar --listen unix:///run/laravel-rust-bridge/http-sidecar.sock
 ```
+
+The sidecar starts one Tokio worker thread for each CPU core. On a small host, set `TOKIO_WORKER_THREADS=2` in the sidecar's environment (systemd `Environment=`, Supervisor `environment=`) to use fewer threads and less memory.
 
 Match `RUST_BRIDGE_SIDECAR_ENDPOINT` (or a named entry under `config/rust_bridge.php` `sidecars`) in your application environment.
 

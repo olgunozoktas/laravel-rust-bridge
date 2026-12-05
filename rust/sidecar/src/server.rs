@@ -176,9 +176,14 @@ pub async fn serve_tcp(
     println!("READY tcp://{bound}");
     io::stdout().flush()?;
 
+    // One signal listener for the whole accept loop: a new listener on each loop pass costs a registration on every
+    // accept, and a signal that arrives between two passes is lost.
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
     loop {
         tokio::select! {
-            _ = shutdown_signal() => {
+            () = &mut shutdown => {
                 break;
             }
             accepted = listener.accept() => {
@@ -285,9 +290,12 @@ pub async fn serve_unix(
     println!("READY unix://{}", path.display());
     io::stdout().flush()?;
 
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
     loop {
         tokio::select! {
-            _ = shutdown_signal() => {
+            () = &mut shutdown => {
                 break;
             }
             accepted = listener.accept() => {
@@ -323,8 +331,9 @@ async fn handle_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::with_capacity(CONNECTION_BUFFER_BYTES, read_half);
+    // A connection runs its requests one after another (read a line, then write its answer), so one `BufReader` owns
+    // the whole stream and writes pass through it. `tokio::io::split` would add a lock to each read and each write.
+    let mut reader = BufReader::with_capacity(CONNECTION_BUFFER_BYTES, stream);
     let mut line = String::with_capacity(4096);
     let mut write_buf = Vec::with_capacity(4096);
     let mut consecutive_auth_failures: u8 = 0;
@@ -355,7 +364,7 @@ where
                 "FRAME_TOO_LARGE",
                 format!("request exceeds {MAX_LINE_BYTES} byte limit"),
             );
-            write_response(&mut write_half, &mut write_buf, &response).await?;
+            write_response(reader.get_mut(), &mut write_buf, &response).await?;
             break;
         }
 
@@ -379,7 +388,7 @@ where
                     "MALFORMED_JSON",
                     format!("invalid JSON request: {error}"),
                 );
-                write_response(&mut write_half, &mut write_buf, &response).await?;
+                write_response(reader.get_mut(), &mut write_buf, &response).await?;
                 break;
             }
         };
@@ -390,7 +399,7 @@ where
             .as_ref()
             .is_some_and(|err| err.code == "UNAUTHORIZED");
 
-        write_response(&mut write_half, &mut write_buf, &response).await?;
+        write_response(reader.get_mut(), &mut write_buf, &response).await?;
 
         if is_unauthorized {
             consecutive_auth_failures = consecutive_auth_failures.saturating_add(1);

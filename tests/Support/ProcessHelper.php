@@ -78,6 +78,18 @@ final class ProcessHelper
         ));
     }
 
+    /** Returns the process ID while the process runs, so a benchmark can read its CPU time. */
+    public function pid(): ?int
+    {
+        if (! is_resource($this->process)) {
+            return null;
+        }
+
+        $status = proc_get_status($this->process);
+
+        return $status['running'] ? (int) $status['pid'] : null;
+    }
+
     public function stop(): void
     {
         if (is_resource($this->process)) {
