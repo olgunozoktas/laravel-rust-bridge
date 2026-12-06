@@ -100,3 +100,34 @@ fn debug_output_redacts_the_token() {
     assert!(!rendered.contains("top-secret-token"), "{rendered}");
     assert!(rendered.contains("[REDACTED]"));
 }
+
+#[test]
+fn max_total_response_bytes_defaults_to_256_mib_and_is_read() {
+    let Ok(Command::Run(config)) = parse_args(Vec::new(), &no_env) else {
+        panic!("expected Run");
+    };
+    assert_eq!(config.max_total_response_bytes, 256 * 1024 * 1024);
+
+    let Ok(Command::Run(config)) =
+        parse_args(strings(&["--max-total-response-bytes", "65536"]), &no_env)
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(config.max_total_response_bytes, 65_536);
+}
+
+#[test]
+fn max_total_response_bytes_zero_bad_or_missing_is_refused() {
+    for raw in ["0", "-1", "lots"] {
+        assert_eq!(
+            parse_args(strings(&["--max-total-response-bytes", raw]), &no_env),
+            Err(format!(
+                "invalid --max-total-response-bytes value: {raw} (expected a byte count above 0)"
+            ))
+        );
+    }
+    assert_eq!(
+        parse_args(strings(&["--max-total-response-bytes"]), &no_env),
+        Err("--max-total-response-bytes requires a byte count".to_owned())
+    );
+}
