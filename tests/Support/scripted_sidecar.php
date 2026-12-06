@@ -9,6 +9,8 @@ declare(strict_types=1);
  * - "wrong_id": a reply with another request's id.
  * - "partial": half a reply with no newline, then the connection closes.
  * - "huge": one valid reply line of `payload.bytes` bytes.
+ * - "huge_open": `payload.bytes` bytes with no newline, then a wait of `payload.ms` milliseconds before the close.
+ * - "extra": a normal reply and `payload.lines` more lines of `payload.bytes` bytes in one write; no request asked for them.
  * - "rejected": the sidecar's own MALFORMED_JSON reply (empty id), then the connection closes.
  * - "rpc_error": an error reply with this request's id (`payload.code`, `payload.message`; both optional).
  * - "no_result": a success reply without a `result` object.
@@ -45,6 +47,12 @@ while (is_resource($client = @stream_socket_accept($server, 15.0))) {
             break;
         }
         if ($action === 'close') {
+            break;
+        }
+        if ($action === 'huge_open') {
+            fwrite($client, str_repeat('x', (int) ($req['payload']['bytes'] ?? 0)));
+            fflush($client);
+            usleep(1000 * (int) ($req['payload']['ms'] ?? 0));
             break;
         }
         if ($action === 'rpc_error') {
@@ -85,7 +93,11 @@ while (is_resource($client = @stream_socket_accept($server, 15.0))) {
         if ($action === 'huge') {
             $reply['result']['pad'] = str_repeat('x', (int) ($req['payload']['bytes'] ?? 0));
         }
-        fwrite($client, json_encode($reply, JSON_THROW_ON_ERROR)."\n");
+        $out = json_encode($reply, JSON_THROW_ON_ERROR)."\n";
+        if ($action === 'extra') {
+            $out .= str_repeat(str_repeat('j', (int) ($req['payload']['bytes'] ?? 10))."\n", (int) ($req['payload']['lines'] ?? 0));
+        }
+        @fwrite($client, $out);
         fflush($client);
     }
     fclose($client);

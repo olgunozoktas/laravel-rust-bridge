@@ -39,6 +39,11 @@ classDiagram
         +disconnect() void
     }
 
+    class SidecarPipelineInterface {
+        <<interface>>
+        +callMany(calls, idempotent) list~SidecarReply~
+    }
+
     class SidecarTransport
     class CircuitBreakerTransport
 
@@ -51,8 +56,9 @@ classDiagram
     BridgeContext --> NativeExtensionRegistry
     BridgeContext --> SidecarManager
     SidecarManager --> SidecarTransportInterface : builds & caches
-    SidecarTransportInterface <|.. SidecarTransport
-    SidecarTransportInterface <|.. CircuitBreakerTransport
+    SidecarTransportInterface <|-- SidecarPipelineInterface
+    SidecarPipelineInterface <|.. SidecarTransport
+    SidecarPipelineInterface <|.. CircuitBreakerTransport
     CircuitBreakerTransport --> SidecarTransportInterface : decorates
 ```
 

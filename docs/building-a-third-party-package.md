@@ -184,3 +184,27 @@ final class SearchServiceProvider extends ServiceProvider
 ```
 
 Applications can also configure or override named sidecars directly in `config/rust_bridge.php` under `'sidecars' => ['acme-search' => [...]]`.
+
+#### Many calls in one round trip (`callMany()`)
+
+`SidecarTransport` and `CircuitBreakerTransport` also implement `SidecarPipelineInterface`. `callMany()` writes many frames on one connection and reads the replies after them, so a batch of N calls costs about one round trip ([benchmarks §5](benchmarks.md#5-sidecar-pipelining-call-vs-callmany)):
+
+```php
+use Olgun\RustBridge\Contracts\SidecarPipelineInterface;
+use Olgun\RustBridge\Data\SidecarCall;
+
+if ($this->transport instanceof SidecarPipelineInterface) {
+    $replies = $this->transport->callMany(array_map(
+        fn (string $query): SidecarCall => new SidecarCall('acme-search', 'search', ['query' => $query]),
+        $queries,
+    ));
+
+    foreach ($replies as $reply) {
+        $hits[] = $reply->isOk() ? $reply->result() : [];   // result() throws the error of a failed call
+    }
+}
+```
+
+- You get one `SidecarReply` per call, in the same order. A failed call does not hide the results of the other calls.
+- `callMany()` throws only before it sends a frame: a payload that cannot be encoded, an open circuit breaker, or no connection.
+- After a timeout or a closed connection, each later call of the batch gets a failed reply: the sidecar may have run it. The batch is sent again only with `idempotent: true`, and only when a reused connection closed before the first reply.
