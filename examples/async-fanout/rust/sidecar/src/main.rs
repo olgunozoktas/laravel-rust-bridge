@@ -6,125 +6,107 @@ mod module;
 use std::env;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
 
 use laravel_rust_bridge_sidecar::{
-    AuthGuard, MAX_LINE_BYTES, ModuleRegistry, ServerConfig, serve_with_config,
+    COMMON_USAGE, CommonOptions, MAX_LINE_BYTES, ModuleRegistry, serve_with_config,
 };
-use module::AsyncFanoutModule;
+use module::{AsyncFanoutModule, DEFAULT_MAX_INFLIGHT_JOBS};
 use serde_json::json;
 
+/// Highest value of `--max-inflight-jobs` (about 3.5 GB of task memory at about 350 bytes for each job).
+const MAX_INFLIGHT_JOBS_LIMIT: usize = 10_000_000;
+
+/// The options of this binary. `common.auth_token` is redacted in `Debug`.
+#[derive(Debug, PartialEq, Eq)]
 struct CliConfig {
-    listen: String,
-    auth_token: Option<String>,
-    allow_unauthenticated_network: bool,
-    max_connections: usize,
-    idle_timeout_ms: u64,
+    common: CommonOptions,
+    max_inflight_jobs: usize,
 }
 
-impl CliConfig {
-    fn parse() -> Result<Self, String> {
-        let mut config = Self {
-            listen: "tcp://127.0.0.1:7879".to_owned(),
-            auth_token: None,
-            allow_unauthenticated_network: false,
-            max_connections: 256,
-            idle_timeout_ms: 60_000,
-        };
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Run(CliConfig),
+    Help,
+}
 
-        let mut args = env::args().skip(1);
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--listen" => {
-                    config.listen = args.next().ok_or_else(|| {
-                        "--listen requires a value (e.g. tcp://127.0.0.1:7879)".to_owned()
+/// Parses the arguments after the program name. `env` reads an environment variable.
+fn parse_args(
+    args: impl IntoIterator<Item = String>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Command, String> {
+    let mut config = CliConfig {
+        common: CommonOptions::new("tcp://127.0.0.1:7879", env),
+        max_inflight_jobs: DEFAULT_MAX_INFLIGHT_JOBS,
+    };
+    let mut args = args.into_iter();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(Command::Help),
+            "--max-inflight-jobs" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--max-inflight-jobs requires a job count".to_owned())?;
+                config.max_inflight_jobs = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|value| (1..=MAX_INFLIGHT_JOBS_LIMIT).contains(value))
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid --max-inflight-jobs value: {raw} (expected 1 to {MAX_INFLIGHT_JOBS_LIMIT})"
+                        )
                     })?;
+            }
+            other => {
+                if !config.common.accept(other, &mut args, env)? {
+                    return Err(format!("unknown argument: {other}"));
                 }
-                "--auth-token-env" => {
-                    let var = args
-                        .next()
-                        .ok_or_else(|| "--auth-token-env requires an env var name".to_owned())?;
-                    let token = env::var(&var).map_err(|_| {
-                        format!("environment variable `{var}` is not set for --auth-token-env")
-                    })?;
-                    if token.trim().is_empty() {
-                        return Err(format!("environment variable `{var}` cannot be empty"));
-                    }
-                    config.auth_token = Some(token);
-                }
-                "--allow-unauthenticated-network" => {
-                    config.allow_unauthenticated_network = true;
-                }
-                "--max-connections" => {
-                    let raw = args
-                        .next()
-                        .ok_or_else(|| "--max-connections requires an integer".to_owned())?;
-                    let parsed = raw
-                        .parse::<usize>()
-                        .map_err(|_| format!("invalid --max-connections value: {raw}"))?;
-                    if parsed == 0 {
-                        return Err("--max-connections must be >= 1".to_owned());
-                    }
-                    config.max_connections = parsed;
-                }
-                "--idle-timeout-ms" => {
-                    let raw = args
-                        .next()
-                        .ok_or_else(|| "--idle-timeout-ms requires milliseconds".to_owned())?;
-                    config.idle_timeout_ms = raw
-                        .parse::<u64>()
-                        .map_err(|_| format!("invalid --idle-timeout-ms value: {raw}"))?;
-                }
-                "--help" | "-h" => {
-                    println!(
-                        "Usage: laravel-rust-async-fanout-sidecar [OPTIONS]\n\
-                         Options:\n\
-                           --listen <tcp://127.0.0.1:7879 | unix:///path.sock>\n\
-                           --auth-token-env <ENV_VAR_NAME>\n\
-                           --allow-unauthenticated-network\n\
-                           --max-connections <256>\n\
-                           --idle-timeout-ms <60000>"
-                    );
-                    std::process::exit(0);
-                }
-                unknown => return Err(format!("unknown argument: {unknown}")),
             }
         }
-
-        Ok(config)
     }
+
+    Ok(Command::Run(config))
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let config = match CliConfig::parse() {
-        Ok(cfg) => cfg,
+fn main() -> ExitCode {
+    let config = match parse_args(env::args().skip(1), &|name| env::var(name).ok()) {
+        Ok(Command::Run(config)) => config,
+        Ok(Command::Help) => {
+            println!(
+                "Usage: laravel-rust-async-fanout-sidecar [OPTIONS]\nOptions:\n  \
+                 --listen <tcp://127.0.0.1:7879 | unix:///path.sock>\n  \
+                 --max-inflight-jobs <{DEFAULT_MAX_INFLIGHT_JOBS}>\n{COMMON_USAGE}"
+            );
+            return ExitCode::SUCCESS;
+        }
         Err(message) => {
             eprintln!("error: {message}");
             return ExitCode::from(2);
         }
     };
 
-    let auth = match config.auth_token {
-        Some(token) => AuthGuard::with_token(token),
-        None => AuthGuard::disabled(),
+    let options = &config.common;
+    let runtime = match options.build_runtime() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("sidecar error: cannot start the Tokio runtime: {error}");
+            return ExitCode::FAILURE;
+        }
     };
 
     let security_summary = json!({
-        "max_connections": config.max_connections,
+        "max_connections": options.max_connections,
         "max_frame_bytes": MAX_LINE_BYTES,
+        "worker_threads": options.worker_threads,
+        "max_inflight_jobs": config.max_inflight_jobs,
     });
+    let registry = Arc::new(
+        ModuleRegistry::new(options.auth_guard(), security_summary)
+            .register(AsyncFanoutModule::new(config.max_inflight_jobs)),
+    );
 
-    let registry =
-        Arc::new(ModuleRegistry::new(auth, security_summary).register(AsyncFanoutModule));
-    let server_config = ServerConfig {
-        listen: config.listen,
-        allow_unauthenticated_network: config.allow_unauthenticated_network,
-        max_connections: config.max_connections,
-        idle_timeout: Duration::from_millis(config.idle_timeout_ms.max(1_000)),
-    };
-
-    match serve_with_config(&server_config, registry).await {
+    match runtime.block_on(serve_with_config(&options.server_config(), registry)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("sidecar error: {error}");
@@ -132,3 +114,6 @@ async fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod cli_tests;

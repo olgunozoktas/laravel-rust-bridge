@@ -24,7 +24,7 @@ fn main() {
 }
 ```
 
-Match `ZEND_MODULE_API` between `PHP_CONFIG` used at compile time and the target PHP binary (`ext-php-rs 0.16.5` supports PHP `8.2` `20220829`, `8.3` `20230831`, `8.4` `20240924`, `8.5` `20250925`, and `8.6` `20260924`). Avoid PHP 8.3+ typed class constants in shared PHP adapters so packages support PHP `^8.2`.
+Match `ZEND_MODULE_API` between `PHP_CONFIG` used at compile time and the target PHP binary (`ext-php-rs 0.17.1` supports PHP `8.2` `20220829`, `8.3` `20230831`, `8.4` `20240924`, `8.5` `20250925`, and `8.6` `20260924`). Avoid PHP 8.3+ typed class constants in shared PHP adapters so packages support PHP `^8.2`.
 
 ## 2. Panic-Safe FFI & ABI Contract
 

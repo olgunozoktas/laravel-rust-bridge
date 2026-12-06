@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace Olgun\RustBridge\Sidecar;
 
+use InvalidArgumentException;
 use JsonException;
-use Olgun\RustBridge\Contracts\SidecarTransportInterface;
+use Olgun\RustBridge\Contracts\SidecarPipelineInterface;
+use Olgun\RustBridge\Data\SidecarCall;
+use Olgun\RustBridge\Data\SidecarReply;
 use Olgun\RustBridge\Exceptions\SidecarTransportException;
 
-final class SidecarTransport implements SidecarTransportInterface
+final class SidecarTransport implements SidecarPipelineInterface
 {
     /** Default cap on one response line (16 MiB), so a faulty or hostile peer cannot exhaust PHP memory. */
     public const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -72,27 +75,7 @@ final class SidecarTransport implements SidecarTransportInterface
     {
         // Sequential per-connection ID avoids a CSPRNG syscall on every hot RPC call.
         $requestId = 'r'.(++$this->sequence);
-
-        $envelope = [
-            'id' => $requestId,
-            'module' => $module,
-            'action' => $action,
-            'payload' => $payload === [] ? (object) [] : $payload,
-        ];
-
-        if ($this->authToken !== null && $this->authToken !== '') {
-            $envelope['auth_token'] = $this->authToken;
-        }
-
-        try {
-            $frame = json_encode($envelope, JSON_THROW_ON_ERROR)."\n";
-        } catch (JsonException $exception) {
-            // A payload that PHP cannot encode is the caller's fault, not a sidecar failure.
-            throw SidecarTransportException::invalidRequest(
-                $this->endpoint,
-                'Failed to encode request JSON: '.$exception->getMessage(),
-            );
-        }
+        $frame = $this->encodeFrame($requestId, $module, $action, $payload);
 
         $reusedConnection = $this->stream !== null;
         $rawLine = $this->exchange($frame, $module, $action);
@@ -116,6 +99,127 @@ final class SidecarTransport implements SidecarTransportInterface
             $this->disconnect();
         }
 
+        return $this->decodeReply($rawLine, $requestId, $module, $action);
+    }
+
+    /**
+     * Writes every call on one connection, then reads the replies in the same order (see SidecarPipelineInterface).
+     *
+     * @param  list<SidecarCall>  $calls
+     * @return list<SidecarReply>
+     *
+     * @throws SidecarTransportException
+     */
+    public function callMany(array $calls, bool $idempotent = false): array
+    {
+        $calls = array_values($calls);
+        if ($calls === []) {
+            return [];
+        }
+
+        // Encode every frame first: a payload that cannot be encoded stops the batch before any frame is sent.
+        $requestIds = [];
+        $frames = [];
+        foreach ($calls as $index => $call) {
+            if (! $call instanceof SidecarCall) {
+                throw new InvalidArgumentException(sprintf('callMany() item %d is not a %s.', $index, SidecarCall::class));
+            }
+
+            $requestIds[] = $requestId = 'r'.(++$this->sequence);
+            $frames[] = $this->encodeFrame($requestId, $call->module, $call->action, $call->payload);
+        }
+
+        $reusedConnection = $this->stream !== null;
+        $exchange = PipelinedExchange::run($this->connect(), $frames, $this->maxResponseBytes, $this->readTimeoutSeconds);
+
+        // Same rule as call(): repeat the batch only for idempotent calls, and only when a reused socket was already
+        // closed (no reply came back at all).
+        if ($exchange['lines'] === [] && $exchange['stop'] === 'closed' && $reusedConnection && $idempotent) {
+            $this->disconnect();
+            $exchange = PipelinedExchange::run($this->connect(), $frames, $this->maxResponseBytes, $this->readTimeoutSeconds);
+        }
+
+        $replies = [];
+        $unanswered = null;
+        foreach ($calls as $index => $call) {
+            if ($unanswered !== null) {
+                $replies[] = SidecarReply::failure($unanswered);
+
+                continue;
+            }
+
+            $line = $exchange['lines'][$index] ?? null;
+            if ($line === null) {
+                $replies[] = SidecarReply::failure(PipelinedExchange::stopFailure(
+                    $exchange['stop'],
+                    $this->endpoint,
+                    $this->readTimeoutSeconds,
+                    $this->maxResponseBytes,
+                    $call,
+                ));
+                $unanswered = PipelinedExchange::unansweredFailure($this->endpoint);
+
+                continue;
+            }
+
+            try {
+                $replies[] = SidecarReply::success($this->decodeReply($line, $requestIds[$index], $call->module, $call->action));
+            } catch (SidecarTransportException $exception) {
+                $replies[] = SidecarReply::failure($exception);
+
+                // decodeReply() closed the socket (a protocol error, or the sidecar's own request rejection): the later
+                // lines on it are not trustworthy, and the sidecar stops after a rejection.
+                if (! is_resource($this->stream)) {
+                    $unanswered = PipelinedExchange::unansweredFailure($this->endpoint);
+                }
+            }
+        }
+
+        if (! $exchange['clean'] || ! $this->persistent) {
+            $this->disconnect();
+        }
+
+        return $replies;
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     *
+     * @throws SidecarTransportException
+     */
+    private function encodeFrame(string $requestId, string $module, string $action, array $payload): string
+    {
+        $envelope = [
+            'id' => $requestId,
+            'module' => $module,
+            'action' => $action,
+            'payload' => $payload === [] ? (object) [] : $payload,
+        ];
+
+        if ($this->authToken !== null && $this->authToken !== '') {
+            $envelope['auth_token'] = $this->authToken;
+        }
+
+        try {
+            return json_encode($envelope, JSON_THROW_ON_ERROR)."\n";
+        } catch (JsonException $exception) {
+            // A payload that PHP cannot encode is the caller's fault, not a sidecar failure.
+            throw SidecarTransportException::invalidRequest(
+                $this->endpoint,
+                'Failed to encode request JSON: '.$exception->getMessage(),
+            );
+        }
+    }
+
+    /**
+     * Decodes one reply line and checks it against its request: the id, `ok`, and the `result` object.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws SidecarTransportException
+     */
+    private function decodeReply(string $rawLine, string $requestId, string $module, string $action): array
+    {
         try {
             $decoded = json_decode($rawLine, true, 512, JSON_THROW_ON_ERROR);
         } catch (JsonException $exception) {

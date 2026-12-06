@@ -138,3 +138,6 @@ pub(crate) fn render_all_parallel(
         .map(|slot| slot.expect("every variant slot is populated"))
         .collect())
 }
+
+#[cfg(test)]
+mod tests;

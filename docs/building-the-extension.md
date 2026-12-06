@@ -4,7 +4,7 @@ Composer installs only the pure PHP bridge core (`src/` and `config/rust_bridge.
 
 ## Prerequisites (Compiling from Source)
 
-- **PHP 8.2, 8.3, 8.4, 8.5, or 8.6** (NTS or ZTS headers matching the target PHP binary; `ext-php-rs 0.16.5` supports `ZEND_MODULE_API` `20220829` through `20260924`)
+- **PHP 8.2, 8.3, 8.4, 8.5, or 8.6** (NTS or ZTS headers matching the target PHP binary; `ext-php-rs 0.17.1` supports `ZEND_MODULE_API` `20220829` through `20260924`)
 - **Laravel 11, 12, or 13** (bridge package core supports `illuminate/support ^11.0|^12.0|^13.0`)
 - **Rust toolchain `>= 1.99`** (`stable` on Linux/macOS; `nightly` + `rust-lld` on Windows for `ext-php-rs` `abi_vectorcall`)
 - **libclang** (required only for `ext-php-rs` via `bindgen`: `libclang-dev` on Linux, Xcode CLT on macOS, LLVM `libclang.dll` on Windows; not needed for Tokio sidecars)
@@ -87,11 +87,13 @@ Run under systemd or Supervisor alongside your Laravel app:
   --connect-timeout-ms 10000
 ```
 
-You can also bind a Unix domain socket:
+You can also bind a Unix domain socket. When PHP and the sidecar run on the same host, prefer it: it halves the round trip of a small call (`23.0 µs` to `11.9 µs`, [benchmarks.md §4](benchmarks.md#4-sidecar-round-trip-tcp-loopback-vs-unix-domain-socket)), and its `0600` mode lets only the sidecar's user connect.
 
 ```bash
 ./target/release/laravel-rust-http-sidecar --listen unix:///run/laravel-rust-bridge/http-sidecar.sock
 ```
+
+The sidecar starts 2 Tokio worker threads. Set another count with `--worker-threads <N>` (1 to 1024), or with `TOKIO_WORKER_THREADS` in the sidecar's environment when the flag is not given. Run `--help` to see every option.
 
 Match `RUST_BRIDGE_SIDECAR_ENDPOINT` (or a named entry under `config/rust_bridge.php` `sidecars`) in your application environment.
 

@@ -4,6 +4,26 @@ All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Named sidecar connections honour `max_response_bytes`:** `SidecarEndpointConfig` has a new `maxResponseBytes` field (array key `max_response_bytes`, default 16 MiB), and `SidecarManager` passes it to `SidecarTransport`. Before, a named sidecar always used the 16 MiB default.
+- **Sidecar server (`rust/sidecar`):** the accept loop installs its `SIGINT`/`SIGTERM` listener once. Before, it made a new listener on each loop pass, so a signal that arrived between two passes could be lost.
+
+### Changed
+
+- **Sidecar server connections** read and write through one `BufReader` in place of `tokio::io::split`, which added a lock to each read and write. A connection runs its requests one after another, so it needs no split.
+- **`BridgeManager::module()`** reuses one immutable `BridgeContext` in place of a new one on each call.
+- **`ext-php-rs` 0.16.5 to 0.17.1** for the image-variants example extension. Its two breaking changes are for `#[php_class]` types; the extension exports only functions, so its code did not change. PHP 8.2 to 8.6 stays supported. `laravel-rust` stays at `=0.1.4`: its 0.2.0 release pins the pre-release `multer` 4.0.0-rc.1.
+- **Development packages:** `pestphp/pest` v4.7.8 to v5.3.7 and `phpunit/phpunit` 12.5.33 to 13.4.7. PHPUnit stays below 13.5: Pest 5.3.7 and `orchestra/testbench-core` 11.6.2 do not allow it yet. The `require-dev` constraints keep Pest 3/4 and PHPUnit 11/12 for PHP 8.2 and 8.3.
+
+### Added
+
+- **Pipelined sidecar calls (`SidecarPipelineInterface::callMany()`):** `SidecarTransport` and `CircuitBreakerTransport` write many request frames on one connection and read the replies after them, in one non-blocking `stream_select()` loop (`src/Sidecar/PipelinedExchange.php`), so large requests and replies cannot deadlock. Each call gets its own `SidecarReply` (`src/Data/SidecarReply.php`); `callMany()` throws only before it sends a frame. For 1000 `system.health` calls the time per call fell from `40.6 µs` to `10.6 µs` on TCP and from `19.0 µs` to `5.8 µs` on a Unix socket ([docs/benchmarks.md §5](docs/benchmarks.md#5-sidecar-pipelining-call-vs-callmany), `benchmarks/run_sidecar_pipeline_bench.php`). The protocol now states that a server answers the frames of one connection in order.
+- **`benchmarks/run_sidecar_rtt_bench.php`:** measures the sidecar round trip on TCP loopback and on a Unix socket. On macOS `arm64` the Unix socket cut the mean round trip by 48% (`23.0 µs` to `11.9 µs`) and the sidecar CPU per call by 31% ([docs/benchmarks.md §4](docs/benchmarks.md#4-sidecar-round-trip-tcp-loopback-vs-unix-domain-socket)).
+- **Docs:** when to use `unix://`, and `TOKIO_WORKER_THREADS` for fewer sidecar threads on a small host.
+
 ## [0.3.4] - 2026-12-03
 
 ### Security & Reliability

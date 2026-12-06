@@ -16,6 +16,9 @@ pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Default maximum requests accepted in a single batch.
 pub const DEFAULT_MAX_BATCH_SIZE: usize = 1024;
 
+/// Default maximum of response body bytes held at the same time by all batches of one bridge (256 MiB).
+pub const DEFAULT_MAX_TOTAL_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
 /// Security policy applied to every outgoing request dispatched by [`crate::LaravelHttpBridge`].
 #[derive(Debug, Clone)]
 pub struct OutboundHttpPolicy {
@@ -30,6 +33,9 @@ pub struct OutboundHttpPolicy {
     pub max_request_body_bytes: usize,
     /// Maximum response body size kept per request before rejecting with `response_too_large`.
     pub max_response_body_bytes: usize,
+    /// Maximum response body bytes held at the same time by all running batches of one bridge (all its clones and
+    /// all connections). A body that does not fit fails with `response_budget_exceeded`.
+    pub max_total_response_bytes: usize,
 }
 
 impl Default for OutboundHttpPolicy {
@@ -40,6 +46,7 @@ impl Default for OutboundHttpPolicy {
             max_batch_size: DEFAULT_MAX_BATCH_SIZE,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
             max_response_body_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
+            max_total_response_bytes: DEFAULT_MAX_TOTAL_RESPONSE_BYTES,
         }
     }
 }
@@ -210,6 +217,9 @@ fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     }
     None
 }
+
+#[cfg(test)]
+mod edge_tests;
 
 #[cfg(test)]
 mod tests {

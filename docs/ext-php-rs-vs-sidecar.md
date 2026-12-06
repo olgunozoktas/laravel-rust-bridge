@@ -133,7 +133,7 @@ sequenceDiagram
 | **Tokio / async crates** | Awkward (creating a runtime per PHP request is slow; global runtimes complicate `fork()`) | **Native fit** — one multi-threaded Tokio runtime stays warm permanently |
 | **Connection pooling across PHP requests** | Lost per worker or complex to share safely across PHP-FPM `fork()` | **Shared natively** across all PHP-FPM and Horizon workers |
 | **Crash blast radius** | Buggy unsafe C code or unguarded panic can crash the PHP worker (wrap every entry in `catch_unwind`) | Isolated — PHP receives `SidecarTransportException` (and `CircuitBreakerTransport` fails fast) |
-| **PHP version coupling** | Compile once per PHP minor (`ext-php-rs 0.16.5` supports PHP `8.2`–`8.6`) | **Zero PHP coupling** — upgrade PHP `8.2` → `8.4` → `8.5` without recompiling Rust |
+| **PHP version coupling** | Compile once per PHP minor (`ext-php-rs 0.17.1` supports PHP `8.2`–`8.6`) | **Zero PHP coupling** — upgrade PHP `8.2` → `8.4` → `8.5` without recompiling Rust |
 | **Automatic pure-PHP fallback** | Built in (`auto` / `native` / `php` + `NativeFallbackTriggered` event) | Optional (implement fallback in your PHP service or catch `SidecarTransportException`) |
 | **Deployment model** | Install `.so` + `phpenmod` + restart PHP-FPM & Horizon | Run binary under systemd / Supervisor / Kubernetes sidecar container |
 | **Bridge registration API** | `RustBridge::registerNativeModule(new NativeModuleDefinition(...))` | `RustBridge::registerSidecar(...)` + `RustBridge::registerSidecarModule(new SidecarModuleDefinition(...))` |
