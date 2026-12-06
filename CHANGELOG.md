@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **Sidecar server connections** read and write through one `BufReader` in place of `tokio::io::split`, which added a lock to each read and write. A connection runs its requests one after another, so it needs no split.
 - **`BridgeManager::module()`** reuses one immutable `BridgeContext` in place of a new one on each call.
+- **`ext-php-rs` 0.16.5 to 0.17.1** for the image-variants example extension. Its two breaking changes are for `#[php_class]` types; the extension exports only functions, so its code did not change. PHP 8.2 to 8.6 stays supported. `laravel-rust` stays at `=0.1.4`: its 0.2.0 release pins the pre-release `multer` 4.0.0-rc.1.
 - **Development packages:** `pestphp/pest` v4.7.8 to v5.3.7 and `phpunit/phpunit` 12.5.33 to 13.4.7. PHPUnit stays below 13.5: Pest 5.3.7 and `orchestra/testbench-core` 11.6.2 do not allow it yet. The `require-dev` constraints keep Pest 3/4 and PHPUnit 11/12 for PHP 8.2 and 8.3.
 
 ### Added

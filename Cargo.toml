@@ -22,7 +22,7 @@ repository = "https://github.com/olgunozoktas/laravel-rust-bridge"
 bridge-async-fanout = { path = "examples/async-fanout/rust/core" }
 bridge-image-variants = { path = "examples/image-variants/rust/core" }
 bridge-laravel-http = { path = "examples/laravel-http/rust/core" }
-ext-php-rs = "0.16.5"
+ext-php-rs = "0.17.1"
 fast_image_resize = "6.2.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 laravel-rust = { version = "=0.1.4", default-features = false }
