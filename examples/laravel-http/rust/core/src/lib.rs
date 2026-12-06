@@ -4,6 +4,7 @@
 //! as `laravel::http::client` and provides `laravel::Application::scope`, which installs the
 //! `rustls` ring provider and binds the task-local application context required by the client.
 
+mod budget;
 mod dns;
 mod policy;
 
@@ -19,10 +20,12 @@ use laravel::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crate::budget::ResponseHold;
+use crate::budget::{ByteBudget, Reservation};
 pub use crate::dns::{SafeDnsResolver, SsrfBlockedDnsError};
 pub use crate::policy::{
     DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_MAX_RESPONSE_BODY_BYTES,
-    OutboundHttpPolicy, is_blocked_ip,
+    DEFAULT_MAX_TOTAL_RESPONSE_BYTES, OutboundHttpPolicy, is_blocked_ip,
 };
 
 /// Default maximum concurrency when callers omit `max_concurrency`.
@@ -106,12 +109,13 @@ pub struct HttpBatchOutput {
 }
 
 /// Long-lived bridge instance holding a configured `laravel::Application`, pooled HTTP `Client`,
-/// and an immutable [`OutboundHttpPolicy`].
+/// and an immutable [`OutboundHttpPolicy`]. Clones share one response byte budget.
 #[derive(Clone, Debug)]
 pub struct LaravelHttpBridge {
     app: Application,
     policy: Arc<OutboundHttpPolicy>,
     default_timeout: Duration,
+    response_budget: Arc<ByteBudget>,
 }
 
 impl LaravelHttpBridge {
@@ -174,6 +178,7 @@ impl LaravelHttpBridge {
 
         Self {
             app,
+            response_budget: ByteBudget::new(policy.max_total_response_bytes),
             policy: Arc::new(policy),
             default_timeout: timeout,
         }
@@ -185,7 +190,16 @@ impl LaravelHttpBridge {
         &self.policy
     }
 
+    /// Response body bytes that running batches hold now, out of `policy().max_total_response_bytes`.
+    #[must_use]
+    pub fn response_bytes_in_use(&self) -> usize {
+        self.response_budget.used()
+    }
+
     /// Executes all requests concurrently up to `max_concurrency`, preserving input order.
+    ///
+    /// The bodies of one call stay in the shared response budget until the call returns. Use
+    /// [`Self::send_batch_held`] to keep them counted for longer.
     ///
     /// # Errors
     ///
@@ -198,6 +212,21 @@ impl LaravelHttpBridge {
         items: Vec<HttpBatchItem>,
         max_concurrency: Option<usize>,
     ) -> Result<HttpBatchOutput, HttpBridgeError> {
+        let (output, _hold) = self.send_batch_held(items, max_concurrency).await?;
+        Ok(output)
+    }
+
+    /// Like [`Self::send_batch`], and also returns the [`ResponseHold`] of the kept bodies: they stay in the shared
+    /// response budget until the hold is dropped.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::send_batch`].
+    pub async fn send_batch_held(
+        &self,
+        items: Vec<HttpBatchItem>,
+        max_concurrency: Option<usize>,
+    ) -> Result<(HttpBatchOutput, ResponseHold), HttpBridgeError> {
         if items.is_empty() {
             return Err(HttpBridgeError::EmptyBatch);
         }
@@ -246,35 +275,62 @@ impl LaravelHttpBridge {
         }
 
         let policy = Arc::clone(&self.policy);
+        let budget = Arc::clone(&self.response_budget);
         let default_timeout = self.default_timeout;
         let batch_started = Instant::now();
-        let responses = self
+        let (responses, reservations): (Vec<_>, Vec<Option<Reservation>>) = self
             .app
             .scope(async move || {
                 stream::iter(parsed_items)
                     .map(|(item, method)| {
-                        execute_single(item, method, Arc::clone(&policy), default_timeout)
+                        execute_single(
+                            item,
+                            method,
+                            Arc::clone(&policy),
+                            default_timeout,
+                            budget.reservation(),
+                        )
                     })
                     .buffered(concurrency)
                     .collect::<Vec<_>>()
                     .await
             })
-            .await;
+            .await
+            .into_iter()
+            .unzip();
 
-        Ok(HttpBatchOutput {
+        let output = HttpBatchOutput {
             responses,
             total_duration_ms: batch_started.elapsed().as_secs_f64() * 1000.0,
             crate_name: "laravel-rust (re-exporting laravel-rust-client)".to_owned(),
             crate_version: laravel::VERSION.to_owned(),
-        })
+        };
+        Ok((
+            output,
+            ResponseHold(reservations.into_iter().flatten().collect()),
+        ))
     }
 }
 
+/// Sends one request. The returned reservation holds the kept body's bytes; it is empty when the item failed.
 async fn execute_single(
     item: HttpBatchItem,
     method: Method,
     policy: Arc<OutboundHttpPolicy>,
     default_timeout: Duration,
+    mut reservation: Reservation,
+) -> (HttpBatchItemResponse, Option<Reservation>) {
+    let response = read_single(item, method, &policy, default_timeout, &mut reservation).await;
+    let keep = response.ok.then_some(reservation);
+    (response, keep)
+}
+
+async fn read_single(
+    item: HttpBatchItem,
+    method: Method,
+    policy: &OutboundHttpPolicy,
+    default_timeout: Duration,
+    reservation: &mut Reservation,
 ) -> HttpBatchItemResponse {
     let started = Instant::now();
     // In a streamed send the client's timeout limits each wait for a chunk; this deadline limits the whole request,
@@ -411,7 +467,48 @@ async fn execute_single(
                         duration_ms: started.elapsed().as_secs_f64() * 1000.0,
                     };
                 }
+                if !reservation.grow(chunk.len()) {
+                    return HttpBatchItemResponse {
+                        key: item.key,
+                        ok: false,
+                        status: Some(status),
+                        url: safe_response_url,
+                        headers: BTreeMap::new(),
+                        body: None,
+                        error_kind: Some("response_budget_exceeded".to_owned()),
+                        error_message: Some(format!(
+                            "running batches already hold the sidecar's limit of {} response bytes; the read stopped",
+                            policy.max_total_response_bytes
+                        )),
+                        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    };
+                }
                 body.extend_from_slice(&chunk);
+            }
+
+            // Valid UTF-8 reuses the read buffer; only other bytes make a lossy copy.
+            let raw_len = body.len();
+            let body = String::from_utf8(body)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+
+            // The reply makes two more copies of the body: the JSON value and the JSON text of the frame. Count them
+            // now, before they exist, so every copy has bytes in the budget behind it.
+            let reply_copies = body.len() + budget::json_text_len(&body);
+            if !reservation.grow(reply_copies.saturating_sub(raw_len)) {
+                return HttpBatchItemResponse {
+                    key: item.key,
+                    ok: false,
+                    status: Some(status),
+                    url: safe_response_url,
+                    headers: BTreeMap::new(),
+                    body: None,
+                    error_kind: Some("response_budget_exceeded".to_owned()),
+                    error_message: Some(format!(
+                        "the reply copies of this body do not fit in the sidecar's limit of {} response bytes; the body was dropped",
+                        policy.max_total_response_bytes
+                    )),
+                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                };
             }
 
             HttpBatchItemResponse {
@@ -420,7 +517,7 @@ async fn execute_single(
                 status: Some(status),
                 url: safe_response_url,
                 headers,
-                body: Some(String::from_utf8_lossy(&body).into_owned()),
+                body: Some(body),
                 error_kind: None,
                 error_message: None,
                 duration_ms: started.elapsed().as_secs_f64() * 1000.0,

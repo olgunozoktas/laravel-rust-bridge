@@ -63,6 +63,7 @@ final class SidecarManager
             readTimeoutSeconds: $config->readTimeoutSeconds,
             persistent: $config->persistent,
             authToken: $config->authToken,
+            maxResponseBytes: $config->maxResponseBytes,
         );
 
         $wrapped = $config->circuitBreakerEnabled

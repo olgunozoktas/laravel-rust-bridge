@@ -99,6 +99,39 @@ Command: `php benchmarks/run_all.php --iterations=30 --warmup=5 --effort=2 --pro
 
 ---
 
+## 4. Sidecar Round Trip: TCP Loopback vs Unix Domain Socket
+
+- **Workload:** `100,000` `system.health` calls through `SidecarTransport` on one persistent connection, after `2,000` warmup calls, against the async-fanout reference sidecar.
+- **Command:** `php benchmarks/run_sidecar_rtt_bench.php --iterations=100000` (add `--json-out=<path>` for JSON). Measured 2026-12-05T23:16Z (third of three runs; the other two gave TCP `21.9`/`23.6 µs` and Unix `12.4`/`15.8 µs` mean) on macOS `arm64` (14 cores), PHP `8.4.24`, Rust `1.99.1` `--release`.
+
+| Transport | Mean (µs) | Median (µs) | p95 (µs) | Sidecar CPU per call (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| `tcp://127.0.0.1` | `22.957` | `20.500` | `36.042` | `10.100` |
+| **`unix://` socket** | **`11.868`** | **`10.083`** | **`19.875`** | **`7.000`** |
+
+- **Use `unix://` when PHP and the sidecar run on the same host:** the mean round trip falls by `48%` and the sidecar CPU per call by `31%`. The socket is created with mode `0600`, so only the owner of the sidecar process can connect to it.
+- **Two Tokio worker threads by default:** each sidecar starts 2 worker threads (`--worker-threads`, or `TOKIO_WORKER_THREADS` when the flag is not given). On a 14-core machine (2026-12-06) one worker per core gave 15 idle threads; 2 workers give 3. Idle RSS fell from `2.66 MB` to `2.08 MB` (async-fanout) and from `8.42 MB` to `7.79 MB` (http). With 100,000 fan-out jobs the sidecar used `127`–`175 ms` CPU with 2 workers and `706`–`736 ms` with 14 workers, at the same wall time (`1074`–`1101 ms` and `1079`–`1084 ms`; two alternating runs of `benchmarks/run_concurrency_bench.php`). The HTTP batches had the same wall time with both counts. Raise `--worker-threads` only when one sidecar does CPU-heavy work for many parallel PHP workers.
+
+---
+
+## 5. Sidecar Pipelining: `call()` vs `callMany()`
+
+- **Workload:** `system.health` calls on one persistent connection against the async-fanout reference sidecar. Each round sends the batch as single `call()`s, then as one `callMany()` batch. The table gives the median time per call over the rounds.
+- **Command:** `php benchmarks/run_sidecar_pipeline_bench.php --batch=1000 --rounds=20` (add `--json-out=<path>` for JSON). Measured 2026-12-06 at 03:13 and 03:14 +02:00 on macOS `arm64` (14 cores), PHP `8.4.24`, Rust `1.99.1` `--release`. The host was under memory pressure (16 GB of swap in use), so the single-call times are higher than in §4. The ranges are two runs (20 and 30 rounds).
+
+| Batch | Transport | `call()` (µs per call) | `callMany()` (µs per call) | Speedup |
+| ---: | --- | ---: | ---: | ---: |
+| `10` | `tcp://127.0.0.1` | `65.7` | `18.8` | `3.50x` |
+| `10` | `unix://` socket | `28.0` | `11.7` | `2.39x` |
+| `100` | `tcp://127.0.0.1` | `49.1` | `10.5` | `4.66x` |
+| `100` | `unix://` socket | `23.3` | `6.6` | `3.53x` |
+| `1000` | `tcp://127.0.0.1` | `40.6`–`66.7` | `10.6`–`11.9` | `3.84x`–`5.58x` |
+| `1000` | `unix://` socket | `19.0`–`35.6` | `5.8`–`8.2` | `3.31x`–`4.37x` |
+
+- **Use `callMany()` when one request makes many independent sidecar calls:** the batch pays about one round trip, so the time per call falls to the sidecar's own work per frame. The sidecar still runs the frames of one connection one after another.
+
+---
+
 ## Measurements Not Collected
 
 - **Linux x86_64 / arm64 PHP 8.4 production numbers:** All measurements above ran on macOS `arm64`. The same benchmark commands run unchanged on Linux.

@@ -39,6 +39,11 @@ classDiagram
         +disconnect() void
     }
 
+    class SidecarPipelineInterface {
+        <<interface>>
+        +callMany(calls, idempotent) list~SidecarReply~
+    }
+
     class SidecarTransport
     class CircuitBreakerTransport
 
@@ -51,8 +56,9 @@ classDiagram
     BridgeContext --> NativeExtensionRegistry
     BridgeContext --> SidecarManager
     SidecarManager --> SidecarTransportInterface : builds & caches
-    SidecarTransportInterface <|.. SidecarTransport
-    SidecarTransportInterface <|.. CircuitBreakerTransport
+    SidecarTransportInterface <|-- SidecarPipelineInterface
+    SidecarPipelineInterface <|.. SidecarTransport
+    SidecarPipelineInterface <|.. CircuitBreakerTransport
     CircuitBreakerTransport --> SidecarTransportInterface : decorates
 ```
 
@@ -98,6 +104,7 @@ Every abstraction exists to solve a concrete integration need across multiple Ru
   - Scheme allowlist (`http` and `https` only; blocks `file://`, `gopher://`, `ftp://`, etc.).
   - Header CR/LF/NUL injection rejection.
   - Batch size cap (`1,024`), request body cap (`4 MiB`), and response body cap (`8 MiB` default, `--max-response-bytes`).
+  - Process-wide response byte budget (`256 MiB` default, `--max-total-response-bytes`): all running batches on all connections share it. A body that does not fit fails with `response_budget_exceeded`, and the read stops. Kept bodies stay in the budget until the sidecar has written the reply frame (the module returns a `ReplyHold` that the connection drops after the write); a failed item gives its bytes back at once. Each kept body also reserves its reply copies before they exist: the JSON value (the body's length) and the JSON text of the frame (its exact escaped length, where a control byte becomes 6 bytes). A body whose copies do not fit is dropped with `response_budget_exceeded`. So a kept plain-text body counts about 3 times its size. Measured 2026-12-06 (8 connections, each one batch of 32 × 4 MiB bodies, default budget, 3 runs): peak RSS `2278`–`2467 MB` before the budget, `564`–`651 MB` after.
   - Automatic URL credential redaction (`user:pass@` stripped before returning URLs in responses or errors).
 - **Production SSRF & DNS-rebinding protection (`--block-private-networks`, `--allowed-hosts`):**
   - Installs `SafeDnsResolver` (`examples/laravel-http/rust/core/src/dns.rs`, implementing `reqwest::dns::Resolve`) directly on `laravel-rust-client`'s HTTP connector. Every hostname resolves **once** and every returned IP is verified against `is_blocked_ip()` (IPv4/IPv6 loopback, RFC1918 private networks, link-local / cloud metadata `169.254.0.0/16`, CGNAT `100.64.0.0/10`, ULA `fc00::/7`, and IPv4-mapped private IPv6 `::ffff:127.0.0.1`) before TCP connect — eliminating DNS-rebinding TOCTOU and avoiding duplicate DNS lookups.
@@ -107,11 +114,13 @@ Every abstraction exists to solve a concrete integration need across multiple Ru
 ### Sidecar Authentication, Network Bind & DoS Hardening
 
 - **Constant-time shared-secret auth (`rust/sidecar/src/auth.rs`):** Pass `--auth-token-env RUST_BRIDGE_SIDECAR_TOKEN` to the sidecar (keeping secrets out of process argument lists) and set `RUST_BRIDGE_SIDECAR_TOKEN` in Laravel. Tokens are compared with a `std::hint::black_box` constant-time XOR loop.
+- **Token check before the payload is parsed:** the server reads only the frame envelope (`id`, `module`, `action`, `auth_token`) and keeps the payload as raw JSON text (`serde_json::value::RawValue`). A frame with a wrong token gets `UNAUTHORIZED` and never becomes a JSON tree. Measured 2026-12-06: six 4 MB frames with a wrong token raised the sidecar's peak RSS to `710 MB` before this check and to `18.5 MB` after it.
 - **Per-connection auth failure cutoff:** Closes a client connection after `3` consecutive `UNAUTHORIZED` responses to deter token brute-force over persistent sockets.
 - **Fail-closed non-loopback TCP bind guard:** Refuses to bind non-loopback TCP interfaces (such as `0.0.0.0:7878`) without `--auth-token-env` unless `--allow-unauthenticated-network` is explicitly passed.
 - **Secret redaction in debug output:** Custom `fmt::Debug` on Rust `AuthGuard` and `Config`, plus `__debugInfo()` on PHP `SidecarTransport`, replace raw tokens with `[REDACTED]` so logs, `dd()`, and error trackers never expose secrets.
 - **Bounded frame allocation:** Incoming NDJSON lines use `AsyncReadExt::take(MAX_LINE_BYTES + 1)` so a client cannot force unbounded heap allocation by omitting `\n`.
-- **Connection semaphore & idle timeout:** `--max-connections` (default `256`) bounds simultaneous clients via `tokio::sync::Semaphore`; `--idle-timeout-ms` (default `60000`) closes idle sockets.
+- **Process-wide fanout job budget:** `--max-inflight-jobs` (default `500000`) on the async-fanout sidecar bounds the simulated jobs that run at the same time over all connections (one `tokio::sync::Semaphore`). A call that does not fit now fails at once with `BUSY`; a call larger than the whole budget fails with `INVALID_INPUT`. Measured 2026-12-06 (8 connections, each 250,000 jobs of 3 s, `--worker-threads 1`, 2 runs): peak RSS `776` / `773 MB` before (8 calls ran), `193` / `190 MB` after (2 ran, 6 got `BUSY`).
+- **Connection semaphore & idle timeout:** `--max-connections` (default `256`) bounds simultaneous clients via `tokio::sync::Semaphore`; `--idle-timeout-ms` (default `60000`) closes idle sockets; `--worker-threads` (default `2`) sets the Tokio worker count.
 - **Atomic `0600` Unix socket creation:** Sets `umask(0o177)` around `UnixListener::bind()` (closing the `bind` → `chmod` race window), enforces `0600` permissions, and unlinks the owned socket cleanly on graceful shutdown.
 - **Idempotent-only transport retry (`SidecarTransport`):** Automatic reconnect-and-retry after a reused persistent socket closes mid-flight is disabled by default (`$idempotent = false`) so write RPCs cannot execute twice if the sidecar completed the first request before disconnecting. Only explicitly marked idempotent calls (`system.health`, `GET`/`HEAD`/`OPTIONS`-only HTTP batches, pure simulated waits) retry automatically.
 

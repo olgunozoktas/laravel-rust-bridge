@@ -1,6 +1,6 @@
 # Example Extension: `image-variants` (Native `ext-php-rs` + PHP GD Fallback)
 
-This standalone example demonstrates how an independent **in-process native Rust PHP extension** (`laravel_rust_image_variants`, supporting PHP `8.2–8.6` via `ext-php-rs 0.16.5`) integrates with `olgunozoktas/laravel-rust-bridge` through `RustBridge::registerNativeModule()`.
+This standalone example demonstrates how an independent **in-process native Rust PHP extension** (`laravel_rust_image_variants`, supporting PHP `8.2–8.6` via `ext-php-rs 0.17.1`) integrates with `olgunozoktas/laravel-rust-bridge` through `RustBridge::registerNativeModule()`.
 
 ```mermaid
 flowchart LR

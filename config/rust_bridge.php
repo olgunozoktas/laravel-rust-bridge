@@ -34,6 +34,9 @@ return [
     | Security: set RUST_BRIDGE_SIDECAR_TOKEN in both Laravel and the sidecar
     | (--auth-token-env RUST_BRIDGE_SIDECAR_TOKEN) in production environments.
     |
+    | Speed: on one host, a unix:///path.sock endpoint halves the round trip of
+    | a small call compared with tcp://127.0.0.1 (docs/benchmarks.md section 4).
+    |
     */
     'sidecar' => [
         'endpoint' => env('RUST_BRIDGE_SIDECAR_ENDPOINT', 'tcp://127.0.0.1:7878'),
@@ -64,6 +67,7 @@ return [
     |     'laravel-http' => [
     |         'endpoint' => env('LARAVEL_RUST_HTTP_SIDECAR', 'unix:///run/laravel-rust-http.sock'),
     |         'auth_token' => env('LARAVEL_RUST_HTTP_TOKEN'),
+    |         'max_response_bytes' => 16 * 1024 * 1024,
     |         'circuit_breaker' => ['enabled' => true, 'failure_threshold' => 5, 'cooldown_seconds' => 10.0],
     |     ],
     | ],
