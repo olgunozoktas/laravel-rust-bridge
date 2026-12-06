@@ -5,13 +5,14 @@ use serde_json::{Value, json};
 use super::*;
 
 async fn call(action: &str, payload: Value) -> Result<Value, RpcError> {
-    AsyncFanoutModule.handle(action, payload).await
+    AsyncFanoutModule::default().handle(action, payload).await
 }
 
 #[test]
 fn advertises_its_name_and_one_action() {
-    assert_eq!(AsyncFanoutModule.name(), "async-fanout");
-    assert_eq!(AsyncFanoutModule.actions(), &["run_simulated_jobs"]);
+    let module = AsyncFanoutModule::default();
+    assert_eq!(module.name(), "async-fanout");
+    assert_eq!(module.actions(), &["run_simulated_jobs"]);
 }
 
 #[tokio::test]
