@@ -39,3 +39,5 @@ url = "2"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+# Remove the symbol table from release binaries: smaller files, same code. Panic messages keep their file and line.
+strip = "symbols"
