@@ -118,7 +118,7 @@ impl ImageLimits {
 
     /// Builds an `image::Limits` instance matching these bounds for the underlying codec.
     #[must_use]
-    pub(crate) fn to_codec_limits(&self) -> image::Limits {
+    pub(crate) fn to_codec_limits(self) -> image::Limits {
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(self.max_source_width);
         limits.max_image_height = Some(self.max_source_height);
