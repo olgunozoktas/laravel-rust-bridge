@@ -154,3 +154,33 @@ fn hardening_socket_file_guard_removes_the_file() {
     assert!(!path.exists());
     drop(listener);
 }
+
+#[tokio::test]
+async fn hardening_a_wrong_token_is_refused_on_the_envelope_before_the_payload_is_parsed() {
+    // 200 levels of nesting exceed serde_json's recursion limit for a `Value`: a server that parsed the payload
+    // before the token check would answer MALFORMED_JSON and close the connection.
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let frame = format!(
+        "{{\"id\":\"d\",\"module\":\"system\",\"action\":\"health\",\"auth_token\":\"wrong\",\"payload\":{deep}}}\n"
+    );
+    let health =
+        "{\"id\":\"h\",\"module\":\"system\",\"action\":\"health\",\"auth_token\":\"s3cret\"}\n";
+
+    let lines = exchange(
+        AuthGuard::with_token("s3cret".to_owned()),
+        &format!("{frame}{health}"),
+    )
+    .await;
+
+    assert_eq!(lines.len(), 2, "got {lines:?}");
+    assert!(
+        lines[0].contains("\"id\":\"d\"") && lines[0].contains("UNAUTHORIZED"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("\"id\":\"h\"") && lines[1].contains("\"ok\":true"),
+        "{}",
+        lines[1]
+    );
+}

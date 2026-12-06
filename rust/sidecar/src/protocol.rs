@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::auth::AuthGuard;
@@ -22,6 +23,21 @@ pub struct RpcRequest {
     pub auth_token: Option<String>,
     #[serde(default)]
     pub payload: Value,
+}
+
+/// The envelope of a frame: every field of [`RpcRequest`], with the payload kept as unparsed JSON text.
+///
+/// The server reads this first, so a frame with a wrong token builds no JSON tree from its payload. `RawValue`
+/// checks the payload's JSON syntax without allocating a value for each element.
+#[derive(Deserialize)]
+struct RequestEnvelope<'a> {
+    id: String,
+    module: String,
+    action: String,
+    #[serde(default)]
+    auth_token: Option<String>,
+    #[serde(default, borrow)]
+    payload: Option<&'a RawValue>,
 }
 
 /// Outgoing NDJSON response frame returned to PHP.
@@ -98,11 +114,47 @@ impl ModuleRegistry {
 
     /// Authenticates and dispatches a decoded RPC request to the matching registered module.
     pub async fn dispatch(&self, request: RpcRequest) -> RpcResponse {
-        let id = request.id;
-
         if !self.auth.verify(request.auth_token.as_deref()) {
-            return RpcResponse::err(id, "UNAUTHORIZED", "missing or invalid sidecar auth token");
+            return unauthorized(request.id);
         }
+
+        self.route(request).await
+    }
+
+    /// Decodes one NDJSON frame, checks its token, and dispatches it.
+    ///
+    /// The token check runs on the envelope, before the payload becomes a `serde_json::Value`: a peer without the
+    /// token cannot make the sidecar build a large JSON tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns the JSON error when the frame is not a valid request envelope.
+    pub async fn dispatch_frame(&self, frame: &str) -> Result<RpcResponse, serde_json::Error> {
+        let envelope: RequestEnvelope<'_> = serde_json::from_str(frame)?;
+
+        if !self.auth.verify(envelope.auth_token.as_deref()) {
+            return Ok(unauthorized(envelope.id));
+        }
+
+        let payload = match envelope.payload {
+            Some(raw) => serde_json::from_str(raw.get())?,
+            None => Value::Null,
+        };
+
+        Ok(self
+            .route(RpcRequest {
+                id: envelope.id,
+                module: envelope.module,
+                action: envelope.action,
+                auth_token: envelope.auth_token,
+                payload,
+            })
+            .await)
+    }
+
+    /// Runs an authenticated request: the built-in health action, or the registered module.
+    async fn route(&self, request: RpcRequest) -> RpcResponse {
+        let id = request.id;
 
         if request.module == "system" && request.action == "health" {
             let module_names: Vec<&str> = self.modules.keys().copied().collect();
@@ -144,5 +196,11 @@ impl ModuleRegistry {
     }
 }
 
+fn unauthorized(id: String) -> RpcResponse {
+    RpcResponse::err(id, "UNAUTHORIZED", "missing or invalid sidecar auth token")
+}
+
+#[cfg(test)]
+mod frame_tests;
 #[cfg(test)]
 mod tests;
