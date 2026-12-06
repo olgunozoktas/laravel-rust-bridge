@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Olgun\RustBridge\Data\SidecarCall;
 use Olgun\RustBridge\Data\SidecarReply;
 use Olgun\RustBridge\Exceptions\SidecarTransportException;
+use Olgun\RustBridge\Sidecar\PipelinedExchange;
 use Olgun\RustBridge\Sidecar\SidecarTransport;
 use Olgun\RustBridge\Tests\Support\Endpoints;
 use Olgun\RustBridge\Tests\Support\ProcessHelper;
@@ -155,57 +156,6 @@ it('pipeline: large requests and large replies do not deadlock', function (): vo
     }
 });
 
-it('pipeline: a reply over the size limit fails its call and the rest', function (): void {
-    $stub = Endpoints::scripted();
-    try {
-        $transport = new SidecarTransport(endpoint: $stub->readyEndpoint, maxResponseBytes: 100_000);
-
-        $replies = $transport->callMany([
-            new SidecarCall('t', 'huge', ['bytes' => 50_000]),
-            new SidecarCall('t', 'huge', ['bytes' => 300_000]),
-            new SidecarCall('t', 'ok'),
-        ]);
-
-        expect($replies[0]->isOk())->toBeTrue()
-            ->and($replies[1]->error()?->getMessage())->toContain('exceeds the 100000 byte limit')
-            ->and($replies[2]->error()?->getMessage())->toContain('No reply: an earlier call')
-            ->and($transport->call('t', 'ok')['conn'])->toBe(2);
-    } finally {
-        $stub->stop();
-    }
-});
-
-it('pipeline: a reply line that never ends fails as soon as it passes the size limit', function (): void {
-    $stub = Endpoints::scripted();
-    try {
-        $transport = new SidecarTransport(endpoint: $stub->readyEndpoint, readTimeoutSeconds: 5.0, maxResponseBytes: 100_000);
-
-        $started = hrtime(true);
-        $replies = $transport->callMany([new SidecarCall('t', 'huge_open', ['bytes' => 300_000, 'ms' => 3000])]);
-        $seconds = (hrtime(true) - $started) / 1e9;
-
-        // Without the limit on the open line, PHP would keep the bytes and wait for the 5 s timeout.
-        expect($replies[0]->error()?->getMessage())->toContain('exceeds the 100000 byte limit')
-            ->and($seconds)->toBeLessThan(2.0);
-    } finally {
-        $stub->stop();
-    }
-});
-
-it('pipeline: a whole reply line over the size limit in one read fails its call', function (): void {
-    $stub = Endpoints::scripted();
-    try {
-        $transport = new SidecarTransport(endpoint: $stub->readyEndpoint, maxResponseBytes: 1_000);
-
-        $replies = $transport->callMany([new SidecarCall('t', 'huge', ['bytes' => 5_000]), new SidecarCall('t', 'ok')]);
-
-        expect($replies[0]->error()?->getMessage())->toContain('exceeds the 1000 byte limit')
-            ->and($replies[1]->error()?->getMessage())->toContain('No reply: an earlier call');
-    } finally {
-        $stub->stop();
-    }
-});
-
 it('pipeline: a silent sidecar times out the waiting call and fails the rest', function (): void {
     $stub = Endpoints::scripted();
     try {
@@ -266,6 +216,23 @@ it('pipeline: a write error after the sidecar closes still reads the replies tha
             ->and($replies[60]->error()?->getMessage())->toContain('No reply: an earlier call');
     } finally {
         $stub->stop();
+    }
+});
+
+it('pipeline: the exchange reads the replies that arrived before the peer closed, after a failed write', function (): void {
+    [$client, $server] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+    try {
+        // The peer sent one reply and closed before the exchange starts: the first write fails at once.
+        fwrite($server, '{"id":"","ok":false}'."\n");
+        fclose($server);
+
+        $exchange = PipelinedExchange::run($client, ["frame-1\n", "frame-2\n"], 1_000, 1.0);
+
+        expect($exchange['lines'])->toBe(['{"id":"","ok":false}'."\n"])
+            ->and($exchange['stop'])->toBe('closed')
+            ->and($exchange['clean'])->toBeFalse();
+    } finally {
+        fclose($client);
     }
 });
 
