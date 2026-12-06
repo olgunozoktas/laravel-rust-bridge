@@ -18,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- **Pipelined sidecar calls (`SidecarPipelineInterface::callMany()`):** `SidecarTransport` and `CircuitBreakerTransport` write many request frames on one connection and read the replies after them, in one non-blocking `stream_select()` loop (`src/Sidecar/PipelinedExchange.php`), so large requests and replies cannot deadlock. Each call gets its own `SidecarReply` (`src/Data/SidecarReply.php`); `callMany()` throws only before it sends a frame. For 1000 `system.health` calls the time per call fell from `40.6 µs` to `10.6 µs` on TCP and from `19.0 µs` to `5.8 µs` on a Unix socket ([docs/benchmarks.md §5](docs/benchmarks.md#5-sidecar-pipelining-call-vs-callmany), `benchmarks/run_sidecar_pipeline_bench.php`). The protocol now states that a server answers the frames of one connection in order.
 - **`benchmarks/run_sidecar_rtt_bench.php`:** measures the sidecar round trip on TCP loopback and on a Unix socket. On macOS `arm64` the Unix socket cut the mean round trip by 48% (`23.0 µs` to `11.9 µs`) and the sidecar CPU per call by 31% ([docs/benchmarks.md §4](docs/benchmarks.md#4-sidecar-round-trip-tcp-loopback-vs-unix-domain-socket)).
 - **Docs:** when to use `unix://`, and `TOKIO_WORKER_THREADS` for fewer sidecar threads on a small host.
 

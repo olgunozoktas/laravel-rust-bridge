@@ -11,6 +11,7 @@ Any standalone daemon (written in Rust or any other language) that implements th
   - TCP loopback: `tcp://127.0.0.1:<port>` (set `TCP_NODELAY`; refuse non-loopback binds unless authentication is enabled).
 - **Framing:** UTF-8 JSON objects terminated by a single `\n` byte (LF). Maximum frame size: `4 MiB` (`4,194,304` bytes).
 - **Persistent connections:** A single TCP or Unix connection handles multiple sequential request/response frames until the client disconnects or the server's idle timeout expires.
+- **Pipelining:** A client may write several request frames before it reads a response. The server must answer the frames of one connection in the order it received them, with exactly one response frame per request frame. PHP's `SidecarTransport::callMany()` depends on this order. After it sends a `MALFORMED_JSON` or `FRAME_TOO_LARGE` error, the server closes the connection, so the later frames of that connection get no response.
 - **Startup readiness line (optional for process supervisors/tests):** Print `READY <endpoint>\n` to stdout and flush once the listener is bound.
 
 ---
