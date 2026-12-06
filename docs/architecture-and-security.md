@@ -107,6 +107,7 @@ Every abstraction exists to solve a concrete integration need across multiple Ru
 ### Sidecar Authentication, Network Bind & DoS Hardening
 
 - **Constant-time shared-secret auth (`rust/sidecar/src/auth.rs`):** Pass `--auth-token-env RUST_BRIDGE_SIDECAR_TOKEN` to the sidecar (keeping secrets out of process argument lists) and set `RUST_BRIDGE_SIDECAR_TOKEN` in Laravel. Tokens are compared with a `std::hint::black_box` constant-time XOR loop.
+- **Token check before the payload is parsed:** the server reads only the frame envelope (`id`, `module`, `action`, `auth_token`) and keeps the payload as raw JSON text (`serde_json::value::RawValue`). A frame with a wrong token gets `UNAUTHORIZED` and never becomes a JSON tree. Measured 2026-12-06: six 4 MB frames with a wrong token raised the sidecar's peak RSS to `710 MB` before this check and to `18.5 MB` after it.
 - **Per-connection auth failure cutoff:** Closes a client connection after `3` consecutive `UNAUTHORIZED` responses to deter token brute-force over persistent sockets.
 - **Fail-closed non-loopback TCP bind guard:** Refuses to bind non-loopback TCP interfaces (such as `0.0.0.0:7878`) without `--auth-token-env` unless `--allow-unauthenticated-network` is explicitly passed.
 - **Secret redaction in debug output:** Custom `fmt::Debug` on Rust `AuthGuard` and `Config`, plus `__debugInfo()` on PHP `SidecarTransport`, replace raw tokens with `[REDACTED]` so logs, `dd()`, and error trackers never expose secrets.

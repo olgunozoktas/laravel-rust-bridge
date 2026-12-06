@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use super::MAX_LINE_BYTES;
-use crate::protocol::{ModuleRegistry, RpcRequest, RpcResponse};
+use crate::protocol::{ModuleRegistry, RpcResponse};
 
 /// Initial read/write buffer capacity per persistent client connection (64 KiB).
 const CONNECTION_BUFFER_BYTES: usize = 64 * 1024;
@@ -78,8 +78,8 @@ where
         }
         consecutive_blank_lines = 0;
 
-        let request = match serde_json::from_str::<RpcRequest>(trimmed) {
-            Ok(request) => request,
+        let response = match registry.dispatch_frame(trimmed).await {
+            Ok(response) => response,
             Err(error) => {
                 // A peer that does not speak NDJSON RPC (for example an HTTP request sent to this port) gets one
                 // error and then the connection ends, so no later line of its input runs as an RPC frame.
@@ -92,7 +92,6 @@ where
                 break;
             }
         };
-        let response = registry.dispatch(request).await;
 
         let is_unauthorized = response
             .error
