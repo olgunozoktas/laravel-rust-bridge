@@ -486,16 +486,38 @@ async fn read_single(
                 body.extend_from_slice(&chunk);
             }
 
+            // Valid UTF-8 reuses the read buffer; only other bytes make a lossy copy.
+            let raw_len = body.len();
+            let body = String::from_utf8(body)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+
+            // The reply makes two more copies of the body: the JSON value and the JSON text of the frame. Count them
+            // now, before they exist, so every copy has bytes in the budget behind it.
+            let reply_copies = body.len() + budget::json_text_len(&body);
+            if !reservation.grow(reply_copies.saturating_sub(raw_len)) {
+                return HttpBatchItemResponse {
+                    key: item.key,
+                    ok: false,
+                    status: Some(status),
+                    url: safe_response_url,
+                    headers: BTreeMap::new(),
+                    body: None,
+                    error_kind: Some("response_budget_exceeded".to_owned()),
+                    error_message: Some(format!(
+                        "the reply copies of this body do not fit in the sidecar's limit of {} response bytes; the body was dropped",
+                        policy.max_total_response_bytes
+                    )),
+                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+
             HttpBatchItemResponse {
                 key: item.key,
                 ok: true,
                 status: Some(status),
                 url: safe_response_url,
                 headers,
-                // Valid UTF-8 reuses the read buffer; only other bytes make a lossy copy.
-                body: Some(String::from_utf8(body).unwrap_or_else(|error| {
-                    String::from_utf8_lossy(error.as_bytes()).into_owned()
-                })),
+                body: Some(body),
                 error_kind: None,
                 error_message: None,
                 duration_ms: started.elapsed().as_secs_f64() * 1000.0,

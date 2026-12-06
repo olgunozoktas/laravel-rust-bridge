@@ -41,7 +41,8 @@ async fn send_batch_returns_a_hold_that_keeps_the_bodies_in_the_budget() {
     assert_eq!(value["responses"][0]["ok"], true);
     assert_eq!(value["responses"][1]["ok"], true);
     assert!(hold.is_some());
-    assert_eq!(bridge.response_bytes_in_use(), 2 * BODY);
+    // Each body counts with its JSON value copy and its JSON text (the body and 2 quotes).
+    assert_eq!(bridge.response_bytes_in_use(), 2 * (2 * BODY + 2));
 
     drop(hold);
     assert_eq!(bridge.response_bytes_in_use(), 0);

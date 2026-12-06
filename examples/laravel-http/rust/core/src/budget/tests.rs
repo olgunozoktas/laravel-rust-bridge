@@ -52,3 +52,21 @@ fn a_grow_that_would_overflow_is_refused() {
     assert!(!second.grow(2));
     assert_eq!(budget.used(), usize::MAX - 1);
 }
+
+#[test]
+fn json_text_len_matches_what_serde_json_writes() {
+    let every_ascii: String = (0u8..=0x7f).map(char::from).collect();
+    for text in [
+        "",
+        "plain",
+        "quote \" and back\\slash",
+        "line\nbreak\ttab\r\u{8}\u{c}",
+        "\u{0}\u{1}\u{1f}\u{7f}",
+        "é ü 漢字 🦀",
+        "\u{fffd}",
+        every_ascii.as_str(),
+    ] {
+        let written = serde_json::to_string(text).expect("serialize");
+        assert_eq!(json_text_len(text), written.len(), "{written}");
+    }
+}

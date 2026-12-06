@@ -9,6 +9,8 @@ use tokio::net::TcpListener;
 
 const BODY: usize = 64 * 1024;
 const BIG_BODY: usize = 128 * 1024;
+/// The budget bytes of one kept `BODY` of `x`: the body, its JSON value copy and its JSON text (the body and 2 quotes).
+const KEPT: usize = 2 * BODY + 2;
 
 /// Answers a request for a path that starts with `/big` with `BIG_BODY` bytes of `x`, and every other request with
 /// `BODY` bytes.
@@ -61,7 +63,8 @@ fn bridge(total: usize) -> LaravelHttpBridge {
 #[tokio::test]
 async fn bodies_that_do_not_fit_fail_and_the_bytes_come_back_after_the_batch() {
     let url = body_server().await;
-    let bridge = bridge(100 * 1024);
+    // One kept body (KEPT) fits; a second body's read passes the limit.
+    let bridge = bridge(160 * 1024);
 
     let out = bridge
         .send_batch(gets(&url, 3), Some(1))
@@ -84,7 +87,7 @@ async fn bodies_that_do_not_fit_fail_and_the_bytes_come_back_after_the_batch() {
     let message = out.responses[1].error_message.as_deref().unwrap_or("");
     assert_eq!(
         message,
-        "running batches already hold the sidecar's limit of 102400 response bytes; the read stopped"
+        "running batches already hold the sidecar's limit of 163840 response bytes; the read stopped"
     );
     assert!(out.responses[1].body.is_none());
     assert_eq!(bridge.response_bytes_in_use(), 0);
@@ -97,7 +100,7 @@ async fn bodies_that_do_not_fit_fail_and_the_bytes_come_back_after_the_batch() {
 #[tokio::test]
 async fn a_held_batch_keeps_its_bytes_and_clones_share_the_budget() {
     let url = body_server().await;
-    let bridge = bridge(100 * 1024);
+    let bridge = bridge(160 * 1024);
     let clone = bridge.clone();
 
     let (out, hold) = bridge
@@ -105,8 +108,8 @@ async fn a_held_batch_keeps_its_bytes_and_clones_share_the_budget() {
         .await
         .expect("batch");
     assert!(out.responses[0].ok);
-    assert_eq!(bridge.response_bytes_in_use(), BODY);
-    assert_eq!(clone.response_bytes_in_use(), BODY);
+    assert_eq!(bridge.response_bytes_in_use(), KEPT);
+    assert_eq!(clone.response_bytes_in_use(), KEPT);
 
     let refused = clone.send_batch(gets(&url, 1), None).await.expect("batch");
     assert_eq!(
@@ -115,7 +118,7 @@ async fn a_held_batch_keeps_its_bytes_and_clones_share_the_budget() {
     );
     assert_eq!(
         bridge.response_bytes_in_use(),
-        BODY,
+        KEPT,
         "a failed item gives its bytes back at once"
     );
 
@@ -128,7 +131,7 @@ async fn a_held_batch_keeps_its_bytes_and_clones_share_the_budget() {
 #[tokio::test]
 async fn a_failed_item_gives_its_partial_bytes_back_within_the_same_batch() {
     let url = body_server().await;
-    let bridge = bridge(100 * 1024);
+    let bridge = bridge(160 * 1024);
     let mut items = gets(&url, 2);
     items[0].url = format!("{url}big");
 
@@ -140,6 +143,33 @@ async fn a_failed_item_gives_its_partial_bytes_back_within_the_same_batch() {
     );
     assert!(out.responses[1].ok, "{:?}", out.responses[1].error_message);
     assert_eq!(bridge.response_bytes_in_use(), 0);
+}
+
+#[tokio::test]
+async fn a_body_whose_reply_copies_do_not_fit_is_dropped() {
+    let url = body_server().await;
+    // The read (BODY) fits, but the body and its reply copies (KEPT) do not.
+    let small = bridge(100 * 1024);
+
+    let out = small.send_batch(gets(&url, 1), None).await.expect("batch");
+    assert_eq!(
+        out.responses[0].error_kind.as_deref(),
+        Some("response_budget_exceeded")
+    );
+    assert_eq!(
+        out.responses[0].error_message.as_deref(),
+        Some(
+            "the reply copies of this body do not fit in the sidecar's limit of 102400 response bytes; the body was dropped"
+        )
+    );
+    assert!(out.responses[0].body.is_none());
+    assert_eq!(small.response_bytes_in_use(), 0);
+
+    let fits = bridge(KEPT)
+        .send_batch(gets(&url, 1), None)
+        .await
+        .expect("batch");
+    assert!(fits.responses[0].ok, "exactly KEPT bytes are enough");
 }
 
 #[test]

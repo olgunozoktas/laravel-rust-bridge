@@ -4,9 +4,25 @@
 //! size bounds one call, but many calls on many connections can still hold a large total. One [`ByteBudget`] is
 //! shared by every clone of a [`crate::LaravelHttpBridge`]: a body takes bytes from it while it is read, and gives
 //! them back when its batch returns (or at once, when the item fails).
+//!
+//! A kept body also reserves its reply copies (the JSON value and the JSON text of the reply frame) before they
+//! exist, so the budget bounds every copy, not only the bytes read.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The length of `text` as a JSON string, with its two quotes, as `serde_json` writes it: `"` and `\` and the
+/// control bytes `\n`, `\r`, `\t`, `\b`, `\f` take 2 bytes; the other control bytes take 6 (`\u00XX`).
+pub(crate) fn json_text_len(text: &str) -> usize {
+    2 + text
+        .bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        })
+        .sum::<usize>()
+}
 
 /// A shared byte count with a fixed limit.
 #[derive(Debug)]
