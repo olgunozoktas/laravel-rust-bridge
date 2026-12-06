@@ -1,0 +1,102 @@
+use bridge_laravel_http::DEFAULT_MAX_RESPONSE_BODY_BYTES;
+
+use super::{Command, parse_args};
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|v| (*v).to_owned()).collect()
+}
+
+fn no_env(_: &str) -> Option<String> {
+    None
+}
+
+#[test]
+fn no_arguments_give_the_documented_defaults() {
+    let Ok(Command::Run(config)) = parse_args(Vec::new(), &no_env) else {
+        panic!("expected Run");
+    };
+    assert_eq!(config.common.listen, "tcp://127.0.0.1:7878");
+    assert_eq!(config.common.worker_threads, 2);
+    assert_eq!(config.timeout_ms, 30_000);
+    assert_eq!(config.connect_timeout_ms, 10_000);
+    assert!(config.user_agent.starts_with("LaravelRustBridge/"));
+    assert!(!config.block_private_networks);
+    assert!(config.allowed_hosts.is_empty());
+    assert_eq!(
+        config.max_response_body_bytes,
+        DEFAULT_MAX_RESPONSE_BODY_BYTES
+    );
+}
+
+#[test]
+fn http_flags_and_shared_flags_are_read_in_any_order() {
+    let env = |name: &str| (name == "TOKEN").then(|| "abc".to_owned());
+    let Ok(Command::Run(config)) = parse_args(
+        strings(&[
+            "--timeout-ms",
+            "1500",
+            "--worker-threads",
+            "4",
+            "--connect-timeout-ms",
+            "700",
+            "--user-agent",
+            "Probe/1",
+            "--auth-token-env",
+            "TOKEN",
+            "--block-private-networks",
+            "--allowed-hosts",
+            " api.example.com, ,*.trusted.test ",
+            "--max-response-bytes",
+            "4096",
+            "--listen",
+            "unix:///h.sock",
+        ]),
+        &env,
+    ) else {
+        panic!("expected Run");
+    };
+    assert_eq!(config.timeout_ms, 1_500);
+    assert_eq!(config.connect_timeout_ms, 700);
+    assert_eq!(config.user_agent, "Probe/1");
+    assert!(config.block_private_networks);
+    assert_eq!(
+        config.allowed_hosts,
+        vec!["api.example.com", "*.trusted.test"]
+    );
+    assert_eq!(config.max_response_body_bytes, 4_096);
+    assert_eq!(config.common.worker_threads, 4);
+    assert_eq!(config.common.listen, "unix:///h.sock");
+    assert_eq!(config.common.auth_token.as_deref(), Some("abc"));
+}
+
+#[test]
+fn bad_values_unknown_flags_and_help() {
+    assert_eq!(parse_args(strings(&["-h"]), &no_env), Ok(Command::Help));
+    assert_eq!(
+        parse_args(strings(&["--timeout-ms", "slow"]), &no_env),
+        Err("invalid --timeout-ms value: slow".to_owned())
+    );
+    assert_eq!(
+        parse_args(strings(&["--max-response-bytes"]), &no_env),
+        Err("--max-response-bytes requires a byte count".to_owned())
+    );
+    assert_eq!(
+        parse_args(strings(&["--user-agent"]), &no_env),
+        Err("--user-agent requires a value".to_owned())
+    );
+    assert_eq!(
+        parse_args(strings(&["--verbose"]), &no_env),
+        Err("unknown argument: --verbose".to_owned())
+    );
+}
+
+#[test]
+fn debug_output_redacts_the_token() {
+    let env = |_: &str| Some("top-secret-token".to_owned());
+    let Ok(Command::Run(config)) = parse_args(strings(&["--auth-token-env", "T"]), &env) else {
+        panic!("expected Run");
+    };
+    let rendered = format!("{config:?}");
+    assert!(!rendered.contains("top-secret-token"), "{rendered}");
+    assert!(rendered.contains("[REDACTED]"));
+}

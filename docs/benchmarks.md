@@ -110,7 +110,7 @@ Command: `php benchmarks/run_all.php --iterations=30 --warmup=5 --effort=2 --pro
 | **`unix://` socket** | **`11.868`** | **`10.083`** | **`19.875`** | **`7.000`** |
 
 - **Use `unix://` when PHP and the sidecar run on the same host:** the mean round trip falls by `48%` and the sidecar CPU per call by `31%`. The socket is created with mode `0600`, so only the owner of the sidecar process can connect to it.
-- **Fewer Tokio worker threads on a small host:** the sidecar starts one Tokio worker thread for each CPU core. Set `TOKIO_WORKER_THREADS=2` in the sidecar's environment to keep 3 threads in place of 15 on a 14-core machine. In the same run, idle RSS fell from `4.2 MB` to `3.8 MB`, and the mean round trip stayed the same (`22.8 µs` TCP, `13.7 µs` Unix). Keep the default when one sidecar serves many parallel PHP workers.
+- **Two Tokio worker threads by default:** each sidecar starts 2 worker threads (`--worker-threads`, or `TOKIO_WORKER_THREADS` when the flag is not given). On a 14-core machine (2026-12-06) one worker per core gave 15 idle threads; 2 workers give 3. Idle RSS fell from `2.66 MB` to `2.08 MB` (async-fanout) and from `8.42 MB` to `7.79 MB` (http). With 100,000 fan-out jobs the sidecar used `127`–`175 ms` CPU with 2 workers and `706`–`736 ms` with 14 workers, at the same wall time (`1074`–`1101 ms` and `1079`–`1084 ms`; two alternating runs of `benchmarks/run_concurrency_bench.php`). The HTTP batches had the same wall time with both counts. Raise `--worker-threads` only when one sidecar does CPU-heavy work for many parallel PHP workers.
 
 ---
 
