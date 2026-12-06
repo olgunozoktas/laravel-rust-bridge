@@ -8,8 +8,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 const BODY: usize = 64 * 1024;
+const BIG_BODY: usize = 128 * 1024;
 
-/// Answers every request with a `BODY`-byte body of `x`.
+/// Answers a request for a path that starts with `/big` with `BIG_BODY` bytes of `x`, and every other request with
+/// `BODY` bytes.
 async fn body_server() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -17,12 +19,17 @@ async fn body_server() -> String {
         while let Ok((mut socket, _)) = listener.accept().await {
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 8192];
-                let _ = socket.read(&mut buf).await;
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let len = if buf[..read].starts_with(b"GET /big") {
+                    BIG_BODY
+                } else {
+                    BODY
+                };
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
                 );
                 let _ = socket.write_all(head.as_bytes()).await;
-                let _ = socket.write_all(&vec![b'x'; BODY]).await;
+                let _ = socket.write_all(&vec![b'x'; len]).await;
             });
         }
     });
@@ -116,6 +123,23 @@ async fn a_held_batch_keeps_its_bytes_and_clones_share_the_budget() {
     assert_eq!(bridge.response_bytes_in_use(), 0);
     let fits = clone.send_batch(gets(&url, 1), None).await.expect("batch");
     assert!(fits.responses[0].ok);
+}
+
+#[tokio::test]
+async fn a_failed_item_gives_its_partial_bytes_back_within_the_same_batch() {
+    let url = body_server().await;
+    let bridge = bridge(100 * 1024);
+    let mut items = gets(&url, 2);
+    items[0].url = format!("{url}big");
+
+    // One request at a time: the big body fails at the budget, then the small body must fit.
+    let out = bridge.send_batch(items, Some(1)).await.expect("batch");
+    assert_eq!(
+        out.responses[0].error_kind.as_deref(),
+        Some("response_budget_exceeded")
+    );
+    assert!(out.responses[1].ok, "{:?}", out.responses[1].error_message);
+    assert_eq!(bridge.response_bytes_in_use(), 0);
 }
 
 #[test]
