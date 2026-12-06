@@ -78,8 +78,9 @@ where
         }
         consecutive_blank_lines = 0;
 
-        let response = match registry.dispatch_frame(trimmed).await {
-            Ok(response) => response,
+        // The hold stays alive until the response is written: a module can count the reply's bytes until then.
+        let (response, hold) = match registry.dispatch_frame_held(trimmed).await {
+            Ok(dispatched) => dispatched,
             Err(error) => {
                 // A peer that does not speak NDJSON RPC (for example an HTTP request sent to this port) gets one
                 // error and then the connection ends, so no later line of its input runs as an RPC frame.
@@ -99,6 +100,8 @@ where
             .is_some_and(|err| err.code == "UNAUTHORIZED");
 
         write_response(reader.get_mut(), &mut write_buf, &response).await?;
+        drop(response);
+        drop(hold);
 
         if is_unauthorized {
             consecutive_auth_failures = consecutive_auth_failures.saturating_add(1);

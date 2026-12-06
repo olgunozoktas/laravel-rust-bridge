@@ -8,7 +8,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::auth::AuthGuard;
-use crate::module::SidecarModule;
+use crate::module::{ReplyHold, SidecarModule};
 
 /// Protocol contract version verified by PHP's `SidecarTransport`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -118,7 +118,7 @@ impl ModuleRegistry {
             return unauthorized(request.id);
         }
 
-        self.route(request).await
+        self.route(request).await.0
     }
 
     /// Decodes one NDJSON frame, checks its token, and dispatches it.
@@ -130,10 +130,19 @@ impl ModuleRegistry {
     ///
     /// Returns the JSON error when the frame is not a valid request envelope.
     pub async fn dispatch_frame(&self, frame: &str) -> Result<RpcResponse, serde_json::Error> {
+        Ok(self.dispatch_frame_held(frame).await?.0)
+    }
+
+    /// Like [`Self::dispatch_frame`], and also returns the module's [`ReplyHold`]: the caller drops it after it has
+    /// written the response.
+    pub(crate) async fn dispatch_frame_held(
+        &self,
+        frame: &str,
+    ) -> Result<(RpcResponse, Option<ReplyHold>), serde_json::Error> {
         let envelope: RequestEnvelope<'_> = serde_json::from_str(frame)?;
 
         if !self.auth.verify(envelope.auth_token.as_deref()) {
-            return Ok(unauthorized(envelope.id));
+            return Ok((unauthorized(envelope.id), None));
         }
 
         let payload = match envelope.payload {
@@ -153,7 +162,7 @@ impl ModuleRegistry {
     }
 
     /// Runs an authenticated request: the built-in health action, or the registered module.
-    async fn route(&self, request: RpcRequest) -> RpcResponse {
+    async fn route(&self, request: RpcRequest) -> (RpcResponse, Option<ReplyHold>) {
         let id = request.id;
 
         if request.module == "system" && request.action == "health" {
@@ -164,7 +173,7 @@ impl ModuleRegistry {
                 .map(|(&name, module)| (name, module.actions()))
                 .collect();
 
-            return RpcResponse::ok(
+            let health = RpcResponse::ok(
                 id,
                 json!({
                     "status": "ok",
@@ -176,23 +185,26 @@ impl ModuleRegistry {
                     "security": self.security_summary,
                 }),
             );
+            return (health, None);
         }
 
         let Some(module) = self.modules.get(request.module.as_str()) else {
-            return RpcResponse::err(
+            let unknown = RpcResponse::err(
                 id,
                 "UNKNOWN_MODULE",
                 format!("unsupported module `{}`", request.module),
             );
+            return (unknown, None);
         };
 
-        match module
-            .handle(request.action.as_str(), request.payload)
-            .await
-        {
+        let (result, hold) = module
+            .handle_held(request.action.as_str(), request.payload)
+            .await;
+        let response = match result {
             Ok(value) => RpcResponse::ok(id, value),
             Err(error) => RpcResponse::err(id, error.code, error.message),
-        }
+        };
+        (response, hold)
     }
 }
 

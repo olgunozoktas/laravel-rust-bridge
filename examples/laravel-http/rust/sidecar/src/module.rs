@@ -4,7 +4,9 @@ use bridge_laravel_http::{HttpBatchItem, HttpBridgeError, LaravelHttpBridge};
 use serde::Deserialize;
 use serde_json::Value;
 
-use laravel_rust_bridge_sidecar::{ModuleFuture, RpcError, SidecarModule};
+use laravel_rust_bridge_sidecar::{
+    HeldModuleFuture, ModuleFuture, ReplyHold, RpcError, SidecarModule,
+};
 
 #[derive(Debug, Deserialize)]
 struct SendBatchPayload {
@@ -34,35 +36,67 @@ impl SidecarModule for LaravelHttpModule {
     }
 
     fn handle<'a>(&'a self, action: &'a str, payload: Value) -> ModuleFuture<'a> {
-        Box::pin(async move {
-            match action {
-                "send_batch" => {
-                    let parsed: SendBatchPayload =
-                        serde_json::from_value(payload).map_err(|error| RpcError {
-                            code: "INVALID_PAYLOAD".to_owned(),
-                            message: format!("failed to parse send_batch payload: {error}"),
-                        })?;
+        Box::pin(async move { self.run(action, payload).await.0 })
+    }
 
-                    let output = self
-                        .bridge
-                        .send_batch(parsed.requests, parsed.max_concurrency)
-                        .await
-                        .map_err(|error| RpcError {
-                            code: http_error_code(&error).to_owned(),
-                            message: error.to_string(),
-                        })?;
+    /// The server keeps the batch's response budget until it has written the reply, so the budget also counts the
+    /// reply's copies of the bodies.
+    fn handle_held<'a>(&'a self, action: &'a str, payload: Value) -> HeldModuleFuture<'a> {
+        Box::pin(self.run(action, payload))
+    }
+}
 
-                    serde_json::to_value(output).map_err(|error| RpcError {
-                        code: "SERIALIZATION_ERROR".to_owned(),
-                        message: format!("failed to serialize batch output: {error}"),
-                    })
-                }
-                unknown => Err(RpcError {
+impl LaravelHttpModule {
+    async fn run(
+        &self,
+        action: &str,
+        payload: Value,
+    ) -> (Result<Value, RpcError>, Option<ReplyHold>) {
+        if action != "send_batch" {
+            return (
+                Err(RpcError {
                     code: "UNKNOWN_ACTION".to_owned(),
-                    message: format!("unsupported action `laravel-http.{unknown}`"),
+                    message: format!("unsupported action `laravel-http.{action}`"),
                 }),
+                None,
+            );
+        }
+
+        let parsed: SendBatchPayload = match serde_json::from_value(payload) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return (
+                    Err(RpcError {
+                        code: "INVALID_PAYLOAD".to_owned(),
+                        message: format!("failed to parse send_batch payload: {error}"),
+                    }),
+                    None,
+                );
             }
-        })
+        };
+
+        let (output, hold) = match self
+            .bridge
+            .send_batch_held(parsed.requests, parsed.max_concurrency)
+            .await
+        {
+            Ok(sent) => sent,
+            Err(error) => {
+                return (
+                    Err(RpcError {
+                        code: http_error_code(&error).to_owned(),
+                        message: error.to_string(),
+                    }),
+                    None,
+                );
+            }
+        };
+
+        let value = serde_json::to_value(output).map_err(|error| RpcError {
+            code: "SERIALIZATION_ERROR".to_owned(),
+            message: format!("failed to serialize batch output: {error}"),
+        });
+        (value, Some(ReplyHold::new(hold)))
     }
 }
 
@@ -79,5 +113,7 @@ fn http_error_code(error: &HttpBridgeError) -> &'static str {
     }
 }
 
+#[cfg(test)]
+mod hold_tests;
 #[cfg(test)]
 mod tests;

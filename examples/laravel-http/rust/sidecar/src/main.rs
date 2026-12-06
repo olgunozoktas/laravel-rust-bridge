@@ -7,7 +7,10 @@ use std::env;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use bridge_laravel_http::{DEFAULT_MAX_RESPONSE_BODY_BYTES, LaravelHttpBridge, OutboundHttpPolicy};
+use bridge_laravel_http::{
+    DEFAULT_MAX_RESPONSE_BODY_BYTES, DEFAULT_MAX_TOTAL_RESPONSE_BYTES, LaravelHttpBridge,
+    OutboundHttpPolicy,
+};
 use laravel_rust_bridge_sidecar::{
     COMMON_USAGE, CommonOptions, MAX_LINE_BYTES, ModuleRegistry, serve_with_config,
 };
@@ -24,6 +27,7 @@ struct CliConfig {
     block_private_networks: bool,
     allowed_hosts: Vec<String>,
     max_response_body_bytes: usize,
+    max_total_response_bytes: usize,
 }
 
 /// What the command line asks for.
@@ -46,6 +50,7 @@ fn parse_args(
         block_private_networks: false,
         allowed_hosts: Vec::new(),
         max_response_body_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
+        max_total_response_bytes: DEFAULT_MAX_TOTAL_RESPONSE_BYTES,
     };
     let mut args = args.into_iter();
 
@@ -92,6 +97,20 @@ fn parse_args(
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --max-response-bytes value: {raw}"))?;
             }
+            "--max-total-response-bytes" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--max-total-response-bytes requires a byte count".to_owned())?;
+                config.max_total_response_bytes = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|bytes| *bytes > 0)
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid --max-total-response-bytes value: {raw} (expected a byte count above 0)"
+                        )
+                    })?;
+            }
             other => {
                 if !config.common.accept(other, &mut args, env)? {
                     return Err(format!("unknown argument: {other}"));
@@ -115,7 +134,8 @@ fn main() -> ExitCode {
                  --user-agent <NAME>\n  \
                  --block-private-networks\n  \
                  --allowed-hosts <api.example.com,*.trusted.test>\n  \
-                 --max-response-bytes <8388608>\n{COMMON_USAGE}"
+                 --max-response-bytes <8388608>\n  \
+                 --max-total-response-bytes <268435456>\n{COMMON_USAGE}"
             );
             return ExitCode::SUCCESS;
         }
@@ -148,6 +168,7 @@ async fn run(config: CliConfig) -> std::io::Result<()> {
         block_private_networks: config.block_private_networks,
         allowed_hosts: config.allowed_hosts.clone(),
         max_response_body_bytes: config.max_response_body_bytes,
+        max_total_response_bytes: config.max_total_response_bytes,
         ..OutboundHttpPolicy::default()
     };
 
@@ -162,6 +183,7 @@ async fn run(config: CliConfig) -> std::io::Result<()> {
         "block_private_networks": config.block_private_networks,
         "allowed_hosts_count": config.allowed_hosts.len(),
         "max_response_body_bytes": config.max_response_body_bytes,
+        "max_total_response_bytes": config.max_total_response_bytes,
         "max_connections": config.common.max_connections,
         "max_frame_bytes": MAX_LINE_BYTES,
         "worker_threads": config.common.worker_threads,

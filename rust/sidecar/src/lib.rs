@@ -12,7 +12,7 @@ pub mod server;
 
 pub use auth::{AuthGuard, constant_time_eq};
 pub use cli::{COMMON_USAGE, CommonOptions, DEFAULT_WORKER_THREADS};
-pub use module::{ModuleFuture, SidecarModule};
+pub use module::{HeldModuleFuture, ModuleFuture, ReplyHold, SidecarModule};
 pub use protocol::{ModuleRegistry, PROTOCOL_VERSION, RpcError, RpcRequest, RpcResponse};
 #[cfg(unix)]
 pub use server::serve_unix;

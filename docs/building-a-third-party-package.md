@@ -146,6 +146,8 @@ async fn main() -> std::io::Result<()> {
 
 Your daemon automatically inherits constant-time auth, fail-closed non-loopback TCP guards, atomic `0600` Unix socket creation, bounded NDJSON frame limits, connection semaphores, idle timeouts, and `system.health`.
 
+A module that keeps a shared resource for its reply (for example a memory budget for the bytes in the reply) can also implement `handle_held`. It returns the result and a `ReplyHold`; the server drops the hold after it has written the reply frame. The default `handle_held` calls `handle` and holds nothing, so a module with only `handle` needs no change. The `laravel-http` example uses it for its process-wide response byte budget.
+
 ### Step 2: Register the Named Sidecar and Module in Laravel
 
 ```php

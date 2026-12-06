@@ -339,4 +339,6 @@ async fn shutdown_signal() {
 }
 
 #[cfg(test)]
+mod hold_tests;
+#[cfg(test)]
 mod tests;
