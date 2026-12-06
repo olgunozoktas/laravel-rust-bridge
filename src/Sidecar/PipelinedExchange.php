@@ -25,6 +25,9 @@ final class PipelinedExchange
      * - `closed`: the sidecar closed the connection (or the socket failed) before all replies arrived.
      * - `too_large`: a reply line passed `$maxLineBytes`.
      *
+     * It keeps at most one line per frame: a byte after the last expected reply makes `clean` `false`, and is dropped.
+     * So the memory it uses stays under `count($frames) * ($maxLineBytes + 1)` plus one chunk.
+     *
      * `clean` is `false` when the socket holds data that no request asked for: the caller must close it.
      *
      * @param  resource  $stream  a connected, blocking stream; it is blocking again when this method returns.
@@ -44,6 +47,7 @@ final class PipelinedExchange
         $frameOffset = 0;
         $canWrite = true;
         $stop = null;
+        $unexpectedBytes = false;
 
         stream_set_blocking($stream, false);
 
@@ -83,6 +87,7 @@ final class PipelinedExchange
                 }
 
                 // Read until the socket has no more bytes: one stream_select() call per burst of replies, not per chunk.
+                // The loop ends at the last expected reply, so it never keeps more than one line per frame.
                 $receivedBytes = false;
                 while (($chunk = @fread($stream, self::READ_CHUNK_BYTES)) !== false && $chunk !== '') {
                     $receivedBytes = true;
@@ -98,6 +103,13 @@ final class PipelinedExchange
                         $lines[] = substr($buffer, $lineStart, $newline - $lineStart + 1);
                         $lineStart = $newline + 1;
                         $scanFrom = $lineStart;
+
+                        // Each frame has its reply: keep no more lines. Bytes after it belong to no request.
+                        if (count($lines) === $frameCount) {
+                            $unexpectedBytes = $lineStart < strlen($buffer);
+                            $buffer = '';
+                            break 3;
+                        }
                     }
 
                     if ($lineStart > 0) {
@@ -120,7 +132,7 @@ final class PipelinedExchange
             }
         }
 
-        $clean = $stop === null && $buffer === '' && count($lines) === $frameCount;
+        $clean = $stop === null && ! $unexpectedBytes && $buffer === '' && count($lines) === $frameCount;
 
         return ['lines' => $lines, 'stop' => $stop, 'clean' => $clean];
     }
