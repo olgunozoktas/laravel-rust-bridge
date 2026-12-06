@@ -93,7 +93,7 @@ You can also bind a Unix domain socket. When PHP and the sidecar run on the same
 ./target/release/laravel-rust-http-sidecar --listen unix:///run/laravel-rust-bridge/http-sidecar.sock
 ```
 
-The sidecar starts one Tokio worker thread for each CPU core. On a small host, set `TOKIO_WORKER_THREADS=2` in the sidecar's environment (systemd `Environment=`, Supervisor `environment=`) to use fewer threads and less memory.
+The sidecar starts 2 Tokio worker threads. Set another count with `--worker-threads <N>` (1 to 1024), or with `TOKIO_WORKER_THREADS` in the sidecar's environment when the flag is not given. Run `--help` to see every option.
 
 Match `RUST_BRIDGE_SIDECAR_ENDPOINT` (or a named entry under `config/rust_bridge.php` `sidecars`) in your application environment.
 

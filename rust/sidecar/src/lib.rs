@@ -5,11 +5,13 @@
 //! to run a secure sidecar daemon compatible with `olgunozoktas/laravel-rust-bridge`.
 
 pub mod auth;
+pub mod cli;
 pub mod module;
 pub mod protocol;
 pub mod server;
 
 pub use auth::{AuthGuard, constant_time_eq};
+pub use cli::{COMMON_USAGE, CommonOptions, DEFAULT_WORKER_THREADS};
 pub use module::{ModuleFuture, SidecarModule};
 pub use protocol::{ModuleRegistry, PROTOCOL_VERSION, RpcError, RpcRequest, RpcResponse};
 #[cfg(unix)]
