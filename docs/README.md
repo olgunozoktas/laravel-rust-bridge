@@ -6,6 +6,8 @@ Welcome to the documentation for **`olgunozoktas/laravel-rust-bridge`** — a pu
 
 - **Project Website (GitHub Pages):** [olgunozoktas.github.io/laravel-rust-bridge](https://olgunozoktas.github.io/laravel-rust-bridge/) (`docs/index.html`)
 
+The guides below follow the order of the website: start with the transport choice, then the examples, then the architecture and the measurements. The authoring guides come last.
+
 ---
 
 ## Start Here
@@ -14,17 +16,6 @@ Welcome to the documentation for **`olgunozoktas/laravel-rust-bridge`** — a pu
 | --- | --- |
 | **[`ext-php-rs` vs Tokio Sidecar](ext-php-rs-vs-sidecar.md)** | Understand the differences between native extensions and sidecar modules, compare latency/memory/isolation, and choose the right transport for your crate. |
 | **[Building & Installing Extensions and Sidecars](building-the-extension.md)** | Compile the Rust binaries on Linux (PHP 8.4 primary target) and macOS, enable `.so`/`.dylib` modules, and supervise sidecar daemons. |
-
----
-
-## Build Your Own Rust Extension
-
-| Guide | What You Will Learn |
-| --- | --- |
-| **[Building a Third-Party Package (No Fork Needed)](building-a-third-party-package.md)** | Ship an independent Composer package + Rust extension or sidecar that registers cleanly with `RustBridge::registerNativeModule()` or `RustBridge::registerSidecarModule()`. |
-| **[Integrating a Crate Inside This Workspace](adding-a-crate.md)** | Add a new standalone example crate under `examples/` inside this monorepo. |
-| **[Sidecar NDJSON RPC Wire Protocol v1](protocol-v1.md)** | Wire framing, `system.health`, authentication, and error codes for custom sidecar daemons. |
-| **[AI Agent Skill (`laravel-rust-bridge`)](../.claude/skills/laravel-rust-bridge/SKILL.md)** | Use the bundled agent skill to design, optimize, secure, and register new `ext-php-rs` or Tokio sidecar extensions automatically. |
 
 ---
 
@@ -46,3 +37,14 @@ Welcome to the documentation for **`olgunozoktas/laravel-rust-bridge`** — a pu
 | **[Benchmark Report](benchmarks.md)** | Three-tier WebP benchmarks (PHP GD vs PHP→Rust vs Direct Rust), 100k async fan-out vs PHP 8.4 Fibers, and 200-request HTTP vs `curl_multi`. |
 | **[ADR 0001: Dual Transport & `laravel-rust`](adr/0001-dual-transport-and-laravel-rust-integration.md)** | Why the bridge supports both `ext-php-rs` and Tokio sidecars, and why `laravel-rust =0.1.4` runs in a sidecar. |
 | **[Laravel Rust Ecosystem Audit](laravel-rust-ecosystem-audit.md)** | Verified public APIs, features, and MSRV findings across official `laravel-rust` crates. |
+
+---
+
+## Build Your Own Rust Extension
+
+| Guide | What You Will Learn |
+| --- | --- |
+| **[Building a Third-Party Package (No Fork Needed)](building-a-third-party-package.md)** | Ship an independent Composer package + Rust extension or sidecar that registers cleanly with `RustBridge::registerNativeModule()` or `RustBridge::registerSidecarModule()`. |
+| **[Integrating a Crate Inside This Workspace](adding-a-crate.md)** | Add a new standalone example crate under `examples/` inside this monorepo. |
+| **[Sidecar NDJSON RPC Wire Protocol v1](protocol-v1.md)** | Wire framing, `system.health`, authentication, and error codes for custom sidecar daemons. |
+| **[AI Agent Skill (`laravel-rust-bridge`)](../.claude/skills/laravel-rust-bridge/SKILL.md)** | Use the bundled agent skill to design, optimize, secure, and register new `ext-php-rs` or Tokio sidecar extensions automatically. |
