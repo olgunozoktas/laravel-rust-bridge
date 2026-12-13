@@ -1,7 +1,6 @@
 # <img src="assets/logos/laravel-rust-bridge.svg" width="36" height="36" alt="Laravel Rust Bridge" /> Laravel Rust Bridge
 
-[![CI](https://github.com/olgunozoktas/laravel-rust-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/olgunozoktas/laravel-rust-bridge/actions/workflows/ci.yml)
-[![Release Binaries](https://github.com/olgunozoktas/laravel-rust-bridge/actions/workflows/release-binaries.yml/badge.svg)](https://github.com/olgunozoktas/laravel-rust-bridge/actions/workflows/release-binaries.yml)
+[![Latest Release](https://img.shields.io/github/v/release/olgunozoktas/laravel-rust-bridge.svg)](https://github.com/olgunozoktas/laravel-rust-bridge/releases/latest)
 [![Packagist Version](https://img.shields.io/packagist/v/olgunozoktas/laravel-rust-bridge.svg)](https://packagist.org/packages/olgunozoktas/laravel-rust-bridge)
 [![PHP 8.2–8.6](https://img.shields.io/badge/PHP-8.2%E2%80%938.6-777BB4.svg)](#php--laravel-compatibility)
 [![Laravel 11 / 12 / 13](https://img.shields.io/badge/Laravel-11%20%7C%2012%20%7C%2013-FF2D20.svg)](#php--laravel-compatibility)
@@ -11,7 +10,7 @@ Use any Rust crate — including first-party **Laravel for Rust** (`laravel-rust
 
 `src/` contains **only the pure bridge core** (no image, HTTP, or domain logic). Every Rust feature plugs in as an independent native extension or Tokio sidecar — including the standalone examples in [`examples/`](examples/).
 
-[Install](#install-via-composer) · [Requirements](#requirements) · [Prebuilt Downloads](#download-prebuilt-binaries-linux-macos-windows) · [`ext-php-rs` vs Tokio Sidecar](#ext-php-rs-vs-tokio-sidecar) · [Examples](#standalone-examples-examples) · [Benchmarks](#benchmarks) · [Website](https://olgunozoktas.github.io/laravel-rust-bridge/) · [Documentation](docs/README.md)
+**[Website](https://olgunozoktas.github.io/laravel-rust-bridge/)** · [Install](#install-via-composer) · [How it works](#architecture-at-a-glance) · [`ext-php-rs` vs Tokio Sidecar](#ext-php-rs-vs-tokio-sidecar) · [Examples](#standalone-examples-examples) · [Benchmarks](#benchmarks) · [Compatibility](#php--laravel-compatibility) · [Prebuilt Downloads](#download-prebuilt-binaries-linux-macos-windows) · [Requirements](#requirements) · [Documentation](docs/README.md)
 
 ---
 
@@ -24,46 +23,6 @@ php artisan rust-bridge:status --no-probe
 ```
 
 `RustBridgeServiceProvider` and the `RustBridge` facade auto-register via Composer package discovery.
-
----
-
-## Requirements
-
-You do **not** need Rust installed on your machine if you download prebuilt binaries from [GitHub Releases](https://github.com/olgunozoktas/laravel-rust-bridge/releases/latest).
-
-| Use Case | Required on Your Machine |
-| --- | --- |
-| **PHP Bridge + Prebuilt Binaries** *(no compiling)* | **PHP `8.2–8.6`** (`ext-json`), **Composer `2.x`**, **Laravel `11 / 12 / 13`**. Optional: `ext-gd` (with WebP) only if you want the pure-PHP fallback in `examples/image-variants`. |
-| **Compile Tokio Sidecars from Source** *(Linux, macOS, Windows)* | **Rust `1.99+`** (`rustup` / `cargo`, Rust 2024 edition). Zero PHP headers and zero `libclang` needed. |
-| **Compile Native `ext-php-rs` Extensions (`.so` / `.dylib` / `.dll`) from Source** | **Linux:** Rust `1.99+`, `php8.x-dev` (`php-config`), `clang`, `libclang-dev`, `pkg-config`.<br>**macOS:** Rust `1.99+`, Homebrew `php` (`php-config`), Xcode Command Line Tools (`libclang`).<br>**Windows:** Rust `nightly` (for `abi_vectorcall`) + `rust-lld` linker, LLVM (`libclang.dll`), PHP `8.2–8.4` NTS (`ext-php-rs` downloads the matching PHP DevelPack automatically). |
-
----
-
-## Download Prebuilt Binaries (Linux, macOS, Windows)
-
-Every tagged release (`v*`) builds, smoke-tests, checksums (`SHA256SUMS.txt`), and attaches ready-to-run binaries to **[GitHub Releases](https://github.com/olgunozoktas/laravel-rust-bridge/releases/latest)** via [`.github/workflows/release-binaries.yml`](.github/workflows/release-binaries.yml):
-
-| Platform | Tokio Sidecars *(any PHP 8.2–8.6)* | Native `ext-php-rs` Extension (`examples/image-variants`) |
-| --- | --- | --- |
-| **Linux `x86_64`** | `laravel-rust-http-sidecar-linux-x86_64`<br>`laravel-rust-async-fanout-sidecar-linux-x86_64` | `liblaravel_rust_image_variants-linux-x86_64-php8.{2,3,4,5}-nts.so` |
-| **Linux `arm64`** | `laravel-rust-http-sidecar-linux-arm64`<br>`laravel-rust-async-fanout-sidecar-linux-arm64` | `liblaravel_rust_image_variants-linux-arm64-php8.{2,3,4,5}-nts.so` |
-| **macOS Apple Silicon (`arm64`)** | `laravel-rust-http-sidecar-macos-arm64`<br>`laravel-rust-async-fanout-sidecar-macos-arm64` | `liblaravel_rust_image_variants-macos-arm64-php8.{2,3,4,5}-nts.dylib` |
-| **macOS Intel (`x86_64`)** | `laravel-rust-http-sidecar-macos-x86_64`<br>`laravel-rust-async-fanout-sidecar-macos-x86_64` | `liblaravel_rust_image_variants-macos-x86_64-php8.{2,3,4,5}-nts.dylib` |
-| **Windows `x86_64` (NTS)** | `laravel-rust-http-sidecar-windows-x86_64.exe`<br>`laravel-rust-async-fanout-sidecar-windows-x86_64.exe` | `laravel_rust_image_variants-windows-x86_64-php8.{2,3,4}-nts.dll` |
-
-Verify checksums and load a downloaded binary immediately:
-
-```bash
-# Verify SHA-256 checksum
-sha256sum -c SHA256SUMS.txt --ignore-missing
-
-# Load native extension for a single PHP command (or add `extension=/path/to/lib...` to php.ini)
-php -d extension=/absolute/path/to/liblaravel_rust_image_variants-linux-x86_64-php8.4-nts.so artisan rust-bridge:status --no-probe
-
-# Or run a prebuilt Tokio sidecar (no php.ini change needed)
-chmod +x laravel-rust-http-sidecar-linux-x86_64
-./laravel-rust-http-sidecar-linux-x86_64 --listen tcp://127.0.0.1:7878
-```
 
 ---
 
@@ -168,22 +127,6 @@ flowchart TD
 3. Need both? Combine them in the same Laravel controller or Horizon job — both inject as normal typed interfaces.
 
 Read the complete deep dive, sequence diagrams, workload catalog, and pitfalls: **[`docs/ext-php-rs-vs-sidecar.md`](docs/ext-php-rs-vs-sidecar.md)**.
-
----
-
-## PHP & Laravel Compatibility
-
-The pure Composer package (`src/`) requires **PHP `^8.2`** and **Laravel `11 / 12 / 13`**.
-
-| PHP Version | `ZEND_MODULE_API` | Laravel Versions | Bridge Core (`src/`) | Tokio Sidecars | Native `ext-php-rs` (`0.17.1`) |
-| --- | --- | --- | --- | --- | --- |
-| **PHP 8.2** | `20220829` | Laravel 11, 12 | Supported | Supported (no rebuild) | Supported (compile with `php8.2-dev`) |
-| **PHP 8.3** | `20230831` | Laravel 11, 12 | Supported | Supported (no rebuild) | Supported (compile with `php8.3-dev`) |
-| **PHP 8.4** | `20240924` | Laravel 11, 12, 13 | Supported & tested | Supported & benchmarked | Supported, tested & benchmarked |
-| **PHP 8.5** | `20250925` | Laravel 12, 13 | Supported & lint-verified | Supported (no rebuild) | Supported (compile with `php8.5-dev`) |
-| **PHP 8.6** | `20260924` | Future / dev | Supported & lint-verified | Supported (no rebuild) | Supported (compile with `php8.6-dev`) |
-
-> **Why sidecars survive PHP upgrades untouched:** A Tokio sidecar communicates over NDJSON RPC v1 and never links against `libphp`. Upgrading PHP 8.2 → 8.4 → 8.5 requires zero sidecar changes. For `ext-php-rs` extensions, download the matching release binary or rebuild once per target PHP minor version with `PHP=/usr/bin/php8.X PHP_CONFIG=/usr/bin/php-config8.X cargo build --release`.
 
 ---
 
@@ -321,13 +264,97 @@ Full third-party authoring guide: **[`docs/building-a-third-party-package.md`](d
 
 ---
 
-## AI Agent Skill
+## Benchmarks
 
-This repository ships a dedicated agent skill at **[`.claude/skills/laravel-rust-bridge/SKILL.md`](.claude/skills/laravel-rust-bridge/SKILL.md)** with focused optimization and security references:
+Measured uncontended on 2026-12-02 (macOS `arm64`, PHP `8.4.24`, Rust `1.99.1 --release`):
 
-- [`.claude/skills/laravel-rust-bridge/SKILL.md`](.claude/skills/laravel-rust-bridge/SKILL.md): transport selection workflow (`ext-php-rs` vs Tokio sidecar), SOLID registration, and build/verification commands.
-- [`.claude/skills/laravel-rust-bridge/references/ext-php-rs-optimization.md`](.claude/skills/laravel-rust-bridge/references/ext-php-rs-optimization.md): zero-copy `BinarySlice`/`Binary`, `catch_unwind` panic guards, bounded worker pools, thread-local buffer reuse, ABI versioning, and decompression-bomb limits.
-- [`.claude/skills/laravel-rust-bridge/references/sidecar-optimization.md`](.claude/skills/laravel-rust-bridge/references/sidecar-optimization.md): embedding `laravel_rust_bridge_sidecar`, `SidecarModule`, persistent Unix sockets (`0600`), constant-time auth, `SafeDnsResolver` SSRF blocking, and `CircuitBreakerTransport`.
+### 1. Native `ext-php-rs` (`examples/image-variants`, `1920x1080` PNG → `[768, 960, 1536]` WebP, 30 iterations)
+
+Each preset (`effort = 4` and `effort = 2`) was run in its own paired three-tier benchmark (`benchmarks/results-latest.json` and `benchmarks/results-effort2.json`). Both paired PHP GD baselines are shown below so the speedup denominators stay explicit:
+
+| Run & Tier | Mean wall (ms) | p95 wall (ms) | CPU / iter (ms) | Gain vs Paired GD Baseline |
+| --- | ---: | ---: | ---: | --- |
+| **Run A (`effort = 4`):** Pure PHP GD baseline (`results-latest.json`) | `131.205` | `137.186` | `130.767` | Run A baseline |
+| **Run A:** PHP → `ext-php-rs` (`effort = 4`, strict GD parity) | **`57.793`** | **`58.419`** | **`94.724`** | **`2.27x` mean** (`2.35x` p95, `1.38x` CPU) |
+| **Run B (`effort = 2`):** Pure PHP GD baseline (`results-effort2.json`) | `146.227` | `290.091` | `136.822` | Run B baseline |
+| **Run B:** PHP → `ext-php-rs` (`effort = 2`, fast Horizon preset) | **`35.512`** | **`35.928`** | **`57.677`** | **`4.12x` vs Run B GD (`146.227 ms`)** · **`3.70x` vs Run A GD (`131.205 ms`)** · `+55 µs` FFI delta |
+
+### 2. Tokio Sidecar Concurrency (`examples/async-fanout`, `100,000 × 1s` Async Jobs)
+
+| Runner | Jobs | Wall (ms) | Peak Mem (MB) | Bytes / Job |
+| --- | ---: | ---: | ---: | ---: |
+| PHP sequential (exact math) | `100,000` | `100,000,000` (`27h 46m`) | n/a | n/a |
+| PHP 8.4 Fibers | `10,000` | `1,055.5` | `168.00` | `17,406` |
+| **PHP → Tokio sidecar** | **`100,000`** | **`1,079.3`** | **`48.34`** | **`368` (`47.3x` smaller)** |
+
+### 3. First-Party `laravel-rust =0.1.4` HTTP (`examples/laravel-http`, `200 × 100ms` Concurrent Requests)
+
+- **PHP `curl_multi` (`Http::pool`):** `138.9 ms` wall, `10.50 ms` PHP CPU.
+- **PHP → `laravel-rust-http-sidecar`:** **`112.8 ms` wall (`1.23x` faster)**, **`1.19 ms` PHP CPU (`8.8x` less PHP CPU)**.
+
+Run the benchmarks yourself:
+
+```bash
+php benchmarks/run_all.php --iterations=30 --warmup=5 --effort=4 --profile
+php benchmarks/run_all.php --iterations=30 --warmup=5 --effort=2 --profile
+NO_PROXY=127.0.0.1,localhost php benchmarks/run_concurrency_bench.php
+```
+
+---
+
+## PHP & Laravel Compatibility
+
+The pure Composer package (`src/`) requires **PHP `^8.2`** and **Laravel `11 / 12 / 13`**.
+
+| PHP Version | `ZEND_MODULE_API` | Laravel Versions | Bridge Core (`src/`) | Tokio Sidecars | Native `ext-php-rs` (`0.17.1`) |
+| --- | --- | --- | --- | --- | --- |
+| **PHP 8.2** | `20220829` | Laravel 11, 12 | Supported | Supported (no rebuild) | Supported (compile with `php8.2-dev`) |
+| **PHP 8.3** | `20230831` | Laravel 11, 12 | Supported | Supported (no rebuild) | Supported (compile with `php8.3-dev`) |
+| **PHP 8.4** | `20240924` | Laravel 11, 12, 13 | Supported & tested | Supported & benchmarked | Supported, tested & benchmarked |
+| **PHP 8.5** | `20250925` | Laravel 12, 13 | Supported & lint-verified | Supported (no rebuild) | Supported (compile with `php8.5-dev`) |
+| **PHP 8.6** | `20260924` | Future / dev | Supported & lint-verified | Supported (no rebuild) | Supported (compile with `php8.6-dev`) |
+
+> **Why sidecars survive PHP upgrades untouched:** A Tokio sidecar communicates over NDJSON RPC v1 and never links against `libphp`. Upgrading PHP 8.2 → 8.4 → 8.5 requires zero sidecar changes. For `ext-php-rs` extensions, download the matching release binary or rebuild once per target PHP minor version with `PHP=/usr/bin/php8.X PHP_CONFIG=/usr/bin/php-config8.X cargo build --release`.
+
+---
+
+## Download Prebuilt Binaries (Linux, macOS, Windows)
+
+Every tagged release (`v*`) builds, smoke-tests, checksums (`SHA256SUMS.txt`), and attaches ready-to-run binaries to **[GitHub Releases](https://github.com/olgunozoktas/laravel-rust-bridge/releases/latest)** via [`.github/workflows/release-binaries.yml`](.github/workflows/release-binaries.yml):
+
+| Platform | Tokio Sidecars *(any PHP 8.2–8.6)* | Native `ext-php-rs` Extension (`examples/image-variants`) |
+| --- | --- | --- |
+| **Linux `x86_64`** | `laravel-rust-http-sidecar-linux-x86_64`<br>`laravel-rust-async-fanout-sidecar-linux-x86_64` | `liblaravel_rust_image_variants-linux-x86_64-php8.{2,3,4,5}-nts.so` |
+| **Linux `arm64`** | `laravel-rust-http-sidecar-linux-arm64`<br>`laravel-rust-async-fanout-sidecar-linux-arm64` | `liblaravel_rust_image_variants-linux-arm64-php8.{2,3,4,5}-nts.so` |
+| **macOS Apple Silicon (`arm64`)** | `laravel-rust-http-sidecar-macos-arm64`<br>`laravel-rust-async-fanout-sidecar-macos-arm64` | `liblaravel_rust_image_variants-macos-arm64-php8.{2,3,4,5}-nts.dylib` |
+| **macOS Intel (`x86_64`)** | `laravel-rust-http-sidecar-macos-x86_64`<br>`laravel-rust-async-fanout-sidecar-macos-x86_64` | `liblaravel_rust_image_variants-macos-x86_64-php8.{2,3,4,5}-nts.dylib` |
+| **Windows `x86_64` (NTS)** | `laravel-rust-http-sidecar-windows-x86_64.exe`<br>`laravel-rust-async-fanout-sidecar-windows-x86_64.exe` | `laravel_rust_image_variants-windows-x86_64-php8.{2,3,4}-nts.dll` |
+
+Verify checksums and load a downloaded binary immediately:
+
+```bash
+# Verify SHA-256 checksum
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# Load native extension for a single PHP command (or add `extension=/path/to/lib...` to php.ini)
+php -d extension=/absolute/path/to/liblaravel_rust_image_variants-linux-x86_64-php8.4-nts.so artisan rust-bridge:status --no-probe
+
+# Or run a prebuilt Tokio sidecar (no php.ini change needed)
+chmod +x laravel-rust-http-sidecar-linux-x86_64
+./laravel-rust-http-sidecar-linux-x86_64 --listen tcp://127.0.0.1:7878
+```
+
+---
+
+## Requirements
+
+You do **not** need Rust installed on your machine if you download prebuilt binaries from [GitHub Releases](https://github.com/olgunozoktas/laravel-rust-bridge/releases/latest).
+
+| Use Case | Required on Your Machine |
+| --- | --- |
+| **PHP Bridge + Prebuilt Binaries** *(no compiling)* | **PHP `8.2–8.6`** (`ext-json`), **Composer `2.x`**, **Laravel `11 / 12 / 13`**. Optional: `ext-gd` (with WebP) only if you want the pure-PHP fallback in `examples/image-variants`. |
+| **Compile Tokio Sidecars from Source** *(Linux, macOS, Windows)* | **Rust `1.99+`** (`rustup` / `cargo`, Rust 2024 edition). Zero PHP headers and zero `libclang` needed. |
+| **Compile Native `ext-php-rs` Extensions (`.so` / `.dylib` / `.dll`) from Source** | **Linux:** Rust `1.99+`, `php8.x-dev` (`php-config`), `clang`, `libclang-dev`, `pkg-config`.<br>**macOS:** Rust `1.99+`, Homebrew `php` (`php-config`), Xcode Command Line Tools (`libclang`).<br>**Windows:** Rust `nightly` (for `abi_vectorcall`) + `rust-lld` linker, LLVM (`libclang.dll`), PHP `8.2–8.4` NTS (`ext-php-rs` downloads the matching PHP DevelPack automatically). |
 
 ---
 
@@ -371,54 +398,13 @@ Full Linux `phpenmod`, `php8.4-fpm`, Horizon restart, and macOS instructions: **
 
 ---
 
-## Benchmarks
+## AI Agent Skill
 
-Measured uncontended on 2026-12-02 (macOS `arm64`, PHP `8.4.24`, Rust `1.99.1 --release`):
+This repository ships a dedicated agent skill at **[`.claude/skills/laravel-rust-bridge/SKILL.md`](.claude/skills/laravel-rust-bridge/SKILL.md)** with focused optimization and security references:
 
-### 1. Native `ext-php-rs` (`examples/image-variants`, `1920x1080` PNG → `[768, 960, 1536]` WebP, 30 iterations)
-
-Each preset (`effort = 4` and `effort = 2`) was run in its own paired three-tier benchmark (`benchmarks/results-latest.json` and `benchmarks/results-effort2.json`). Both paired PHP GD baselines are shown below so the speedup denominators stay explicit:
-
-| Run & Tier | Mean wall (ms) | p95 wall (ms) | CPU / iter (ms) | Gain vs Paired GD Baseline |
-| --- | ---: | ---: | ---: | --- |
-| **Run A (`effort = 4`):** Pure PHP GD baseline (`results-latest.json`) | `131.205` | `137.186` | `130.767` | Run A baseline |
-| **Run A:** PHP → `ext-php-rs` (`effort = 4`, strict GD parity) | **`57.793`** | **`58.419`** | **`94.724`** | **`2.27x` mean** (`2.35x` p95, `1.38x` CPU) |
-| **Run B (`effort = 2`):** Pure PHP GD baseline (`results-effort2.json`) | `146.227` | `290.091` | `136.822` | Run B baseline |
-| **Run B:** PHP → `ext-php-rs` (`effort = 2`, fast Horizon preset) | **`35.512`** | **`35.928`** | **`57.677`** | **`4.12x` vs Run B GD (`146.227 ms`)** · **`3.70x` vs Run A GD (`131.205 ms`)** · `+55 µs` FFI delta |
-
-### 2. Tokio Sidecar Concurrency (`examples/async-fanout`, `100,000 × 1s` Async Jobs)
-
-| Runner | Jobs | Wall (ms) | Peak Mem (MB) | Bytes / Job |
-| --- | ---: | ---: | ---: | ---: |
-| PHP sequential (exact math) | `100,000` | `100,000,000` (`27h 46m`) | n/a | n/a |
-| PHP 8.4 Fibers | `10,000` | `1,055.5` | `168.00` | `17,406` |
-| **PHP → Tokio sidecar** | **`100,000`** | **`1,079.3`** | **`48.34`** | **`368` (`47.3x` smaller)** |
-
-### 3. First-Party `laravel-rust =0.1.4` HTTP (`examples/laravel-http`, `200 × 100ms` Concurrent Requests)
-
-- **PHP `curl_multi` (`Http::pool`):** `138.9 ms` wall, `10.50 ms` PHP CPU.
-- **PHP → `laravel-rust-http-sidecar`:** **`112.8 ms` wall (`1.23x` faster)**, **`1.19 ms` PHP CPU (`8.8x` less PHP CPU)**.
-
-Run the benchmarks yourself:
-
-```bash
-php benchmarks/run_all.php --iterations=30 --warmup=5 --effort=4 --profile
-php benchmarks/run_all.php --iterations=30 --warmup=5 --effort=2 --profile
-NO_PROXY=127.0.0.1,localhost php benchmarks/run_concurrency_bench.php
-```
-
----
-
-## Verification & Tests
-
-```bash
-# Rust workspace tests
-cargo test --release -p laravel-rust-bridge-sidecar -p bridge-image-variants -p bridge-async-fanout -p bridge-laravel-http
-
-# Package Pest suite (without and with native extension)
-php vendor/bin/pest
-php -d extension=./target/release/liblaravel_rust_image_variants.dylib vendor/bin/pest
-```
+- [`.claude/skills/laravel-rust-bridge/SKILL.md`](.claude/skills/laravel-rust-bridge/SKILL.md): transport selection workflow (`ext-php-rs` vs Tokio sidecar), SOLID registration, and build/verification commands.
+- [`.claude/skills/laravel-rust-bridge/references/ext-php-rs-optimization.md`](.claude/skills/laravel-rust-bridge/references/ext-php-rs-optimization.md): zero-copy `BinarySlice`/`Binary`, `catch_unwind` panic guards, bounded worker pools, thread-local buffer reuse, ABI versioning, and decompression-bomb limits.
+- [`.claude/skills/laravel-rust-bridge/references/sidecar-optimization.md`](.claude/skills/laravel-rust-bridge/references/sidecar-optimization.md): embedding `laravel_rust_bridge_sidecar`, `SidecarModule`, persistent Unix sockets (`0600`), constant-time auth, `SafeDnsResolver` SSRF blocking, and `CircuitBreakerTransport`.
 
 ---
 
@@ -438,6 +424,21 @@ Browse the complete index at **[`docs/README.md`](docs/README.md)**:
 | [`docs/adr/0001-dual-transport-and-laravel-rust-integration.md`](docs/adr/0001-dual-transport-and-laravel-rust-integration.md) | Architecture Decision Record for dual transport & `laravel-rust` |
 | [`docs/laravel-rust-ecosystem-audit.md`](docs/laravel-rust-ecosystem-audit.md) | Verified public APIs and features of official `laravel-rust` crates |
 
+---
+
+## Verification & Tests
+
+```bash
+# Rust workspace tests
+cargo test --release -p laravel-rust-bridge-sidecar -p bridge-image-variants -p bridge-async-fanout -p bridge-laravel-http
+
+# Package Pest suite (without and with native extension)
+php vendor/bin/pest
+php -d extension=./target/release/liblaravel_rust_image_variants.dylib vendor/bin/pest
+```
+
+---
+
 ## More products by the same author
 
 Other production web applications and developer tools maintained by the same author:
@@ -448,6 +449,8 @@ Other production web applications and developer tools maintained by the same aut
 | <img src="assets/logos/findutils.svg" width="24" height="24" alt="FindUtils" /> | [**FindUtils**](https://findutils.com) | 460+ free browser tools — converters, formatters, PDF tools, generators, and calculators with no signup and local-first browser processing. |
 | <img src="assets/logos/emojifavicons.svg" width="24" height="24" alt="Emoji Favicons" /> | [**Emoji Favicons**](https://emojifavicons.com) | Turn any of 3,773 Unicode emojis into an edge-hosted SVG, PNG, or ICO favicon with one `<link>` tag and a documented API. |
 | <img src="assets/logos/datavisitors.svg" width="24" height="24" alt="DataVisitors" /> | [**DataVisitors**](https://datavisitors.com) | Privacy-first software analytics for websites, apps, and servers — no cookies on visitors by default, tracking sources, behavior, and conversions. |
+
+---
 
 ## License
 
