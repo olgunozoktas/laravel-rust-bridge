@@ -3,16 +3,18 @@
 //! (oversized frame, malformed JSON, repeated auth failures, blank lines).
 
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
 #[cfg(test)]
 use super::DEFAULT_MAX_RESPONSE_BYTES;
 use super::{GRACEFUL_DRAIN_TIMEOUT, MAX_LINE_BYTES};
-use crate::auth::zeroize_bytes;
+use crate::auth::{zeroize_bytes, zeroize_slice};
 use crate::protocol::{ModuleRegistry, RpcResponse, WireResponse};
 
 /// Initial read/write buffer capacity per persistent client connection (64 KiB).
@@ -65,22 +67,130 @@ pub const fn effective_write_timeout_ms(idle_ms: u64, cap_ms: u64) -> u64 {
     if cap_ms < idle_ms { cap_ms } else { idle_ms }
 }
 
-/// Per-connection NDJSON byte buffer that volatile-zeroizes its bytes before clearing or dropping
-/// whenever sidecar shared-secret authentication is enabled.
-struct LineBuf {
-    inner: Vec<u8>,
+/// Buffered reader that volatile-zeroizes consumed bytes immediately and scrubs its entire fixed
+/// heap buffer on [`Drop`] whenever sidecar shared-secret authentication is enabled.
+pub(super) struct ZeroizingBufReader<R> {
+    inner: R,
+    buf: Box<[u8]>,
+    pos: usize,
+    cap: usize,
+    zeroize: bool,
+}
+
+impl<R> ZeroizingBufReader<R> {
+    pub(super) fn with_capacity(capacity: usize, inner: R, zeroize: bool) -> Self {
+        Self {
+            inner,
+            buf: vec![0u8; capacity.max(1)].into_boxed_slice(),
+            pos: 0,
+            cap: 0,
+            zeroize,
+        }
+    }
+
+    pub(super) fn buffer(&self) -> &[u8] {
+        &self.buf[self.pos..self.cap]
+    }
+
+    pub(super) fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
+    #[cfg(test)]
+    pub(super) fn raw_backing_slice(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl<R> Drop for ZeroizingBufReader<R> {
+    fn drop(&mut self) {
+        if self.zeroize {
+            zeroize_slice(&mut self.buf);
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ZeroizingBufReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos == self.cap && buf.remaining() >= self.buf.len() {
+            return Pin::new(&mut self.inner).poll_read(cx, buf);
+        }
+        let avail = match self.as_mut().poll_fill_buf(cx) {
+            Poll::Ready(Ok(avail)) => avail,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        };
+        let to_copy = avail.len().min(buf.remaining());
+        buf.put_slice(&avail[..to_copy]);
+        self.consume(to_copy);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncBufRead for ZeroizingBufReader<R> {
+    fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+        let this = self.get_mut();
+        if this.pos >= this.cap {
+            this.pos = 0;
+            this.cap = 0;
+            let mut read_buf = ReadBuf::new(&mut this.buf);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => {
+                    this.cap = read_buf.filled().len();
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(&this.buf[this.pos..this.cap]))
+    }
+
+    fn consume(self: Pin<&mut Self>, amt: usize) {
+        let this = self.get_mut();
+        let new_pos = this.pos.saturating_add(amt).min(this.cap);
+        if this.zeroize && new_pos > this.pos {
+            zeroize_slice(&mut this.buf[this.pos..new_pos]);
+        }
+        this.pos = new_pos;
+        if this.pos == this.cap {
+            this.pos = 0;
+            this.cap = 0;
+        }
+    }
+}
+
+/// Per-connection NDJSON byte buffer that volatile-zeroizes its bytes before clearing, growing,
+/// shrinking, or dropping whenever sidecar shared-secret authentication is enabled.
+pub(super) struct LineBuf {
+    pub(super) inner: Vec<u8>,
     zeroize: bool,
 }
 
 impl LineBuf {
-    fn with_capacity(capacity: usize, zeroize: bool) -> Self {
+    pub(super) fn with_capacity(capacity: usize, zeroize: bool) -> Self {
         Self {
             inner: Vec::with_capacity(capacity),
             zeroize,
         }
     }
 
-    fn clear(&mut self) {
+    pub(super) fn extend_from_slice(&mut self, data: &[u8]) {
+        if self.zeroize && self.inner.len().saturating_add(data.len()) > self.inner.capacity() {
+            let needed = self.inner.len().saturating_add(data.len());
+            let new_cap = needed.max(self.inner.capacity().saturating_mul(2));
+            let mut new_buf = Vec::with_capacity(new_cap);
+            new_buf.extend_from_slice(&self.inner);
+            zeroize_bytes(&mut self.inner);
+            self.inner = new_buf;
+        }
+        self.inner.extend_from_slice(data);
+    }
+
+    pub(super) fn clear(&mut self) {
         if self.zeroize {
             zeroize_bytes(&mut self.inner);
         } else {
@@ -102,6 +212,36 @@ impl Drop for LineBuf {
             zeroize_bytes(&mut self.inner);
         }
     }
+}
+
+/// Cancel-safe bounded NDJSON line reader into [`LineBuf`]: reads at most `max_remaining` bytes
+/// up to and including `b'\n'`, volatile-zeroizing consumed slices in [`ZeroizingBufReader`] and
+/// any replaced backing buffer on [`LineBuf`] growth.
+async fn read_line_into<R: AsyncRead + Unpin>(
+    reader: &mut ZeroizingBufReader<R>,
+    line_buf: &mut LineBuf,
+    mut max_remaining: usize,
+) -> io::Result<usize> {
+    let mut total = 0usize;
+    while max_remaining > 0 {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            break;
+        }
+        let window = &avail[..avail.len().min(max_remaining)];
+        let (consume_len, found_nl) = match window.iter().position(|&b| b == b'\n') {
+            Some(idx) => (idx + 1, true),
+            None => (window.len(), false),
+        };
+        line_buf.extend_from_slice(&window[..consume_len]);
+        Pin::new(&mut *reader).consume(consume_len);
+        total += consume_len;
+        max_remaining -= consume_len;
+        if found_nl {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 fn compute_write_timeout(
@@ -190,10 +330,12 @@ pub(super) async fn handle_connection_with_limit<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // A connection runs its requests one after another (read a line, then write its answer), so one `BufReader` owns
-    // the whole stream and writes pass through it. `tokio::io::split` would add a lock to each read and each write.
-    let mut reader = BufReader::with_capacity(CONNECTION_BUFFER_BYTES, stream);
+    // A connection runs its requests one after another (read a line, then write its answer), so one
+    // `ZeroizingBufReader` owns the whole stream and writes pass through it. `tokio::io::split` would add a
+    // lock to each read and each write, while `ZeroizingBufReader` volatile-zeroizes consumed/dropped auth bytes.
     let auth_enabled = registry.is_auth_enabled();
+    let mut reader =
+        ZeroizingBufReader::with_capacity(CONNECTION_BUFFER_BYTES, stream, auth_enabled);
     let mut line_buf = LineBuf::with_capacity(4096, auth_enabled);
     let mut write_buf = Vec::with_capacity(4096);
     let mut pending_holds = Vec::new();
@@ -247,14 +389,14 @@ where
         let mut read_bytes = line_buf.inner.len();
         if !line_buf.inner.ends_with(b"\n") {
             // Strictly cap frame allocation to MAX_LINE_BYTES + 1 before reading from the socket.
-            // `read_until(b'\n', &mut Vec<u8>)` is cancel-safe under `tokio::select!` and never rejects
-            // oversized lines that split a multi-byte UTF-8 character at the byte limit.
-            let max_remaining = (MAX_LINE_BYTES + 1).saturating_sub(line_buf.inner.len()) as u64;
+            // `read_line_into` is cancel-safe under `tokio::select!`, zeroizes consumed/grown buffers,
+            // and never rejects oversized lines that split a multi-byte UTF-8 character at the byte limit.
+            let max_remaining = (MAX_LINE_BYTES + 1).saturating_sub(line_buf.inner.len());
             let read_result = if drain_deadline.is_some() {
-                tokio::time::timeout(read_timeout, async {
-                    let mut bounded = (&mut reader).take(max_remaining);
-                    bounded.read_until(b'\n', &mut line_buf.inner).await
-                })
+                tokio::time::timeout(
+                    read_timeout,
+                    read_line_into(&mut reader, &mut line_buf, max_remaining),
+                )
                 .await
             } else {
                 tokio::select! {
@@ -286,10 +428,10 @@ where
                         }
                         continue;
                     }
-                    res = tokio::time::timeout(read_timeout, async {
-                        let mut bounded = (&mut reader).take(max_remaining);
-                        bounded.read_until(b'\n', &mut line_buf.inner).await
-                    }) => res,
+                    res = tokio::time::timeout(
+                        read_timeout,
+                        read_line_into(&mut reader, &mut line_buf, max_remaining),
+                    ) => res,
                 }
             };
 
@@ -489,6 +631,7 @@ where
             sync_shutdown_deadline(&shutdown, &mut shutdown_closed, &mut drain_deadline).is_some();
 
         let is_unauthorized = response.is_unauthorized();
+        let is_invalid_request_id = response.is_invalid_request_id();
 
         append_wire_response(&mut write_buf, &response, max_response_bytes)?;
         drop(response);
@@ -497,6 +640,7 @@ where
         }
 
         let flush_now = is_unauthorized
+            || is_invalid_request_id
             || shutting_down
             || reader.buffer().is_empty()
             || write_buf.len() >= CONNECTION_BUFFER_BYTES;
@@ -512,6 +656,12 @@ where
             };
             flush_write_buf(reader.get_mut(), &mut write_buf, wt).await?;
             pending_holds.clear();
+        }
+
+        if is_invalid_request_id {
+            // Mirror FRAME_TOO_LARGE and MALFORMED_JSON (and PHP SidecarTransport::REQUEST_REJECTION_CODES):
+            // close the connection after flushing the empty-id rejection frame.
+            break;
         }
 
         if is_unauthorized {
@@ -543,6 +693,12 @@ struct BoundedFrameWriter<'a> {
 
 impl io::Write for BoundedFrameWriter<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.iter().any(|&b| b == b'\n' || b == b'\r') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "NDJSON response frame payload cannot contain raw CR/LF bytes",
+            ));
+        }
         let max_payload = self.max_frame_bytes.saturating_sub(1);
         let written = self.buf.len().saturating_sub(self.start_len);
         if written > max_payload {
@@ -575,7 +731,7 @@ fn append_response(
     append_serializable_response(write_buf, &response.id, response, max_response_bytes)
 }
 
-fn append_wire_response(
+pub(super) fn append_wire_response(
     write_buf: &mut Vec<u8>,
     response: &WireResponse,
     max_response_bytes: usize,

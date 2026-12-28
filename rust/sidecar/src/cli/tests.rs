@@ -275,3 +275,14 @@ fn v070_validates_max_connections_upper_bound_max_frame_response_bytes_and_take_
     assert!(guard.verify(Some("moved-secret")));
     assert!(!guard.verify(Some("wrong")));
 }
+
+#[test]
+fn v090_auth_token_env_trims_surrounding_whitespace() {
+    let env = |name: &str| (name == "PADDED_TOKEN").then(|| "  \tmy-secret-value\r\n ".to_owned());
+    let mut options = CommonOptions::new("tcp://127.0.0.1:1", &no_env);
+    accept_all(&mut options, &["--auth-token-env", "PADDED_TOKEN"], &env).unwrap();
+    assert_eq!(options.auth_token.as_deref(), Some("my-secret-value"));
+    let guard = options.take_auth_guard();
+    assert!(guard.verify(Some("my-secret-value")));
+    assert!(!guard.verify(Some("  \tmy-secret-value\r\n ")));
+}

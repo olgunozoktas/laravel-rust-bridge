@@ -119,8 +119,8 @@ final class PipelinedExchange
     }
 
     /**
-     * Detects whether a captured `stream_select()` warning indicates `EINTR` (errno 4), across both
-     * English and localized libc error strings.
+     * Detects whether a captured stream I/O warning indicates `EINTR` (errno 4), across English,
+     * localized libc strings, `[4]`, and `errno=4` formatting.
      */
     public static function isInterruptedSystemCall(?string $warningMessage): bool
     {
@@ -130,7 +130,20 @@ final class PipelinedExchange
 
         return stripos($warningMessage, 'Interrupted system call') !== false
             || str_contains($warningMessage, '[4]')
+            || (bool) preg_match('/\berrno\s*=\s*4\b/i', $warningMessage)
             || (bool) preg_match('/\bEINTR\b/i', $warningMessage);
+    }
+
+    /**
+     * Detects whether a `stream_select()` warning indicates the OS `FD_SETSIZE` (1024) descriptor limit.
+     */
+    public static function isFdSetSizeError(?string $warningMessage): bool
+    {
+        if ($warningMessage === null || $warningMessage === '') {
+            return false;
+        }
+
+        return stripos($warningMessage, 'FD_SETSIZE') !== false;
     }
 
     /**
@@ -181,8 +194,16 @@ final class PipelinedExchange
         $canWrite = true;
         $stop = null;
         $unexpectedBytes = false;
+        $usePollingFallback = false;
+        $pollBackoffUs = 100;
+        $ioWarning = null;
 
         stream_set_blocking($stream, false);
+        set_error_handler(static function (int $severity, string $message) use (&$ioWarning): bool {
+            $ioWarning = $message;
+
+            return true;
+        });
 
         try {
             while (count($lines) < $frameCount) {
@@ -191,42 +212,49 @@ final class PipelinedExchange
                     $stop = 'timeout';
                     break;
                 }
-                $seconds = intdiv($remainingNs, 1_000_000_000);
-                $microseconds = intdiv($remainingNs % 1_000_000_000, 1_000);
-                if ($seconds === 0) {
-                    $microseconds = self::clampMicros($microseconds);
-                }
 
-                $read = [$stream];
-                $write = $canWrite && $frameIdx < $frameCount ? [$stream] : [];
-                $except = null;
+                $shouldWrite = $canWrite && $frameIdx < $frameCount;
+                $readReady = true;
+                $writeReady = $shouldWrite;
 
-                $selectWarning = null;
-                set_error_handler(static function (int $severity, string $message) use (&$selectWarning): bool {
-                    $selectWarning = $message;
-
-                    return true;
-                });
-                try {
-                    $ready = stream_select($read, $write, $except, $seconds, $microseconds);
-                } finally {
-                    restore_error_handler();
-                }
-
-                if ($ready === false) {
-                    if (self::isInterruptedSystemCall($selectWarning)) {
-                        // Retry EINTR cleanly under the shared monotonic $deadlineNs without clobbering error_get_last().
-                        continue;
+                if (! $usePollingFallback) {
+                    $seconds = intdiv($remainingNs, 1_000_000_000);
+                    $microseconds = intdiv($remainingNs % 1_000_000_000, 1_000);
+                    if ($seconds === 0) {
+                        $microseconds = self::clampMicros($microseconds);
                     }
-                    $stop = 'closed';
-                    break;
-                }
-                if ($ready === 0) {
-                    $stop = 'timeout';
-                    break;
+
+                    $read = [$stream];
+                    $write = $shouldWrite ? [$stream] : [];
+                    $except = null;
+
+                    $ioWarning = null;
+                    $ready = stream_select($read, $write, $except, $seconds, $microseconds);
+
+                    if ($ready === false) {
+                        if (self::isInterruptedSystemCall($ioWarning)) {
+                            // Retry EINTR cleanly under the shared monotonic $deadlineNs without clobbering error_get_last().
+                            continue;
+                        }
+                        if (self::isFdSetSizeError($ioWarning)) {
+                            // Switch to bounded non-blocking polling when the socket FD exceeds FD_SETSIZE (1024).
+                            $usePollingFallback = true;
+                        } else {
+                            $stop = 'closed';
+                            break;
+                        }
+                    } elseif ($ready === 0) {
+                        $stop = 'timeout';
+                        break;
+                    } else {
+                        $readReady = $read !== [];
+                        $writeReady = $write !== [];
+                    }
                 }
 
-                if ($write !== []) {
+                $madeProgress = false;
+
+                if ($writeReady) {
                     $frame = $frames[$frameIdx];
                     $remainingInFrame = strlen($frame) - $frameOffset;
 
@@ -244,11 +272,17 @@ final class PipelinedExchange
                         }
                     }
 
-                    $written = @fwrite($stream, $chunk);
-                    if ($written === false || ($written === 0 && (feof($stream) || ++$zeroWrites >= 3))) {
-                        // The peer closed its side or the socket is unwriteable: stop writing and drain any remaining replies.
+                    $ioWarning = null;
+                    $written = fwrite($stream, $chunk);
+                    if (($written === false || $written === 0) && self::isInterruptedSystemCall($ioWarning)) {
+                        // EINTR on fwrite: keep $canWrite enabled and retry cleanly under $deadlineNs.
+                        $madeProgress = true;
+                    } elseif ($written === false || ($written === 0 && (feof($stream) || (! $usePollingFallback && ++$zeroWrites >= 3)))) {
+                        // The peer closed its side or the socket is unwriteable: stop writing and drain any replies
+                        // already sent for earlier frames, then fast-fail rather than stalling until $timeoutSeconds.
                         $canWrite = false;
                     } elseif ($written > 0) {
+                        $madeProgress = true;
                         $zeroWrites = 0;
                         $advance = $written;
                         while ($advance > 0 && $frameIdx < $frameCount) {
@@ -265,78 +299,105 @@ final class PipelinedExchange
                     }
                 }
 
-                if ($read === []) {
-                    continue;
-                }
+                if ($readReady) {
+                    // Read until the socket has no more bytes: one stream_select() call per burst of replies, not per chunk.
+                    // Check $deadlineNs inside the loop so a continuously readable peer cannot extend past timeoutSeconds.
+                    // Break immediately on non-EINTR fread() === false (I/O error) so we never busy-spin when feof() stays false.
+                    $receivedBytes = false;
+                    $readError = false;
+                    while (true) {
+                        if (hrtime(true) >= $deadlineNs) {
+                            $stop = 'timeout';
+                            break 2;
+                        }
 
-                // Read until the socket has no more bytes: one stream_select() call per burst of replies, not per chunk.
-                // Check $deadlineNs inside the loop so a continuously readable peer cannot extend past timeoutSeconds.
-                // Break immediately on fread() === false (I/O error) so we never busy-spin when feof() stays false.
-                $receivedBytes = false;
-                $readError = false;
-                while (true) {
-                    if (hrtime(true) >= $deadlineNs) {
-                        $stop = 'timeout';
-                        break 2;
-                    }
+                        $ioWarning = null;
+                        $chunk = fread($stream, self::READ_CHUNK_BYTES);
+                        if ($chunk === false) {
+                            if (self::isInterruptedSystemCall($ioWarning)) {
+                                continue;
+                            }
+                            $readError = true;
+                            break;
+                        }
+                        if ($chunk === '') {
+                            break;
+                        }
 
-                    $chunk = @fread($stream, self::READ_CHUNK_BYTES);
-                    if ($chunk === false) {
-                        $readError = true;
-                        break;
-                    }
-                    if ($chunk === '') {
-                        break;
-                    }
+                        $receivedBytes = true;
+                        $madeProgress = true;
+                        $scanFrom = strlen($buffer);
+                        $buffer .= $chunk;
+                        $lineStart = 0;
 
-                    $receivedBytes = true;
-                    $scanFrom = strlen($buffer);
-                    $buffer .= $chunk;
-                    $lineStart = 0;
+                        while (($newline = strpos($buffer, "\n", $scanFrom)) !== false) {
+                            $lineLen = $newline - $lineStart + 1;
+                            if ($lineLen > $limit) {
+                                $stop = 'too_large';
+                                break 3;
+                            }
+                            if (($totalResponseBytes + $lineLen) > $maxBatchResponseBytes) {
+                                $stop = 'batch_too_large';
+                                break 3;
+                            }
 
-                    while (($newline = strpos($buffer, "\n", $scanFrom)) !== false) {
-                        $lineLen = $newline - $lineStart + 1;
-                        if ($lineLen > $limit) {
+                            $lines[] = substr($buffer, $lineStart, $lineLen);
+                            $totalResponseBytes += $lineLen;
+                            $lineStart = $newline + 1;
+                            $scanFrom = $lineStart;
+
+                            // Each frame has its reply: keep no more lines. Bytes after it belong to no request.
+                            if (count($lines) === $frameCount) {
+                                $unexpectedBytes = $lineStart < strlen($buffer);
+                                $buffer = '';
+                                break 3;
+                            }
+                        }
+
+                        if ($lineStart > 0) {
+                            $buffer = (string) substr($buffer, $lineStart);
+                        }
+                        if (strlen($buffer) > $limit) {
                             $stop = 'too_large';
-                            break 3;
+                            break 2;
                         }
-                        if (($totalResponseBytes + $lineLen) > $maxBatchResponseBytes) {
+                        if (($totalResponseBytes + strlen($buffer)) > $maxBatchResponseBytes) {
                             $stop = 'batch_too_large';
-                            break 3;
-                        }
-
-                        $lines[] = substr($buffer, $lineStart, $lineLen);
-                        $totalResponseBytes += $lineLen;
-                        $lineStart = $newline + 1;
-                        $scanFrom = $lineStart;
-
-                        // Each frame has its reply: keep no more lines. Bytes after it belong to no request.
-                        if (count($lines) === $frameCount) {
-                            $unexpectedBytes = $lineStart < strlen($buffer);
-                            $buffer = '';
-                            break 3;
+                            break 2;
                         }
                     }
 
-                    if ($lineStart > 0) {
-                        $buffer = (string) substr($buffer, $lineStart);
-                    }
-                    if (strlen($buffer) > $limit) {
-                        $stop = 'too_large';
-                        break 2;
-                    }
-                    if (($totalResponseBytes + strlen($buffer)) > $maxBatchResponseBytes) {
-                        $stop = 'batch_too_large';
-                        break 2;
+                    if ($readError || (! $receivedBytes && feof($stream))) {
+                        $stop = 'closed';
+                        break;
                     }
                 }
 
-                if ($readError || (! $receivedBytes && feof($stream))) {
-                    $stop = 'closed';
-                    break;
+                // Fast-fail once writes aborted and every reply for already-transmitted frames has been drained.
+                if (! $canWrite && count($lines) < $frameCount) {
+                    $maxPossibleReplies = $frameIdx + ($frameOffset > 0 ? 1 : 0);
+                    if (count($lines) >= $maxPossibleReplies) {
+                        $stop = 'closed';
+                        break;
+                    }
+                }
+
+                if ($usePollingFallback && count($lines) < $frameCount) {
+                    if ($madeProgress) {
+                        $pollBackoffUs = 100;
+                    } else {
+                        $remUs = intdiv(max(0, $deadlineNs - hrtime(true)), 1_000);
+                        if ($remUs <= 0) {
+                            $stop = 'timeout';
+                            break;
+                        }
+                        usleep(min($pollBackoffUs, $remUs));
+                        $pollBackoffUs = min(5_000, $pollBackoffUs * 2);
+                    }
                 }
             }
         } finally {
+            restore_error_handler();
             if (is_resource($stream)) {
                 stream_set_blocking($stream, true);
             }

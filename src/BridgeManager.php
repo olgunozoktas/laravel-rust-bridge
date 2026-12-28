@@ -158,11 +158,18 @@ final class BridgeManager
     }
 
     /**
-     * Clears memoized module instances (e.g. between Laravel Octane requests).
+     * Clears memoized module instances (e.g. between Laravel Octane requests) and disconnects
+     * isolated sandbox sidecar transports without dropping root persistent connections.
      */
-    public function flushResolvedModules(): void
+    public function flushResolvedModules(?Application $sandbox = null): void
     {
         $this->resolvedModules = [];
+
+        if ($sandbox !== null && $sandbox !== $this->app) {
+            $this->sidecars->disconnectSandbox($sandbox);
+        } else {
+            $this->sidecars->disconnectAllSandboxes();
+        }
     }
 
     /**

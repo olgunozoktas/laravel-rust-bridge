@@ -12,6 +12,7 @@ use Olgun\RustBridge\Contracts\SidecarTransportInterface;
 use Olgun\RustBridge\Data\SidecarEndpointConfig;
 use Olgun\RustBridge\Support\CircuitBreakerTransport;
 use Throwable;
+use WeakMap;
 
 /**
  * Factory and Flyweight manager for named Rust sidecar connections.
@@ -19,23 +20,34 @@ use Throwable;
  * Resolves the default sidecar transport or any named third-party sidecar daemon configured
  * via register() or `config/rust_bridge.php` (`sidecars.<name>`), transparently applying
  * CircuitBreakerTransport decoration when enabled.
+ *
+ * Per-request Octane sandbox containers (`$app !== $this->app`) are strictly isolated in a
+ * WeakMap so tenant overrides never read or poison root `$this->configs` or `$this->transports`.
  */
 final class SidecarManager
 {
-    /** @var array<string, SidecarEndpointConfig> */
+    /** @var array<string, SidecarEndpointConfig> Programmatically registered root configs via register(). */
+    private array $registeredConfigs = [];
+
+    /** @var array<string, SidecarEndpointConfig> Root container config cache resolved from config/rust_bridge.php. */
     private array $configs = [];
 
-    /** @var array<string, SidecarTransportInterface> */
+    /** @var array<string, SidecarTransportInterface> Root container persistent transports. */
     private array $transports = [];
+
+    /** @var WeakMap<Application, array<string, SidecarTransportInterface>> Isolated Octane sandbox transports. */
+    private WeakMap $sandboxTransports;
 
     public function __construct(
         private readonly Application $app,
-    ) {}
+    ) {
+        $this->sandboxTransports = new WeakMap();
+    }
 
     public function register(string $name, SidecarEndpointConfig $config): self
     {
-        $trimmed = trim($name);
-        if ($trimmed === '' || $trimmed === 'default') {
+        $name = trim($name);
+        if ($name === '' || $name === 'default') {
             throw new InvalidArgumentException('Named sidecar connection cannot be empty or "default".');
         }
 
@@ -44,20 +56,59 @@ final class SidecarManager
             unset($this->transports[$name]);
         }
 
-        $this->configs[$name] = $config;
+        unset($this->configs[$name]);
+        $this->registeredConfigs[$name] = $config;
 
         return $this;
     }
 
     /**
-     * Disconnects every cached named sidecar socket (and optionally resolved shared default transports)
-     * while preserving circuit breaker state across reconnects and never instantiating non-shared bindings.
+     * Disconnects and drops all named sidecar transports created for a specific Octane sandbox container.
+     */
+    public function disconnectSandbox(Application $sandbox): void
+    {
+        if (! isset($this->sandboxTransports[$sandbox])) {
+            return;
+        }
+
+        foreach ($this->sandboxTransports[$sandbox] as $transport) {
+            $transport->disconnect();
+        }
+
+        unset($this->sandboxTransports[$sandbox]);
+    }
+
+    /**
+     * Disconnects and drops all named sidecar transports across every tracked Octane sandbox container,
+     * leaving root persistent transports untouched.
+     */
+    public function disconnectAllSandboxes(): void
+    {
+        $sandboxes = [];
+        foreach ($this->sandboxTransports as $sandbox => $transports) {
+            foreach ($transports as $transport) {
+                $transport->disconnect();
+            }
+            $sandboxes[] = $sandbox;
+        }
+
+        foreach ($sandboxes as $sandbox) {
+            unset($this->sandboxTransports[$sandbox]);
+        }
+    }
+
+    /**
+     * Disconnects every cached named sidecar socket (root and sandbox, plus optionally resolved shared
+     * default transports) while preserving circuit breaker state across reconnects and never instantiating
+     * non-shared bindings.
      */
     public function disconnectAll(bool $includeDefault = true): void
     {
         foreach ($this->transports as $transport) {
             $transport->disconnect();
         }
+
+        $this->disconnectAllSandboxes();
 
         if (! $includeDefault) {
             return;
@@ -88,42 +139,44 @@ final class SidecarManager
     /**
      * Resolves a persistent (and optionally circuit-broken) transport for "default" or any named sidecar.
      *
-     * When `$app` is supplied (for example an Octane request sandbox container), `"default"` resolves
-     * `SidecarTransportInterface` from `$app` rather than the root container, preserving sandbox isolation.
+     * When `$app` is a separate Octane sandbox container (`$app !== $this->app`), named sidecars are resolved
+     * strictly against `$app` and cached exclusively in `$this->sandboxTransports[$app]` without reading or
+     * mutating root `$this->configs` or `$this->transports`.
      */
     public function connection(string $name = 'default', ?Application $app = null): SidecarTransportInterface
     {
+        $name = trim($name);
+        if ($name === '') {
+            throw new InvalidArgumentException('Named sidecar connection cannot be empty.');
+        }
+
         $container = $app ?? $this->app;
 
         if ($name === 'default') {
             return $container->make(SidecarTransportInterface::class);
         }
 
+        if ($container !== $this->app) {
+            $sandboxMap = $this->sandboxTransports[$container] ?? [];
+            if (isset($sandboxMap[$name])) {
+                return $sandboxMap[$name];
+            }
+
+            $config = $this->resolveConfig($name, $container);
+            $wrapped = $this->buildTransport($config);
+            $sandboxMap[$name] = $wrapped;
+            $this->sandboxTransports[$container] = $sandboxMap;
+
+            return $wrapped;
+        }
+
         if (isset($this->transports[$name])) {
             return $this->transports[$name];
         }
 
-        $config = $this->resolveConfig($name, $container);
-        $transport = new SidecarTransport(
-            endpoint: $config->endpoint,
-            connectTimeoutSeconds: $config->connectTimeoutSeconds,
-            readTimeoutSeconds: $config->readTimeoutSeconds,
-            persistent: $config->persistent,
-            authToken: $config->authToken,
-            maxResponseBytes: $config->maxResponseBytes,
-            maxBatchCalls: $config->maxBatchCalls,
-            maxBatchResponseBytes: $config->maxBatchResponseBytes,
-        );
+        $config = $this->resolveConfig($name, $this->app);
 
-        $wrapped = $config->circuitBreakerEnabled
-            ? new CircuitBreakerTransport(
-                inner: $transport,
-                failureThreshold: $config->circuitBreakerFailureThreshold,
-                cooldownSeconds: $config->circuitBreakerCooldownSeconds,
-            )
-            : $transport;
-
-        return $this->transports[$name] = $wrapped;
+        return $this->transports[$name] = $this->buildTransport($config);
     }
 
     /**
@@ -159,15 +212,66 @@ final class SidecarManager
         return $results;
     }
 
+    private function buildTransport(SidecarEndpointConfig $config): SidecarTransportInterface
+    {
+        $transport = new SidecarTransport(
+            endpoint: $config->endpoint,
+            connectTimeoutSeconds: $config->connectTimeoutSeconds,
+            readTimeoutSeconds: $config->readTimeoutSeconds,
+            persistent: $config->persistent,
+            authToken: $config->authToken,
+            maxResponseBytes: $config->maxResponseBytes,
+            maxBatchCalls: $config->maxBatchCalls,
+            maxBatchResponseBytes: $config->maxBatchResponseBytes,
+        );
+
+        return $config->circuitBreakerEnabled
+            ? new CircuitBreakerTransport(
+                inner: $transport,
+                failureThreshold: $config->circuitBreakerFailureThreshold,
+                cooldownSeconds: $config->circuitBreakerCooldownSeconds,
+            )
+            : $transport;
+    }
+
     private function resolveConfig(string $name, ?Application $app = null): SidecarEndpointConfig
     {
+        $name = trim($name);
+        $container = $app ?? $this->app;
+
+        if ($container !== $this->app) {
+            // Sandbox containers NEVER read or write root `$this->configs[$name]`.
+            // Sandbox config overrides take strict precedence; fall back only to boot-time register().
+            /** @var ConfigRepository $config */
+            $config = $container->make('config');
+            $configured = $config->get('rust_bridge.sidecars', []);
+            $raw = is_array($configured) ? ($configured[$name] ?? null) : null;
+
+            if (is_array($raw)) {
+                return SidecarEndpointConfig::fromArray($raw);
+            }
+
+            if (isset($this->registeredConfigs[$name])) {
+                return $this->registeredConfigs[$name];
+            }
+
+            throw new InvalidArgumentException(sprintf(
+                'Sidecar connection "%s" is not registered. Register it via RustBridge::registerSidecar() or config/rust_bridge.php under `sidecars.%s`.',
+                $name,
+                $name,
+            ));
+        }
+
+        if (isset($this->registeredConfigs[$name])) {
+            return $this->registeredConfigs[$name];
+        }
+
         if (isset($this->configs[$name])) {
             return $this->configs[$name];
         }
 
-        $container = $app ?? $this->app;
         /** @var ConfigRepository $config */
-        $config = $container->make('config');
+        $config = $this->app->make('config');
         $configured = $config->get('rust_bridge.sidecars', []);
         $raw = is_array($configured) ? ($configured[$name] ?? null) : null;
 
@@ -187,7 +291,7 @@ final class SidecarManager
      */
     private function allNamedConfigs(): array
     {
-        $all = $this->configs;
+        $all = $this->registeredConfigs + $this->configs;
 
         /** @var ConfigRepository $config */
         $config = $this->app->make('config');
@@ -195,8 +299,12 @@ final class SidecarManager
 
         if (is_array($configured)) {
             foreach ($configured as $name => $raw) {
-                if (is_string($name) && trim($name) !== '' && trim($name) !== 'default' && is_array($raw) && ! isset($all[$name])) {
-                    $all[$name] = SidecarEndpointConfig::fromArray($raw);
+                if (! is_string($name)) {
+                    continue;
+                }
+                $trimmed = trim($name);
+                if ($trimmed !== '' && $trimmed !== 'default' && is_array($raw) && ! isset($all[$trimmed])) {
+                    $all[$trimmed] = SidecarEndpointConfig::fromArray($raw);
                 }
             }
         }

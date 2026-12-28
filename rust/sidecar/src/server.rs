@@ -472,17 +472,19 @@ fn bind_private_unix_socket(path: &PathBuf) -> io::Result<(UnixListener, SocketF
             format!("bound path is not a Unix domain socket: {}", path.display()),
         ));
     }
-    let guard = SocketFileGuard {
-        path: path.clone(),
-        dev: meta.dev(),
-        ino: meta.ino(),
-    };
-
     // Fail closed if the bound socket is not owned by our effective UID or did not receive 0600
-    // under umask(0o177), avoiding any path-based chmod(2) symlink TOCTOU window. Dropping `guard`
-    // unlinks the exact (dev, ino) socket we just bound.
+    // under umask(0o177), avoiding any path-based chmod(2) symlink TOCTOU window. The caller already
+    // holds `UnixSocketBindLock` here, so clean up directly on validation error without re-locking.
+    let dev = meta.dev();
+    let ino = meta.ino();
     let euid = unsafe { libc::geteuid() };
     if meta.uid() != euid {
+        if let Ok(latest) = std::fs::symlink_metadata(path)
+            && latest.dev() == dev
+            && latest.ino() == ino
+        {
+            let _ = std::fs::remove_file(path);
+        }
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -492,6 +494,12 @@ fn bind_private_unix_socket(path: &PathBuf) -> io::Result<(UnixListener, SocketF
         ));
     }
     if (meta.mode() & 0o777) != 0o600 {
+        if let Ok(latest) = std::fs::symlink_metadata(path)
+            && latest.dev() == dev
+            && latest.ino() == ino
+        {
+            let _ = std::fs::remove_file(path);
+        }
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -502,11 +510,18 @@ fn bind_private_unix_socket(path: &PathBuf) -> io::Result<(UnixListener, SocketF
         ));
     }
 
+    let guard = SocketFileGuard {
+        path: path.clone(),
+        dev,
+        ino,
+    };
+
     Ok((listener, guard))
 }
 
 /// Removes the sidecar's Unix socket file when the server stops, on every exit path (RAII guard),
-/// only if the path still points to the same `(st_dev, st_ino)` bound by this process.
+/// acquiring the sibling `<socket>.lock` advisory flock before verifying `(st_dev, st_ino)` and
+/// unlinking so a restarting server cannot have its new live socket removed in a `stat` -> `unlink` race.
 #[cfg(unix)]
 struct SocketFileGuard {
     path: PathBuf,
@@ -532,6 +547,9 @@ impl SocketFileGuard {
 impl Drop for SocketFileGuard {
     fn drop(&mut self) {
         use std::os::unix::fs::MetadataExt;
+        let Ok(_bind_lock) = UnixSocketBindLock::acquire(&self.path) else {
+            return;
+        };
         if let Ok(meta) = std::fs::symlink_metadata(&self.path)
             && meta.dev() == self.dev
             && meta.ino() == self.ino

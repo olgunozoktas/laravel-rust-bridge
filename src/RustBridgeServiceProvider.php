@@ -100,14 +100,23 @@ final class RustBridgeServiceProvider extends ServiceProvider
                 && $container->isShared($abstract);
 
             $flushResolved = function (mixed $event = null) use ($isResolvedShared): void {
-                $containers = [$this->app];
-                if (is_object($event) && isset($event->sandbox) && $event->sandbox instanceof Application && $event->sandbox !== $this->app) {
-                    $containers[] = $event->sandbox;
+                $sandbox = (is_object($event) && isset($event->sandbox) && $event->sandbox instanceof Application && $event->sandbox !== $this->app)
+                    ? $event->sandbox
+                    : null;
+
+                if ($sandbox !== null) {
+                    if ($isResolvedShared($this->app, SidecarManager::class)) {
+                        $this->app->make(SidecarManager::class)->disconnectSandbox($sandbox);
+                    }
+                    if ($isResolvedShared($sandbox, SidecarManager::class)) {
+                        $sandbox->make(SidecarManager::class)->disconnectSandbox($sandbox);
+                    }
                 }
 
+                $containers = $sandbox !== null ? [$this->app, $sandbox] : [$this->app];
                 foreach ($containers as $container) {
                     if ($isResolvedShared($container, BridgeManager::class)) {
-                        $container->make(BridgeManager::class)->flushResolvedModules();
+                        $container->make(BridgeManager::class)->flushResolvedModules($sandbox);
                     }
                 }
             };

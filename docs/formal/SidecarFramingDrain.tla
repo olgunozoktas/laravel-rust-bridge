@@ -48,13 +48,15 @@ VARIABLES
     partialBytesLost,
     wrongOversizedError,
     frameOverBudget,
-    drainExceededDeadline
+    drainExceededDeadline,
+    rawNewlineInjected
 
 vars == <<
     step, heldPermits, serverState, drainRem, connPhase,
     lineLen, lineHasNl, bufHasNl, multibyteSplit, invalidUtf8InBound,
     lastCode, lastFrameBytes,
-    partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline
+    partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline,
+    rawNewlineInjected
 >>
 
 TypeOK ==
@@ -68,12 +70,13 @@ TypeOK ==
     /\ bufHasNl \in BOOLEAN
     /\ multibyteSplit \in BOOLEAN
     /\ invalidUtf8InBound \in BOOLEAN
-    /\ lastCode \in {"none", "OK", "FRAME_TOO_LARGE", "MALFORMED_JSON", "RESPONSE_TOO_LARGE"}
+    /\ lastCode \in {"none", "OK", "FRAME_TOO_LARGE", "MALFORMED_JSON", "RESPONSE_TOO_LARGE", "SERIALIZATION_ERROR"}
     /\ lastFrameBytes \in 0..(MAX_RESP + 2)
     /\ partialBytesLost \in BOOLEAN
     /\ wrongOversizedError \in BOOLEAN
     /\ frameOverBudget \in BOOLEAN
     /\ drainExceededDeadline \in BOOLEAN
+    /\ rawNewlineInjected \in BOOLEAN
 
 Init ==
     /\ step = 0
@@ -92,6 +95,7 @@ Init ==
     /\ wrongOversizedError = FALSE
     /\ frameOverBudget = FALSE
     /\ drainExceededDeadline = FALSE
+    /\ rawNewlineInjected = FALSE
 
 \* Client streams partial bytes of a frame into line_buf while reader.buffer() may also hold '\n'.
 ReadPartialChunk(hasBufferedNl) ==
@@ -105,7 +109,8 @@ ReadPartialChunk(hasBufferedNl) ==
     /\ UNCHANGED <<
         heldPermits, serverState, drainRem, connPhase, lineHasNl,
         multibyteSplit, invalidUtf8InBound, lastCode, lastFrameBytes,
-        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline
+        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline,
+        rawNewlineInjected
         >>
 
 \* Client finishes a normal valid line, an oversized multi-byte UTF-8 line, or an in-bound invalid UTF-8 line.
@@ -136,7 +141,8 @@ ReadFrameComplete(kind) ==
     /\ bufHasNl' = FALSE
     /\ UNCHANGED <<
         heldPermits, serverState, drainRem, lastCode, lastFrameBytes,
-        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline
+        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline,
+        rawNewlineInjected
         >>
 
 \* Server receives SIGTERM and broadcasts global drain_deadline via watch channel while connection is in select!
@@ -164,7 +170,8 @@ ShutdownDuringSelect ==
             /\ UNCHANGED <<connPhase, heldPermits, lineLen, partialBytesLost>>
     /\ UNCHANGED <<
         drainRem, lineHasNl, bufHasNl, multibyteSplit, invalidUtf8InBound,
-        lastCode, lastFrameBytes, wrongOversizedError, frameOverBudget, drainExceededDeadline
+        lastCode, lastFrameBytes, wrongOversizedError, frameOverBudget, drainExceededDeadline,
+        rawNewlineInjected
         >>
 
 \* Validate frame size vs UTF-8 in connection loop.
@@ -209,7 +216,7 @@ CheckFrameAndRoute ==
             /\ UNCHANGED <<lastCode, lastFrameBytes, heldPermits, wrongOversizedError>>
     /\ UNCHANGED <<
         serverState, drainRem, bufHasNl, multibyteSplit, invalidUtf8InBound,
-        partialBytesLost, frameOverBudget, drainExceededDeadline
+        partialBytesLost, frameOverBudget, drainExceededDeadline, rawNewlineInjected
         >>
 
 \* Shutdown arrives while an RPC is executing inside dispatch_frame_wire_held.
@@ -222,7 +229,8 @@ ShutdownDuringDispatch ==
     /\ UNCHANGED <<
         heldPermits, drainRem, connPhase, lineLen, lineHasNl, bufHasNl,
         multibyteSplit, invalidUtf8InBound, lastCode, lastFrameBytes,
-        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline
+        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline,
+        rawNewlineInjected
         >>
 
 \* Slow dispatch ticks during shutdown drain.
@@ -250,7 +258,7 @@ DispatchTickDuringDrain ==
     /\ UNCHANGED <<
         serverState, lineLen, lineHasNl, bufHasNl, multibyteSplit,
         invalidUtf8InBound, lastCode, lastFrameBytes,
-        partialBytesLost, wrongOversizedError, frameOverBudget
+        partialBytesLost, wrongOversizedError, frameOverBudget, rawNewlineInjected
         >>
 
 \* Dispatch finishes normally and moves to BoundedFrameWriter encoding.
@@ -263,10 +271,11 @@ DispatchComplete ==
     /\ UNCHANGED <<
         heldPermits, serverState, drainRem, lineLen, lineHasNl, bufHasNl,
         multibyteSplit, invalidUtf8InBound, lastCode, lastFrameBytes,
-        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline
+        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline,
+        rawNewlineInjected
         >>
 
-\* BoundedFrameWriter 3-tier response encoding (primary -> id-carrying fallback -> minimal fallback).
+\* BoundedFrameWriter 3-tier response encoding + P0-1 raw CR/LF NDJSON frame injection guard.
 EncodeAndFlush(tier) ==
     /\ step < MAX_STEPS
     /\ connPhase = "encoding"
@@ -275,12 +284,28 @@ EncodeAndFlush(tier) ==
        THEN
             /\ lastCode' = "OK"
             /\ lastFrameBytes' = MAX_RESP
-            /\ UNCHANGED frameOverBudget
+            /\ UNCHANGED <<frameOverBudget, rawNewlineInjected>>
+       ELSE IF tier = "raw_with_crlf"
+       THEN
+            \* Module returned a RawValue containing raw '\n' or '\r' (pretty-printed or smuggled).
+            IF MODEL_MODE = "buggy-raw-newline"
+            THEN
+                \* Buggy: emits raw CR/LF directly into NDJSON stream, injecting extra frames!
+                /\ lastCode' = "OK"
+                /\ lastFrameBytes' = 3
+                /\ rawNewlineInjected' = TRUE
+                /\ UNCHANGED frameOverBudget
+            ELSE
+                \* Fixed: dispatch_frame_wire_held compacts or returns SERIALIZATION_ERROR AND
+                \* BoundedFrameWriter::write() rejects any raw '\n'/'\r' byte!
+                /\ lastCode' = "OK"
+                /\ lastFrameBytes' = 3
+                /\ UNCHANGED <<frameOverBudget, rawNewlineInjected>>
        ELSE IF tier = "fallback_with_id"
        THEN
             /\ lastCode' = "RESPONSE_TOO_LARGE"
             /\ lastFrameBytes' = 3
-            /\ UNCHANGED frameOverBudget
+            /\ UNCHANGED <<frameOverBudget, rawNewlineInjected>>
        ELSE
             \* Tier 3: even id-carrying fallback exceeded MAX_RESP (e.g. 128-byte escaped control-char id).
             IF MODEL_MODE = "buggy-unbounded-fallback"
@@ -288,11 +313,12 @@ EncodeAndFlush(tier) ==
                 /\ lastCode' = "RESPONSE_TOO_LARGE"
                 /\ lastFrameBytes' = MAX_RESP + 2
                 /\ frameOverBudget' = TRUE
+                /\ UNCHANGED rawNewlineInjected
             ELSE
                 \* Fixed: 3rd-tier minimal empty-id RESPONSE_TOO_LARGE fits strictly <= MAX_RESP!
                 /\ lastCode' = "RESPONSE_TOO_LARGE"
                 /\ lastFrameBytes' = 2
-                /\ UNCHANGED frameOverBudget
+                /\ UNCHANGED <<frameOverBudget, rawNewlineInjected>>
     /\ IF serverState = "draining" /\ ~bufHasNl
        THEN
             /\ connPhase' = "closed"
@@ -316,7 +342,8 @@ CompleteServerDrain ==
     /\ UNCHANGED <<
         heldPermits, drainRem, connPhase, lineLen, lineHasNl, bufHasNl,
         multibyteSplit, invalidUtf8InBound, lastCode, lastFrameBytes,
-        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline
+        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline,
+        rawNewlineInjected
         >>
 
 Done ==
@@ -335,6 +362,7 @@ Next ==
     \/ DispatchTickDuringDrain
     \/ DispatchComplete
     \/ EncodeAndFlush("fits")
+    \/ EncodeAndFlush("raw_with_crlf")
     \/ EncodeAndFlush("fallback_with_id")
     \/ EncodeAndFlush("fallback_minimal")
     \/ CompleteServerDrain
@@ -351,6 +379,8 @@ OversizedMultibyteEmitsFrameTooLarge == ~wrongOversizedError
 EmittedFrameWithinBudget ==
     /\ ~frameOverBudget
     /\ lastFrameBytes <= MAX_RESP
+
+NoRawNewlineInEmittedFrame == ~rawNewlineInjected
 
 DrainCompletesWithinDeadline ==
     /\ ~drainExceededDeadline

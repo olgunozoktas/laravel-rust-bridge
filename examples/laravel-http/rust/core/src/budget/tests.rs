@@ -117,3 +117,41 @@ fn v080_swar_json_text_len_matches_serde_across_all_byte_lanes() {
         assert_eq!(json_text_len(&s), serde_json::to_string(&s).unwrap().len());
     }
 }
+
+#[test]
+fn v090_swar_word_scan_exact_across_all_bytes_and_keeps_utf8_fast_path() {
+    // Prove exact equivalence across EVERY byte value 0x00..=0xFF in EVERY lane (0..8)
+    // surrounded by printable ASCII, high-bit UTF-8 continuation/leading bytes, and boundary values.
+    for filler in [b'A', 0x20, 0x21, 0x7f, 0x80, 0xc3, 0xe2, 0xf0, 0xff] {
+        for byte in 0u8..=0xffu8 {
+            for lane in 0..8 {
+                let mut chunk = [filler; 8];
+                chunk[lane] = byte;
+                let word = u64::from_ne_bytes(chunk);
+                let expected = chunk.iter().any(|&b| json_escape_extra(b) > 0);
+                assert_eq!(
+                    word_needs_json_escape_scan(word),
+                    expected,
+                    "SWAR mismatch for byte 0x{byte:02x} at lane {lane} with filler 0x{filler:02x}"
+                );
+            }
+        }
+    }
+
+    // Multibyte UTF-8 strings (Turkish, Euro, CJK, emoji) MUST stay on the 8-byte SWAR fast path.
+    for utf8_text in ["ğüşöçıİĞÜŞÖÇ", "€€€€€€€€", "🦀🦀🦀🦀", "日本語テキストUTF8"]
+    {
+        let (chunks, _) = utf8_text.as_bytes().as_chunks::<8>();
+        assert!(!chunks.is_empty());
+        for chunk in chunks {
+            assert!(
+                !word_needs_json_escape_scan(u64::from_ne_bytes(*chunk)),
+                "pure multibyte UTF-8 chunk {chunk:?} should stay on SWAR fast path"
+            );
+        }
+        assert_eq!(
+            json_text_len(utf8_text),
+            serde_json::to_string(utf8_text).unwrap().len()
+        );
+    }
+}

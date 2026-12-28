@@ -115,14 +115,13 @@ impl CommonOptions {
             }
             "--auth-token-env" => {
                 let var = next_value(args, "--auth-token-env requires an env var name")?;
-                let mut token = env(&var).ok_or_else(|| {
+                let token = env(&var).ok_or_else(|| {
                     format!("environment variable `{var}` is not set for --auth-token-env")
                 })?;
-                if token.trim().is_empty() {
-                    zeroize_string(&mut token);
+                let Some(normalized) = crate::auth::normalize_auth_token(token) else {
                     return Err(format!("environment variable `{var}` cannot be empty"));
-                }
-                if let Some(mut old) = self.auth_token.replace(token) {
+                };
+                if let Some(mut old) = self.auth_token.replace(normalized) {
                     zeroize_string(&mut old);
                 }
             }
