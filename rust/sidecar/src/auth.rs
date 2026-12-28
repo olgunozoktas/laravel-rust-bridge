@@ -3,11 +3,13 @@
 use std::fmt;
 use std::hint::black_box;
 
-/// Compares two byte slices in constant time without an early-exit branch on content mismatch.
+/// Compares two byte slices in constant time with respect to `left.len()` (the expected secret),
+/// avoiding early-exit branches and preventing shorter/empty `right` inputs from leaking `left.len()`.
 #[must_use]
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     let mut diff: usize = left.len() ^ right.len();
-    for (&a, &b) in left.iter().zip(right.iter()) {
+    for (i, &a) in left.iter().enumerate() {
+        let b = right.get(i).copied().unwrap_or(0);
         diff |= usize::from(a ^ b);
     }
     black_box(diff) == 0
@@ -69,6 +71,11 @@ mod tests {
         assert!(constant_time_eq(b"secret-123", b"secret-123"));
         assert!(!constant_time_eq(b"secret-123", b"secret-124"));
         assert!(!constant_time_eq(b"secret", b"secret-longer"));
+        assert!(!constant_time_eq(b"secret-longer", b"secret"));
+        assert!(!constant_time_eq(b"secret", b""));
+        assert!(!constant_time_eq(b"", b"secret"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"a\0", b"a"));
 
         let disabled = AuthGuard::disabled();
         assert!(!disabled.is_enabled());
@@ -77,6 +84,7 @@ mod tests {
         let enabled = AuthGuard::with_token("top-secret-token".to_owned());
         assert!(enabled.is_enabled());
         assert!(!enabled.verify(None));
+        assert!(!enabled.verify(Some("")));
         assert!(!enabled.verify(Some("wrong")));
         assert!(enabled.verify(Some("top-secret-token")));
 
