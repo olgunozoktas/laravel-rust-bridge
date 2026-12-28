@@ -1,0 +1,33 @@
+# 2026-12-28 — v0.10.0: First-RPC Auth Promotion, Octane Default & Sibling Isolation, Aggregate ImageLimits, Secret Redaction & Hot-Path Perf
+
+- **P0-1 — Sidecar Early Auth Promotion for Slow First Authenticated RPCs (`rust/sidecar/src/server/connection.rs`):**
+  - Promoted `authenticated = true`, `consecutive_auth_failures = 0`, and `consecutive_blank_lines = 0` immediately after `dispatch_frame_wire_held()` returns `Ok(...)` whenever `!is_unauthorized && !is_invalid_request_id` (BEFORE `compute_write_timeout()`), keeping only the `is_unauthorized` failure increment/break after `flush_write_buf()`.
+  - Added regression test `v0100_slow_authenticated_first_rpc_exceeding_pre_auth_timeout_delivers_ok_response` verifying a slow authenticated first RPC (`> pre_auth_timeout`) delivers `ok: true` cleanly and keeps the persistent connection open for follow-up RPCs.
+- **P0-2 — Octane `'default'` Sidecar Cross-Tenant Isolation & Socket Cleanup (`src/Sidecar/SidecarManager.php`, `src/RustBridgeServiceProvider.php`):**
+  - Checked `if ($container !== $this->app)` BEFORE `if ($name === 'default')` in `SidecarManager::connection()`, resolving `'default'` from `(array) $container->make('config')->get('rust_bridge.sidecar', [])` via `SidecarEndpointConfig::fromArray()` and caching it in `$this->sandboxTransports[$container]['default']` (while still honoring explicit sandbox-scoped `SidecarTransportInterface` instance overrides distinct from root).
+  - Updated `$resolveActiveTransport` in `RustBridgeServiceProvider::register()` to delegate `$app !== $this->app` to root `SidecarManager::connection('default', $app)`, ensuring sandbox `'default'` sockets are tenant-isolated and closed on `RequestTerminated` / `WorkerStopping`.
+- **P0-3 — Octane `RequestTerminated` Sibling Sandbox Socket Isolation (`src/BridgeManager.php`, `src/RustBridgeServiceProvider.php`):**
+  - Changed `BridgeManager::flushResolvedModules(?Application $sandbox)` to check `if ($sandbox !== null)` so an explicit `$sandbox` ALWAYS calls `disconnectSandbox($sandbox)` and never escalates to `disconnectAllSandboxes()` even when a sandbox binds its own `BridgeManager` instance.
+  - Deduplicated `SidecarManager` and `BridgeManager` instances in `RustBridgeServiceProvider`'s Octane termination listener.
+- **P1-1 — Multi-Variant Upscaling Bomb Aggregate `ImageLimits` Cap (`examples/image-variants/`):**
+  - Added `max_total_output_pixels` (default `80_000_000`, upper-clamped to `1_073_610_756` via AnTT-verified `clamp_total_output_pixels_limit`) to `ImageLimits` (`limits.rs`), `ext/src/lib.rs`, `ImageInputValidator`, `NativeImageVariantGenerator`, and `ImageVariantsServiceProvider`.
+  - Upper-clamped `max_variants` to `MAX_ALLOWED_VARIANTS` (`64`, via AnTT-verified `clamp_max_variants_limit`) across `limits.rs`, `ext/src/lib.rs`, and `ImageInputValidator`.
+  - Enforced aggregate `sum(target_pixels) <= max_total_output_pixels` BEFORE allocating/resizing in Rust (`render_all_parallel`, `profile_webp_variants`) and PHP (`GdImageVariantGenerator`), and dropped `VariantTask::source` before `reply.send()` in `pool.rs` for deterministic `Arc` release.
+- **P1-2 — Secret Redaction in `HttpBatchItem` (`fmt::Debug`) & `HttpBatchRequest` (`__debugInfo()` + `#[\SensitiveParameter]`):**
+  - Implemented manual `fmt::Debug` on `HttpBatchItem` (`examples/laravel-http/rust/core/src/lib.rs`) redacting URL userinfo via `policy::redact_url_credentials()` and replacing values of sensitive headers (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `*token*`, `*secret*`, `*key*`) with `"[REDACTED]"`.
+  - Implemented matching `__debugInfo()` redaction and added `#[\SensitiveParameter]` on `$headers` across `HttpBatchRequest::__construct()`, `get()`, and `postJson()`.
+- **P2-1 — TLA+ / AnTT Formal Verification & Tier-3 `RESPONSE_TOO_LARGE` Protocol Parity:**
+  - Added `'RESPONSE_TOO_LARGE'` to `SidecarTransport::REQUEST_REJECTION_CODES` and updated `append_serializable_response` / `handle_connection_inner` in `rust/sidecar/src/server/connection.rs` to flush immediately and close cleanly whenever Tier-3 empty-id minimal `RESPONSE_TOO_LARGE` fallback is emitted.
+  - Added 4 new AnTT `@antt` contracts (`clamp_max_variants_limit`, `clamp_total_output_pixels_limit`, `clamp_max_inflight_jobs`, `clamp_concurrency`) — **62 proved** (22 contracts, 40 arithmetic guards, 0 refused, 0 errors).
+  - Extended `docs/formal/SidecarFramingDrain.tla` (`ValidFirstAuthRpcNeverDroppedByPreAuth`, `framing-drain-buggy-late-auth-promote.cfg`) and `docs/formal/ClientConnectionPool.tla` (`NoCrossTenantDefaultSidecarPoisoning`, `client-pool-buggy-octane-default-poison.cfg`, `NoSiblingSandboxDisconnectOnRequestTerminated`, `client-pool-buggy-sibling-sandbox-flush.cfg`):
+    - `SidecarFramingDrain.tla` (`framing-drain-fixed.cfg`: 2,531 states / 1,150 distinct, 0 errors; **6/6** `framing-drain-buggy-*.cfg` exit 12)
+    - `ClientConnectionPool.tla` (`client-pool-fixed.cfg`: 9,604 states / 3,924 distinct, 0 errors; **8/8** `client-pool-buggy-*.cfg` exit 12)
+    - `UnixSocketBind.tla` (`unix-bind-fixed.cfg`: 282 states / 175 distinct, 0 errors; **5/5** `unix-bind-buggy-*.cfg` exit 12)
+    - `SidecarPipeline.tla` (`fixed.cfg`: 234,771 states / 44,341 distinct, depth 6, 0 errors; **25/25** `buggy-*.cfg` exit 12)
+    - **45 domain safety invariants** (+ `TypeOK`), **44/44 buggy counterexamples** exit 12, **0 errors** across all 4 fixed specs.
+- **P2-2 — Hot-Path Performance:**
+  - Pre-sized HTTP response `body` via `try_reserve(content_length.min(limit).min(256 * 1024))` in `examples/laravel-http/rust/core/src/lib.rs`.
+  - Reused `LazyLock<Box<RawValue>>` for `"null"` payload in `rust/sidecar/src/protocol.rs`.
+  - Implemented `handle_raw` and `handle_raw_held` in `examples/async-fanout/rust/sidecar/src/module.rs` to eliminate double `serde_json::Value` DOM round-trips.
+- **Quality Gate:**
+  - Passed `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, **168/168** Rust release workspace tests, release builds of all 3 artifacts (`liblaravel_rust_image_variants.so`, `laravel-rust-http-sidecar`, `laravel-rust-async-fanout-sidecar`), `php -l` on all touched PHP files, and **237/237** PHP Pest tests (2,415 assertions, 0 skipped, including native `ext-php-rs` `.so` FFI suite).

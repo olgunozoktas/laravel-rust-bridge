@@ -165,7 +165,7 @@ final class BridgeManager
     {
         $this->resolvedModules = [];
 
-        if ($sandbox !== null && $sandbox !== $this->app) {
+        if ($sandbox !== null) {
             $this->sidecars->disconnectSandbox($sandbox);
         } else {
             $this->sidecars->disconnectAllSandboxes();

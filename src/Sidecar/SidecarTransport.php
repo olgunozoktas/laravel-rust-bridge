@@ -37,8 +37,8 @@ final class SidecarTransport implements SidecarPipelineInterface
     /** Consecutive UNAUTHORIZED replies after which the sidecar closes the connection by design. */
     private const MAX_CONSECUTIVE_UNAUTHORIZED = 3;
 
-    /** Server error codes that the sidecar sends with an empty `id`, because it could not read or accept the request. */
-    private const REQUEST_REJECTION_CODES = ['MALFORMED_JSON', 'FRAME_TOO_LARGE', 'INVALID_REQUEST_ID'];
+    /** Server error codes that the sidecar may send with an empty `id` before closing the connection. */
+    private const REQUEST_REJECTION_CODES = ['MALFORMED_JSON', 'FRAME_TOO_LARGE', 'INVALID_REQUEST_ID', 'RESPONSE_TOO_LARGE'];
 
     /** @var resource|null */
     private $stream = null;

@@ -50,6 +50,7 @@ final class ImageVariantsServiceProvider extends ServiceProvider
                 maxSourceHeight: (int) $config->get('rust_bridge.image_variants.limits.max_source_height', ImageVariantGenerator::MAX_DIMENSION),
                 maxSourcePixels: (int) $config->get('rust_bridge.image_variants.limits.max_source_pixels', ImageInputValidator::DEFAULT_MAX_SOURCE_PIXELS),
                 maxVariants: (int) $config->get('rust_bridge.image_variants.limits.max_variants', ImageInputValidator::DEFAULT_MAX_VARIANTS),
+                maxTotalOutputPixels: (int) $config->get('rust_bridge.image_variants.limits.max_total_output_pixels', ImageInputValidator::DEFAULT_MAX_TOTAL_OUTPUT_PIXELS),
             );
         });
 

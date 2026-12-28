@@ -76,7 +76,9 @@ Any standalone daemon (written in Rust or any other language) that implements th
 | `UNKNOWN_ACTION` | Requested `action` is not supported | Does **not** trip circuit breaker |
 | `INVALID_INPUT` | Malformed or out-of-range payload | Does **not** trip circuit breaker |
 | `FRAME_TOO_LARGE` | Request exceeded 4 MiB line limit (server closes socket) | Does **not** trip circuit breaker |
-| `MALFORMED_JSON` | Request line was not valid JSON | Does **not** trip circuit breaker |
+| `MALFORMED_JSON` | Request line was not valid JSON (server closes socket) | Does **not** trip circuit breaker |
+| `INVALID_REQUEST_ID` | Request `id` exceeded 128 bytes (empty `id`; server closes socket) | Does **not** trip circuit breaker |
+| `RESPONSE_TOO_LARGE` | Response exceeded `--max-frame-response-bytes` (empty `id` Tier-3 fallback closes socket) | Does **not** trip circuit breaker |
 
 Transport-level failures (refused connection, socket closed mid-exchange, read timeout) trip `CircuitBreakerTransport` when enabled.
 

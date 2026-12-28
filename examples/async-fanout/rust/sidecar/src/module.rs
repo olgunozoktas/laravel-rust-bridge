@@ -6,12 +6,17 @@
 
 use std::sync::Arc;
 
-use bridge_async_fanout::{FanoutError, MAX_DELAY_MS, MAX_JOBS, run_simulated_io_jobs};
+use bridge_async_fanout::{
+    FanoutError, FanoutReport, MAX_DELAY_MS, MAX_JOBS, run_simulated_io_jobs,
+};
 use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 use tokio::sync::Semaphore;
 
-use laravel_rust_bridge_sidecar::{ModuleFuture, RpcError, SidecarModule};
+use laravel_rust_bridge_sidecar::{
+    HeldRawModuleFuture, ModuleFuture, RawModuleFuture, RpcError, SidecarModule,
+};
 
 #[derive(Debug, Deserialize)]
 struct SimulatedJobsPayload {
@@ -27,6 +32,25 @@ fn default_delay_ms() -> u64 {
 /// Default number of simulated jobs that may run at the same time in one sidecar process, over all connections.
 pub const DEFAULT_MAX_INFLIGHT_JOBS: usize = 500_000;
 
+/// Highest value of `--max-inflight-jobs` (about 3.5 GB of task memory at about 350 bytes for each job).
+pub const MAX_INFLIGHT_JOBS_LIMIT: usize = 10_000_000;
+
+/// Clamps `max_inflight_jobs` to `[1, 10_000_000]` (formally verified by AnTT).
+///
+/// @antt ensures: result >= 1 && result <= 10000000
+#[must_use]
+pub const fn clamp_max_inflight_jobs(requested: usize) -> usize {
+    if requested < 1 {
+        1
+    } else if requested > 10_000_000 {
+        10_000_000
+    } else {
+        requested
+    }
+}
+
+const _: () = assert!(MAX_INFLIGHT_JOBS_LIMIT == 10_000_000);
+
 /// The `async-fanout` module. Clones share one job budget.
 #[derive(Debug, Clone)]
 pub struct AsyncFanoutModule {
@@ -35,10 +59,12 @@ pub struct AsyncFanoutModule {
 }
 
 impl AsyncFanoutModule {
-    /// A module that lets at most `max_inflight_jobs` jobs (at least 1) run at the same time.
+    /// A module that lets at most `max_inflight_jobs` jobs (clamped to `1..=MAX_INFLIGHT_JOBS_LIMIT`)
+    /// run at the same time.
     #[must_use]
     pub fn new(max_inflight_jobs: usize) -> Self {
-        let max_inflight_jobs = max_inflight_jobs.clamp(1, Semaphore::MAX_PERMITS);
+        let max_inflight_jobs =
+            clamp_max_inflight_jobs(max_inflight_jobs).min(Semaphore::MAX_PERMITS);
         Self {
             jobs: Arc::new(Semaphore::new(max_inflight_jobs)),
             max_inflight_jobs,
@@ -80,6 +106,48 @@ impl AsyncFanoutModule {
                 ),
             })
     }
+
+    async fn execute_parsed(&self, parsed: SimulatedJobsPayload) -> Result<FanoutReport, RpcError> {
+        if parsed.delay_ms == 0 || parsed.delay_ms > MAX_DELAY_MS {
+            return Err(RpcError {
+                code: "INVALID_INPUT".to_owned(),
+                message: FanoutError::InvalidDelay(parsed.delay_ms).to_string(),
+            });
+        }
+
+        let permits = self.reserve(parsed.count)?;
+        let report = run_simulated_io_jobs(parsed.count, parsed.delay_ms)
+            .await
+            .map_err(|error| RpcError {
+                code: fanout_error_code(&error).to_owned(),
+                message: error.to_string(),
+            })?;
+        drop(permits);
+
+        Ok(report)
+    }
+
+    async fn run_raw(&self, action: &str, payload: &RawValue) -> Result<Box<RawValue>, RpcError> {
+        if action != "run_simulated_jobs" {
+            return Err(RpcError {
+                code: "UNKNOWN_ACTION".to_owned(),
+                message: format!("unsupported action `async-fanout.{action}`"),
+            });
+        }
+
+        let parsed: SimulatedJobsPayload =
+            serde_json::from_str(payload.get()).map_err(|error| RpcError {
+                code: "INVALID_PAYLOAD".to_owned(),
+                message: format!("failed to parse run_simulated_jobs payload: {error}"),
+            })?;
+
+        let report = self.execute_parsed(parsed).await?;
+
+        serde_json::value::to_raw_value(&report).map_err(|error| RpcError {
+            code: "SERIALIZATION_ERROR".to_owned(),
+            message: format!("failed to serialize fanout report: {error}"),
+        })
+    }
 }
 
 impl Default for AsyncFanoutModule {
@@ -107,21 +175,7 @@ impl SidecarModule for AsyncFanoutModule {
                             message: format!("failed to parse run_simulated_jobs payload: {error}"),
                         })?;
 
-                    if parsed.delay_ms == 0 || parsed.delay_ms > MAX_DELAY_MS {
-                        return Err(RpcError {
-                            code: "INVALID_INPUT".to_owned(),
-                            message: FanoutError::InvalidDelay(parsed.delay_ms).to_string(),
-                        });
-                    }
-
-                    let permits = self.reserve(parsed.count)?;
-                    let report = run_simulated_io_jobs(parsed.count, parsed.delay_ms)
-                        .await
-                        .map_err(|error| RpcError {
-                            code: fanout_error_code(&error).to_owned(),
-                            message: error.to_string(),
-                        })?;
-                    drop(permits);
+                    let report = self.execute_parsed(parsed).await?;
 
                     serde_json::to_value(report).map_err(|error| RpcError {
                         code: "SERIALIZATION_ERROR".to_owned(),
@@ -134,6 +188,23 @@ impl SidecarModule for AsyncFanoutModule {
                 }),
             }
         })
+    }
+
+    /// Zero-DOM fast path: parses `SimulatedJobsPayload` directly from raw JSON and serializes
+    /// `FanoutReport` straight into `Box<RawValue>`, eliminating intermediate `serde_json::Value` DOM trees.
+    fn handle_raw<'a>(&'a self, action: &'a str, payload: &'a RawValue) -> RawModuleFuture<'a> {
+        Box::pin(self.run_raw(action, payload))
+    }
+
+    /// Server hot-path raw-JSON handler opting `async-fanout` into zero-DOM NDJSON framing.
+    fn handle_raw_held<'a>(
+        &'a self,
+        action: &'a str,
+        payload: &'a RawValue,
+    ) -> Option<HeldRawModuleFuture<'a>> {
+        Some(Box::pin(async move {
+            (self.run_raw(action, payload).await, None)
+        }))
     }
 }
 

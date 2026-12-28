@@ -44,21 +44,30 @@ VARIABLES
     \* Named sidecar Octane sandbox isolation state:
     rootNamedEndpoint,
     sandboxATransport,
+    sandboxBTransport,
     sandboxBObservedEndpoint,
+    \* Default sidecar Octane sandbox isolation state:
+    rootDefaultEndpoint,
+    sandboxADefaultTransport,
+    sandboxBDefaultObserved,
     \* Diagnostic violation latches
     reusedDirtyOrHalfClosed,
     staleShortTimeoutObserved,
     circuitTrippedOnIdleFin,
     eintrFailedPrematurely,
-    sandboxCrossTenantPoisoned
+    sandboxCrossTenantPoisoned,
+    defaultCrossTenantPoisoned,
+    siblingSandboxDisconnected
 
 vars == <<
     step, sockState, phpFeofFlag, sockTimeout, timeoutDirty,
     phase, idempotent, reused, serverExecutedCount, eintrSeen,
     deadlineRem, circuitState, workerStopping,
-    rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
+    rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
+    rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
     reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
-    circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
+    circuitTrippedOnIdleFin, eintrFailedPrematurely,
+    sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected
 >>
 
 TypeOK ==
@@ -77,12 +86,18 @@ TypeOK ==
     /\ workerStopping \in BOOLEAN
     /\ rootNamedEndpoint \in {"none", "root", "tenantA"}
     /\ sandboxATransport \in {"none", "tenantA_open", "closed"}
+    /\ sandboxBTransport \in {"none", "tenantB_open", "closed"}
     /\ sandboxBObservedEndpoint \in {"none", "tenantB", "tenantA"}
+    /\ rootDefaultEndpoint \in {"none", "root", "tenantA"}
+    /\ sandboxADefaultTransport \in {"none", "tenantA_open", "closed"}
+    /\ sandboxBDefaultObserved \in {"none", "tenantB", "tenantA"}
     /\ reusedDirtyOrHalfClosed \in BOOLEAN
     /\ staleShortTimeoutObserved \in BOOLEAN
     /\ circuitTrippedOnIdleFin \in BOOLEAN
     /\ eintrFailedPrematurely \in BOOLEAN
     /\ sandboxCrossTenantPoisoned \in BOOLEAN
+    /\ defaultCrossTenantPoisoned \in BOOLEAN
+    /\ siblingSandboxDisconnected \in BOOLEAN
 
 Init ==
     /\ step = 0
@@ -100,12 +115,18 @@ Init ==
     /\ workerStopping = FALSE
     /\ rootNamedEndpoint = "none"
     /\ sandboxATransport = "none"
+    /\ sandboxBTransport = "none"
     /\ sandboxBObservedEndpoint = "none"
+    /\ rootDefaultEndpoint = "none"
+    /\ sandboxADefaultTransport = "none"
+    /\ sandboxBDefaultObserved = "none"
     /\ reusedDirtyOrHalfClosed = FALSE
     /\ staleShortTimeoutObserved = FALSE
     /\ circuitTrippedOnIdleFin = FALSE
     /\ eintrFailedPrematurely = FALSE
     /\ sandboxCrossTenantPoisoned = FALSE
+    /\ defaultCrossTenantPoisoned = FALSE
+    /\ siblingSandboxDisconnected = FALSE
 
 \* Environment: sidecar idle_timeout sends TCP FIN while PHP worker is idle between requests.
 ServerIdleTimeoutFin ==
@@ -120,9 +141,11 @@ ServerIdleTimeoutFin ==
     /\ UNCHANGED <<
         sockTimeout, timeoutDirty, phase, idempotent, reused,
         serverExecutedCount, eintrSeen, deadlineRem, circuitState,
-        workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
+        workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
+        rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
-        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
+        circuitTrippedOnIdleFin, eintrFailedPrematurely,
+        sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected
         >>
 
 \* Environment: peer pushes unexpected trailing bytes onto idle socket.
@@ -136,9 +159,11 @@ ServerInjectTrailingBytes ==
     /\ UNCHANGED <<
         phpFeofFlag, sockTimeout, timeoutDirty, phase, idempotent, reused,
         serverExecutedCount, eintrSeen, deadlineRem, circuitState,
-        workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
+        workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
+        rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
-        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
+        circuitTrippedOnIdleFin, eintrFailedPrematurely,
+        sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected
         >>
 
 \* Client begins an RPC (either non-idempotent POST or idempotent GET).
@@ -156,9 +181,11 @@ StartCall(isIdem) ==
     /\ deadlineRem' = 3
     /\ UNCHANGED <<
         sockState, phpFeofFlag, sockTimeout, timeoutDirty, circuitState,
-        workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
+        workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
+        rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
-        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
+        circuitTrippedOnIdleFin, eintrFailedPrematurely,
+        sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected
         >>
 
 \* SidecarTransport::connect(&$reused): probe existing stream via unread_bytes + non-blocking STREAM_PEEK.
@@ -205,8 +232,11 @@ ConnectOrReuse ==
             /\ UNCHANGED <<sockState, phpFeofFlag, reusedDirtyOrHalfClosed>>
     /\ UNCHANGED <<
         idempotent, serverExecutedCount, eintrSeen, deadlineRem,
-        circuitState, workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
-        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
+        circuitState, workerStopping,
+        rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
+        rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
+        circuitTrippedOnIdleFin, eintrFailedPrematurely,
+        sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected
         >>
 
 \* Multi-chunk write or EINTR tightens socket timeout to remaining deadline.
@@ -238,8 +268,11 @@ WriteChunkAndTighten ==
                 circuitTrippedOnIdleFin, eintrFailedPrematurely
                 >>
     /\ UNCHANGED <<
-        idempotent, reused, workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
-        reusedDirtyOrHalfClosed, staleShortTimeoutObserved, sandboxCrossTenantPoisoned
+        idempotent, reused, workerStopping,
+        rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
+        rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
+        reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
+        sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected
         >>
 
 \* EINTR arrives during blocking fwrite() or fgets() while deadline budget remains.
@@ -268,9 +301,10 @@ EintrInterrupt ==
             /\ UNCHANGED <<sockState, phpFeofFlag, phase, circuitState, eintrFailedPrematurely>>
     /\ UNCHANGED <<
         idempotent, reused, serverExecutedCount, workerStopping,
-        rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
+        rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
+        rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved, circuitTrippedOnIdleFin,
-        sandboxCrossTenantPoisoned
+        sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected
         >>
 
 \* Mid-flight disconnect AFTER server already executed the RPC on a reused socket.
@@ -302,9 +336,12 @@ MidFlightDropAfterServerExec ==
             /\ UNCHANGED reused
     /\ UNCHANGED <<
         idempotent, serverExecutedCount, eintrSeen, deadlineRem,
-        workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
+        workerStopping,
+        rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
+        rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
-        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
+        circuitTrippedOnIdleFin, eintrFailedPrematurely,
+        sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected
         >>
 
 \* Normal reply received; `finally` restores full read timeout whenever timeoutDirty is TRUE.
@@ -319,9 +356,11 @@ CompleteReply ==
     /\ UNCHANGED <<
         sockState, phpFeofFlag, idempotent, reused, serverExecutedCount,
         eintrSeen, deadlineRem, circuitState, workerStopping,
-        rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
+        rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
+        rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
-        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
+        circuitTrippedOnIdleFin, eintrFailedPrematurely,
+        sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected
         >>
 
 \* Octane Sandbox A overrides named sidecar `billing` to Tenant A.
@@ -343,23 +382,67 @@ SandboxAResolveNamedSidecar ==
     /\ UNCHANGED <<
         sockState, phpFeofFlag, sockTimeout, timeoutDirty, phase, idempotent, reused,
         serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
-        sandboxBObservedEndpoint, reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
-        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
+        sandboxBTransport, sandboxBObservedEndpoint,
+        rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
+        reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
+        circuitTrippedOnIdleFin, eintrFailedPrematurely,
+        sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected
         >>
 
-\* Octane RequestTerminated for Sandbox A disconnects its isolated transport without touching root socket.
-OctaneRequestTerminatedSandboxA ==
+\* Octane Sandbox A overrides default sidecar (`rust_bridge.sidecar`) to Tenant A.
+SandboxAResolveDefaultSidecar ==
     /\ step < MAX_STEPS
     /\ phase = "idle"
-    /\ sandboxATransport = "tenantA_open"
+    /\ ~workerStopping
+    /\ sandboxADefaultTransport = "none"
     /\ step' = step + 1
-    /\ sandboxATransport' = "closed"
+    /\ IF MODEL_MODE = "buggy-octane-default-poison"
+       THEN
+            \* Buggy: SidecarManager checks $name === 'default' BEFORE $container !== $this->app,
+            \* resolving shared root SidecarTransport singleton and poisoning root + leaking socket!
+            /\ rootDefaultEndpoint' = "tenantA"
+            /\ sandboxADefaultTransport' = "tenantA_open"
+       ELSE
+            \* Fixed: resolves 'default' from Sandbox A config into WeakMap $sandboxTransports[$sandboxA]['default']!
+            /\ sandboxADefaultTransport' = "tenantA_open"
+            /\ UNCHANGED rootDefaultEndpoint
     /\ UNCHANGED <<
         sockState, phpFeofFlag, sockTimeout, timeoutDirty, phase, idempotent, reused,
         serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
-        rootNamedEndpoint, sandboxBObservedEndpoint, reusedDirtyOrHalfClosed,
-        staleShortTimeoutObserved, circuitTrippedOnIdleFin, eintrFailedPrematurely,
-        sandboxCrossTenantPoisoned
+        rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
+        sandboxBDefaultObserved,
+        reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
+        circuitTrippedOnIdleFin, eintrFailedPrematurely,
+        sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected
+        >>
+
+\* Octane RequestTerminated for Sandbox A disconnects ONLY Sandbox A (never sibling Sandbox B or root).
+OctaneRequestTerminatedSandboxA ==
+    /\ step < MAX_STEPS
+    /\ phase = "idle"
+    /\ (sandboxATransport = "tenantA_open" \/ sandboxADefaultTransport = "tenantA_open")
+    /\ step' = step + 1
+    /\ sandboxATransport' = IF sandboxATransport = "tenantA_open" THEN "closed" ELSE sandboxATransport
+    /\ sandboxADefaultTransport' =
+        IF sandboxADefaultTransport = "tenantA_open" /\ MODEL_MODE /= "buggy-octane-default-poison"
+        THEN "closed"
+        ELSE sandboxADefaultTransport
+    /\ IF MODEL_MODE = "buggy-sibling-sandbox-flush" /\ sandboxBTransport = "tenantB_open"
+       THEN
+            \* Buggy: BridgeManager::flushResolvedModules($sandboxA) checked $sandbox !== $this->app,
+            \* escalating to disconnectAllSandboxes() and killing sibling Sandbox B's open socket!
+            /\ sandboxBTransport' = "closed"
+            /\ siblingSandboxDisconnected' = TRUE
+       ELSE
+            /\ UNCHANGED <<sandboxBTransport, siblingSandboxDisconnected>>
+    /\ UNCHANGED <<
+        sockState, phpFeofFlag, sockTimeout, timeoutDirty, phase, idempotent, reused,
+        serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
+        rootNamedEndpoint, sandboxBObservedEndpoint,
+        rootDefaultEndpoint, sandboxBDefaultObserved,
+        reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
+        circuitTrippedOnIdleFin, eintrFailedPrematurely,
+        sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned
         >>
 
 \* Octane Sandbox B resolves named sidecar `billing` (configured for Tenant B).
@@ -369,6 +452,7 @@ SandboxBResolveNamedSidecar ==
     /\ ~workerStopping
     /\ sandboxBObservedEndpoint = "none"
     /\ step' = step + 1
+    /\ sandboxBTransport' = "tenantB_open"
     /\ IF rootNamedEndpoint = "tenantA"
        THEN
             \* Poisoned root cache returns Tenant A's transport to Sandbox B!
@@ -380,8 +464,36 @@ SandboxBResolveNamedSidecar ==
     /\ UNCHANGED <<
         sockState, phpFeofFlag, sockTimeout, timeoutDirty, phase, idempotent, reused,
         serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
-        rootNamedEndpoint, sandboxATransport, reusedDirtyOrHalfClosed,
-        staleShortTimeoutObserved, circuitTrippedOnIdleFin, eintrFailedPrematurely
+        rootNamedEndpoint, sandboxATransport,
+        rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
+        reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
+        circuitTrippedOnIdleFin, eintrFailedPrematurely,
+        defaultCrossTenantPoisoned, siblingSandboxDisconnected
+        >>
+
+\* Octane Sandbox B resolves default sidecar (`rust_bridge.sidecar`, configured for Tenant B).
+SandboxBResolveDefaultSidecar ==
+    /\ step < MAX_STEPS
+    /\ phase = "idle"
+    /\ ~workerStopping
+    /\ sandboxBDefaultObserved = "none"
+    /\ step' = step + 1
+    /\ IF rootDefaultEndpoint = "tenantA"
+       THEN
+            \* Poisoned root default singleton returns Tenant A's endpoint to Sandbox B!
+            /\ sandboxBDefaultObserved' = "tenantA"
+            /\ defaultCrossTenantPoisoned' = TRUE
+       ELSE
+            /\ sandboxBDefaultObserved' = "tenantB"
+            /\ UNCHANGED defaultCrossTenantPoisoned
+    /\ UNCHANGED <<
+        sockState, phpFeofFlag, sockTimeout, timeoutDirty, phase, idempotent, reused,
+        serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
+        rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
+        rootDefaultEndpoint, sandboxADefaultTransport,
+        reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
+        circuitTrippedOnIdleFin, eintrFailedPrematurely,
+        sandboxCrossTenantPoisoned, siblingSandboxDisconnected
         >>
 
 \* Octane WorkerStopping event tears down all cached persistent sockets (root + sandboxes).
@@ -392,18 +504,25 @@ OctaneWorkerStopping ==
     /\ step' = step + 1
     /\ workerStopping' = TRUE
     /\ IF MODEL_MODE = "buggy-octane-no-disconnect"
-       THEN UNCHANGED <<sockState, phpFeofFlag, sockTimeout, timeoutDirty, sandboxATransport>>
+       THEN UNCHANGED <<sockState, phpFeofFlag, sockTimeout, timeoutDirty, sandboxATransport, sandboxBTransport, sandboxADefaultTransport>>
        ELSE
             /\ sockState' = "closed"
             /\ phpFeofFlag' = FALSE
             /\ sockTimeout' = "full"
             /\ timeoutDirty' = FALSE
             /\ sandboxATransport' = IF sandboxATransport = "tenantA_open" THEN "closed" ELSE sandboxATransport
+            /\ sandboxBTransport' = IF sandboxBTransport = "tenantB_open" THEN "closed" ELSE sandboxBTransport
+            /\ sandboxADefaultTransport' =
+                IF sandboxADefaultTransport = "tenantA_open" /\ MODEL_MODE /= "buggy-octane-default-poison"
+                THEN "closed"
+                ELSE sandboxADefaultTransport
     /\ UNCHANGED <<
         phase, idempotent, reused, serverExecutedCount, eintrSeen,
         deadlineRem, circuitState, rootNamedEndpoint, sandboxBObservedEndpoint,
+        rootDefaultEndpoint, sandboxBDefaultObserved,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
-        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
+        circuitTrippedOnIdleFin, eintrFailedPrematurely,
+        sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected
         >>
 
 Done ==
@@ -421,8 +540,10 @@ Next ==
     \/ MidFlightDropAfterServerExec
     \/ CompleteReply
     \/ SandboxAResolveNamedSidecar
+    \/ SandboxAResolveDefaultSidecar
     \/ OctaneRequestTerminatedSandboxA
     \/ SandboxBResolveNamedSidecar
+    \/ SandboxBResolveDefaultSidecar
     \/ OctaneWorkerStopping
     \/ Done
 
@@ -448,7 +569,14 @@ NoCrossTenantSandboxPoisoning ==
     /\ rootNamedEndpoint /= "tenantA"
     /\ sandboxBObservedEndpoint /= "tenantA"
 
+NoCrossTenantDefaultSidecarPoisoning ==
+    /\ ~defaultCrossTenantPoisoned
+    /\ rootDefaultEndpoint /= "tenantA"
+    /\ sandboxBDefaultObserved /= "tenantA"
+
+NoSiblingSandboxDisconnectOnRequestTerminated == ~siblingSandboxDisconnected
+
 WorkerStoppingClosesSocket ==
-    workerStopping => (sockState = "closed" /\ sandboxATransport /= "tenantA_open")
+    workerStopping => (sockState = "closed" /\ sandboxATransport /= "tenantA_open" /\ sandboxBTransport /= "tenantB_open" /\ sandboxADefaultTransport /= "tenantA_open")
 
 =============================================================================

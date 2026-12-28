@@ -139,9 +139,9 @@ final class SidecarManager
     /**
      * Resolves a persistent (and optionally circuit-broken) transport for "default" or any named sidecar.
      *
-     * When `$app` is a separate Octane sandbox container (`$app !== $this->app`), named sidecars are resolved
-     * strictly against `$app` and cached exclusively in `$this->sandboxTransports[$app]` without reading or
-     * mutating root `$this->configs` or `$this->transports`.
+     * When `$app` is a separate Octane sandbox container (`$app !== $this->app`), both `"default"` and named
+     * sidecars are resolved strictly against `$app` and cached exclusively in `$this->sandboxTransports[$app]`
+     * without reading or mutating root `$this->configs`, `$this->transports`, or root default singletons.
      */
     public function connection(string $name = 'default', ?Application $app = null): SidecarTransportInterface
     {
@@ -152,11 +152,23 @@ final class SidecarManager
 
         $container = $app ?? $this->app;
 
-        if ($name === 'default') {
-            return $container->make(SidecarTransportInterface::class);
-        }
-
         if ($container !== $this->app) {
+            if ($name === 'default'
+                && $container->resolved(SidecarTransportInterface::class)
+                && method_exists($container, 'isShared')
+                && $container->isShared(SidecarTransportInterface::class)) {
+                $sandboxInstance = $container->make(SidecarTransportInterface::class);
+                $rootInstance = ($this->app->resolved(SidecarTransportInterface::class)
+                    && method_exists($this->app, 'isShared')
+                    && $this->app->isShared(SidecarTransportInterface::class))
+                    ? $this->app->make(SidecarTransportInterface::class)
+                    : null;
+
+                if ($sandboxInstance !== $rootInstance) {
+                    return $sandboxInstance;
+                }
+            }
+
             $sandboxMap = $this->sandboxTransports[$container] ?? [];
             if (isset($sandboxMap[$name])) {
                 return $sandboxMap[$name];
@@ -168,6 +180,10 @@ final class SidecarManager
             $this->sandboxTransports[$container] = $sandboxMap;
 
             return $wrapped;
+        }
+
+        if ($name === 'default') {
+            return $container->make(SidecarTransportInterface::class);
         }
 
         if (isset($this->transports[$name])) {
@@ -212,7 +228,7 @@ final class SidecarManager
         return $results;
     }
 
-    private function buildTransport(SidecarEndpointConfig $config): SidecarTransportInterface
+    private function buildTransport(SidecarEndpointConfig $config): SidecarPipelineInterface
     {
         $transport = new SidecarTransport(
             endpoint: $config->endpoint,
@@ -244,6 +260,11 @@ final class SidecarManager
             // Sandbox config overrides take strict precedence; fall back only to boot-time register().
             /** @var ConfigRepository $config */
             $config = $container->make('config');
+
+            if ($name === 'default') {
+                return SidecarEndpointConfig::fromArray((array) $config->get('rust_bridge.sidecar', []));
+            }
+
             $configured = $config->get('rust_bridge.sidecars', []);
             $raw = is_array($configured) ? ($configured[$name] ?? null) : null;
 

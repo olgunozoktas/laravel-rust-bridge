@@ -13,7 +13,7 @@ use std::thread;
 
 use crate::{
     DecodedPixels, ImageLimits, ImageVariantError, WebpVariant, render_variant,
-    render_variant_with_mt, validate_target_variant,
+    render_variant_with_mt, validate_target_variants,
 };
 
 /// Fixed helper worker count per process (2 helpers + calling thread = 3 concurrent variants).
@@ -182,9 +182,18 @@ fn worker_loop(rx: &Arc<Mutex<mpsc::Receiver<VariantTask>>>) {
             break;
         };
 
-        let target_width = task.target_width;
-        if task.cancel.load(Ordering::Acquire) {
-            let _ = task.reply.send(Err(ImageVariantError::Encode {
+        let VariantTask {
+            source,
+            target_width,
+            quality,
+            effort,
+            limits,
+            cancel,
+            reply,
+        } = task;
+        if cancel.load(Ordering::Acquire) {
+            drop(source);
+            let _ = reply.send(Err(ImageVariantError::Encode {
                 width: target_width,
                 height: 0,
                 reason: "variant task cancelled after sibling error".to_owned(),
@@ -193,18 +202,12 @@ fn worker_loop(rx: &Arc<Mutex<mpsc::Receiver<VariantTask>>>) {
         }
 
         let outcome = run_task_isolated(target_width, || {
-            render_variant_with_mt(
-                &task.source,
-                target_width,
-                task.quality,
-                task.effort,
-                task.limits,
-                false,
-            )
-            .map(|(variant, _)| variant)
+            render_variant_with_mt(&source, target_width, quality, effort, limits, false)
+                .map(|(variant, _)| variant)
         });
+        drop(source);
 
-        let _ = task.reply.send(outcome);
+        let _ = reply.send(outcome);
     }
 }
 
@@ -236,11 +239,10 @@ pub(crate) fn render_all_parallel(
         return Ok(Vec::new());
     }
 
-    // Validate every target width, scaled height, and target pixel count BEFORE submitting any worker tasks.
+    // Validate every target width, scaled height, per-variant pixel count, and aggregate output
+    // pixel budget BEFORE allocating or submitting any worker tasks.
     let (source_width, source_height) = source.dimensions();
-    for &target_width in widths {
-        validate_target_variant(source_width, source_height, target_width, limits)?;
-    }
+    validate_target_variants(source_width, source_height, widths, limits)?;
 
     if widths.len() == 1 {
         return Ok(vec![

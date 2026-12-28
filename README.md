@@ -430,12 +430,15 @@ Browse the complete index at **[`docs/README.md`](docs/README.md)**:
 
 ```bash
 # Rust workspace tests
-cargo test --release -p laravel-rust-bridge-sidecar -p bridge-image-variants -p bridge-async-fanout -p bridge-laravel-http
+cargo test --release --workspace
 
 # Package Pest suite (without and with native extension)
 php vendor/bin/pest
-php -d extension=./target/release/liblaravel_rust_image_variants.dylib vendor/bin/pest
+php -d extension=./target/release/liblaravel_rust_image_variants.so vendor/bin/pest    # Linux
+php -d extension=./target/release/liblaravel_rust_image_variants.dylib vendor/bin/pest # macOS
 ```
+
+Security invariants, Octane multi-tenant sandbox isolation, NDJSON framing, and Unix socket lifecycle are formally verified with TLA+ / TLC (`docs/formal/*.tla`: **45 domain safety invariants**, **44/44** buggy counterexamples, **0 errors** across all 4 fixed specs) and **62** AnTT Polyglot proofs (see [`docs/architecture-and-security.md`](docs/architecture-and-security.md)).
 
 ---
 

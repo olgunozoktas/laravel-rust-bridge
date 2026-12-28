@@ -59,6 +59,13 @@ final class RustBridgeServiceProvider extends ServiceProvider
         });
 
         $resolveActiveTransport = function (Application $app): SidecarPipelineInterface {
+            if ($app !== $this->app) {
+                /** @var SidecarPipelineInterface $transport */
+                $transport = $this->app->make(SidecarManager::class)->connection('default', $app);
+
+                return $transport;
+            }
+
             /** @var ConfigRepository $config */
             $config = $app->make('config');
 
@@ -105,18 +112,27 @@ final class RustBridgeServiceProvider extends ServiceProvider
                     : null;
 
                 if ($sandbox !== null) {
-                    if ($isResolvedShared($this->app, SidecarManager::class)) {
-                        $this->app->make(SidecarManager::class)->disconnectSandbox($sandbox);
-                    }
-                    if ($isResolvedShared($sandbox, SidecarManager::class)) {
-                        $sandbox->make(SidecarManager::class)->disconnectSandbox($sandbox);
+                    $disconnectedManagers = [];
+                    foreach ([$this->app, $sandbox] as $container) {
+                        if ($isResolvedShared($container, SidecarManager::class)) {
+                            $manager = $container->make(SidecarManager::class);
+                            if (! in_array($manager, $disconnectedManagers, true)) {
+                                $manager->disconnectSandbox($sandbox);
+                                $disconnectedManagers[] = $manager;
+                            }
+                        }
                     }
                 }
 
+                $flushedBridges = [];
                 $containers = $sandbox !== null ? [$this->app, $sandbox] : [$this->app];
                 foreach ($containers as $container) {
                     if ($isResolvedShared($container, BridgeManager::class)) {
-                        $container->make(BridgeManager::class)->flushResolvedModules($sandbox);
+                        $bridge = $container->make(BridgeManager::class);
+                        if (! in_array($bridge, $flushedBridges, true)) {
+                            $bridge->flushResolvedModules($sandbox);
+                            $flushedBridges[] = $bridge;
+                        }
                     }
                 }
             };

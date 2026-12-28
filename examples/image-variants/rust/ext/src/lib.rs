@@ -8,8 +8,10 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use bridge_image_variants::{
-    DEFAULT_EFFORT, ImageLimits, ImageVariantError, MAX_DIMENSION, MAX_SOURCE_PIXELS_LIMIT,
-    clamp_dimension_limit, clamp_source_pixels_limit, generate_webp_variants_with_limits,
+    DEFAULT_EFFORT, ImageLimits, ImageVariantError, MAX_ALLOWED_VARIANTS, MAX_DIMENSION,
+    MAX_SOURCE_PIXELS_LIMIT, MAX_TOTAL_OUTPUT_PIXELS_LIMIT, clamp_dimension_limit,
+    clamp_max_variants_limit, clamp_source_pixels_limit, clamp_total_output_pixels_limit,
+    generate_webp_variants_with_limits,
 };
 use ext_php_rs::binary::Binary;
 use ext_php_rs::binary_slice::BinarySlice;
@@ -20,7 +22,7 @@ use ext_php_rs::types::{ZendHashTable, Zval};
 /// Increment whenever exported function signatures or return array shapes change incompatibly.
 pub const ABI_VERSION: i64 = 1;
 
-/// Returns the compiled extension crate version (e.g. `"0.2.0"`).
+/// Returns the compiled extension crate version (e.g. `"0.10.0"`).
 #[php_function]
 pub fn laravel_rust_image_variants_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -37,7 +39,7 @@ pub fn laravel_rust_image_variants_abi_version() -> i64 {
 /// Optional `effort` (`0..=6`, default `4`) controls libwebp's compression method; `4` matches PHP
 /// GD's fixed default while lower values (e.g. `2`) trade a small byte increase for faster encoding.
 /// Optional `limits` overrides default security limits (`max_input_bytes`, `max_source_width`,
-/// `max_source_height`, `max_source_pixels`, `max_variants`).
+/// `max_source_height`, `max_source_pixels`, `max_variants`, `max_total_output_pixels`).
 #[php_function]
 pub fn laravel_rust_image_variants_generate_webp_variants(
     image_bytes: BinarySlice<'_, u8>,
@@ -156,7 +158,12 @@ fn parse_limits(table: Option<&ZendHashTable>) -> PhpResult<ImageLimits> {
         limits.max_source_pixels = clamp_source_pixels_limit(requested);
     }
     if let Some(value) = extract_positive_limit(table, "max_variants")? {
-        limits.max_variants = usize::try_from(value).unwrap_or(usize::MAX);
+        let requested = usize::try_from(value).unwrap_or(MAX_ALLOWED_VARIANTS);
+        limits.max_variants = clamp_max_variants_limit(requested);
+    }
+    if let Some(value) = extract_positive_limit(table, "max_total_output_pixels")? {
+        let requested = u64::try_from(value).unwrap_or(MAX_TOTAL_OUTPUT_PIXELS_LIMIT);
+        limits.max_total_output_pixels = clamp_total_output_pixels_limit(requested);
     }
 
     Ok(limits)

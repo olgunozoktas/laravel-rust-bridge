@@ -16,6 +16,7 @@ final readonly class HttpBatchRequest
         public string $key,
         public string $url,
         public string $method = 'GET',
+        #[\SensitiveParameter]
         public array $headers = [],
         public ?string $body = null,
         public ?string $contentType = null,
@@ -51,8 +52,13 @@ final readonly class HttpBatchRequest
     /**
      * @param  array<string, string>  $headers
      */
-    public static function get(string $key, string $url, array $headers = [], ?int $timeoutMs = null): self
-    {
+    public static function get(
+        string $key,
+        string $url,
+        #[\SensitiveParameter]
+        array $headers = [],
+        ?int $timeoutMs = null,
+    ): self {
         return new self(
             key: $key,
             url: $url,
@@ -72,6 +78,7 @@ final readonly class HttpBatchRequest
         string $key,
         string $url,
         array $payload,
+        #[\SensitiveParameter]
         array $headers = [],
         ?int $timeoutMs = null,
     ): self {
@@ -84,6 +91,30 @@ final readonly class HttpBatchRequest
             contentType: 'application/json',
             timeoutMs: $timeoutMs,
         );
+    }
+
+    /**
+     * Redacts URL credentials and sensitive header values in dumps, logs, and error trackers.
+     *
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        $redactedHeaders = [];
+        foreach ($this->headers as $name => $value) {
+            $nameStr = (string) $name;
+            $redactedHeaders[$nameStr] = self::isSensitiveHeaderName($nameStr) ? '[REDACTED]' : $value;
+        }
+
+        return [
+            'key' => $this->key,
+            'url' => self::redactUrlCredentials($this->url),
+            'method' => $this->method,
+            'headers' => $redactedHeaders,
+            'body' => $this->body,
+            'contentType' => $this->contentType,
+            'timeoutMs' => $this->timeoutMs,
+        ];
     }
 
     /**
@@ -111,5 +142,53 @@ final readonly class HttpBatchRequest
         }
 
         return $payload;
+    }
+
+    private static function isSensitiveHeaderName(string $name): bool
+    {
+        $lower = strtolower($name);
+
+        return in_array($lower, ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key'], true)
+            || str_contains($lower, 'token')
+            || str_contains($lower, 'secret')
+            || str_contains($lower, 'key');
+    }
+
+    private static function redactUrlCredentials(string $url): string
+    {
+        $result = $url;
+        $cursor = 0;
+
+        while (($sepPos = strpos($result, '://', $cursor)) !== false) {
+            $authStart = $sepPos + 3;
+            $nextSep = strpos($result, '://', $authStart);
+            $segmentEnd = $nextSep !== false ? $nextSep : strlen($result);
+            $segment = substr($result, $authStart, $segmentEnd - $authStart);
+
+            $delimRel = strcspn($segment, "/?# \t\r\n");
+            $authority = substr($segment, 0, $delimRel);
+            $atRel = strrpos($authority, '@');
+
+            if ($atRel === false) {
+                // Handle malformed URLs containing whitespace or ?/# inside userinfo (e.g. `https://alice:pa ss@bad host/v1`).
+                $parsed = @parse_url(substr($result, $sepPos > 0 ? 0 : $sepPos, $segmentEnd));
+                $rawAt = strrpos($segment, '@');
+                if ($rawAt !== false && ($parsed === false || ! isset($parsed['host']))) {
+                    $beforeAt = substr($segment, 0, $rawAt);
+                    if (str_contains($beforeAt, ':')) {
+                        $atRel = $rawAt;
+                    }
+                }
+            }
+
+            if ($atRel !== false) {
+                $result = substr($result, 0, $authStart).substr($result, $authStart + $atRel + 1);
+                $cursor = $authStart;
+            } else {
+                $cursor = $authStart + $delimRel;
+            }
+        }
+
+        return $result;
     }
 }

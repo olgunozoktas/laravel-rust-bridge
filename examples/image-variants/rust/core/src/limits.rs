@@ -11,6 +11,12 @@ pub const DEFAULT_MAX_SOURCE_PIXELS: u64 = 40_000_000;
 /// Default maximum target variants produced in one call.
 pub const DEFAULT_MAX_VARIANTS: usize = 16;
 
+/// Hard upper bound on `max_variants` per call (`64`), preventing extreme values from bypassing bounds.
+pub const MAX_ALLOWED_VARIANTS: usize = 64;
+
+/// Default maximum aggregate output pixel count across all variants in one call (80 megapixels).
+pub const DEFAULT_MAX_TOTAL_OUTPUT_PIXELS: u64 = 80_000_000;
+
 /// Security and memory limits enforced before allocating decoded pixel buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageLimits {
@@ -19,6 +25,7 @@ pub struct ImageLimits {
     pub max_source_height: u32,
     pub max_source_pixels: u64,
     pub max_variants: usize,
+    pub max_total_output_pixels: u64,
 }
 
 impl Default for ImageLimits {
@@ -29,12 +36,16 @@ impl Default for ImageLimits {
             max_source_height: MAX_DIMENSION,
             max_source_pixels: DEFAULT_MAX_SOURCE_PIXELS,
             max_variants: DEFAULT_MAX_VARIANTS,
+            max_total_output_pixels: DEFAULT_MAX_TOTAL_OUTPUT_PIXELS,
         }
     }
 }
 
 /// Maximum possible pixel area of a valid WebP image (`MAX_DIMENSION * MAX_DIMENSION` = `268_402_689`).
 pub const MAX_SOURCE_PIXELS_LIMIT: u64 = (MAX_DIMENSION as u64) * (MAX_DIMENSION as u64);
+
+/// Hard upper bound on aggregate output pixels across all variants in one call (`4 * MAX_DIMENSION^2`).
+pub const MAX_TOTAL_OUTPUT_PIXELS_LIMIT: u64 = MAX_SOURCE_PIXELS_LIMIT * 4;
 
 /// Clamps a configured source dimension limit to `[1, max_dim]` (formally verified by AnTT).
 ///
@@ -66,7 +77,60 @@ pub const fn clamp_source_pixels_limit(requested: u64) -> u64 {
 
 const _: () = assert!(MAX_SOURCE_PIXELS_LIMIT == 268_402_689);
 
+/// Clamps a configured `max_variants` limit to `[1, 64]` (formally verified by AnTT).
+///
+/// @antt ensures: result >= 1 && result <= 64
+#[must_use]
+pub const fn clamp_max_variants_limit(requested: usize) -> usize {
+    if requested < 1 {
+        1
+    } else if requested > 64 {
+        64
+    } else {
+        requested
+    }
+}
+
+const _: () = assert!(MAX_ALLOWED_VARIANTS == 64);
+
+/// Clamps a configured aggregate output pixel limit to `[1, 1_073_610_756]` (`4 * MAX_DIMENSION^2`,
+/// formally verified by AnTT), preventing extreme values such as `u64::MAX` from disabling aggregate bounds.
+///
+/// @antt ensures: result >= 1 && result <= 1073610756
+#[must_use]
+pub const fn clamp_total_output_pixels_limit(requested: u64) -> u64 {
+    if requested < 1 {
+        1
+    } else if requested > 1_073_610_756 {
+        1_073_610_756
+    } else {
+        requested
+    }
+}
+
+const _: () = assert!(MAX_TOTAL_OUTPUT_PIXELS_LIMIT == 1_073_610_756);
+
 impl ImageLimits {
+    /// Returns the effective upper-clamped `max_variants` bound (0 remains 0).
+    #[must_use]
+    pub(crate) const fn effective_max_variants(&self) -> usize {
+        if self.max_variants == 0 {
+            0
+        } else {
+            clamp_max_variants_limit(self.max_variants)
+        }
+    }
+
+    /// Returns the effective upper-clamped `max_total_output_pixels` bound (0 remains 0).
+    #[must_use]
+    pub(crate) const fn effective_max_total_output_pixels(&self) -> u64 {
+        if self.max_total_output_pixels == 0 {
+            0
+        } else {
+            clamp_total_output_pixels_limit(self.max_total_output_pixels)
+        }
+    }
+
     /// Checks encoded byte length and requested variant count before touching the decoder.
     pub(crate) fn check_request(
         &self,
@@ -81,11 +145,12 @@ impl ImageLimits {
             )));
         }
 
-        if widths.len() > self.max_variants {
+        let effective_max_variants = self.effective_max_variants();
+        if widths.len() > effective_max_variants {
             return Err(ImageVariantError::LimitExceeded(format!(
                 "requested {} variants exceeds maximum {}",
                 widths.len(),
-                self.max_variants
+                effective_max_variants
             )));
         }
 
