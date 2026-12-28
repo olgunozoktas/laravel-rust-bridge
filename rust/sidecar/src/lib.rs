@@ -17,5 +17,6 @@ pub use protocol::{ModuleRegistry, PROTOCOL_VERSION, RpcError, RpcRequest, RpcRe
 #[cfg(unix)]
 pub use server::serve_unix;
 pub use server::{
-    MAX_LINE_BYTES, ServerConfig, serve_tcp, serve_with_config, validate_tcp_bind_policy,
+    DEFAULT_MAX_RESPONSE_BYTES, MAX_LINE_BYTES, ServerConfig, effective_write_timeout_ms,
+    serve_tcp, serve_with_config, validate_tcp_bind_policy,
 };

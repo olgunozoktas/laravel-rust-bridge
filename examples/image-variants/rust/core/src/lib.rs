@@ -24,6 +24,7 @@ use thiserror::Error;
 
 pub use crate::limits::{
     DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_SOURCE_PIXELS, DEFAULT_MAX_VARIANTS, ImageLimits,
+    clamp_dimension_limit,
 };
 
 /// Default target widths for responsive screenshot variants.
@@ -489,6 +490,16 @@ pub(crate) fn render_variant(
                 let mut guard = ScratchGuard(scratch_cell.borrow_mut());
                 let scratch = &mut *guard.0;
                 if scratch.len() < needed_bytes {
+                    let additional = needed_bytes.saturating_sub(scratch.len());
+                    scratch
+                    .try_reserve_exact(additional)
+                    .map_err(|_| ImageVariantError::Resize {
+                        width: target_width,
+                        height: target_height,
+                        reason: format!(
+                            "failed to reserve {needed_bytes} bytes for target pixel scratch buffer"
+                        ),
+                    })?;
                     scratch.resize(needed_bytes, 0);
                 }
 

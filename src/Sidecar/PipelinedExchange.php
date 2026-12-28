@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Olgun\RustBridge\Sidecar;
 
+use InvalidArgumentException;
 use Olgun\RustBridge\Data\SidecarCall;
 use Olgun\RustBridge\Exceptions\SidecarTransportException;
 
@@ -18,7 +19,7 @@ final class PipelinedExchange
     /** Bytes read per `fread()` call. */
     private const READ_CHUNK_BYTES = 65_536;
 
-    /** Maximum slice written per non-blocking `fwrite()` call, avoiding O(N^2) copies on large batches. */
+    /** Maximum slice written per non-blocking `fwrite()` call, bounding peak write buffer memory to 64 KiB. */
     private const WRITE_CHUNK_BYTES = 65_536;
 
     /**
@@ -61,15 +62,19 @@ final class PipelinedExchange
      */
     public static function run($stream, array $frames, int $maxLineBytes, float $timeoutSeconds): array
     {
+        if (! is_finite($timeoutSeconds)) {
+            throw new InvalidArgumentException('PipelinedExchange timeoutSeconds must be a finite float.');
+        }
+
         $frameCount = count($frames);
         $limit = self::effectiveLineLimit(max(0, $maxLineBytes));
         $totalBudgetNs = max(1_000_000, (int) round(max(0.001, $timeoutSeconds) * 1_000_000_000));
         $deadlineNs = hrtime(true) + $totalBudgetNs;
 
-        // Coalesce all frames into one contiguous buffer so small/medium batches flush in a single fwrite() syscall.
-        $writeBuf = implode('', $frames);
-        $writeTotal = strlen($writeBuf);
-        $writeOffset = 0;
+        // Stream directly from $frames[$frameIdx] (coalescing only up to 64 KiB per write)
+        // to avoid implode('', $frames) peak memory doubling on large batches.
+        $frameIdx = 0;
+        $frameOffset = 0;
         $zeroWrites = 0;
 
         $lines = [];
@@ -94,11 +99,17 @@ final class PipelinedExchange
                 }
 
                 $read = [$stream];
-                $write = $canWrite && $writeOffset < $writeTotal ? [$stream] : [];
+                $write = $canWrite && $frameIdx < $frameCount ? [$stream] : [];
                 $except = null;
 
+                error_clear_last();
                 $ready = @stream_select($read, $write, $except, $seconds, $microseconds);
                 if ($ready === false) {
+                    $lastError = error_get_last();
+                    if (is_array($lastError) && stripos($lastError['message'], 'Interrupted system call') !== false) {
+                        // Retry EINTR cleanly under the shared monotonic $deadlineNs.
+                        continue;
+                    }
                     $stop = 'closed';
                     break;
                 }
@@ -108,16 +119,38 @@ final class PipelinedExchange
                 }
 
                 if ($write !== []) {
-                    $chunk = ($writeOffset === 0 && $writeTotal <= self::WRITE_CHUNK_BYTES)
-                        ? $writeBuf
-                        : substr($writeBuf, $writeOffset, self::WRITE_CHUNK_BYTES);
+                    $frame = $frames[$frameIdx];
+                    $remainingInFrame = strlen($frame) - $frameOffset;
+
+                    if ($remainingInFrame > self::WRITE_CHUNK_BYTES) {
+                        $chunk = substr($frame, $frameOffset, self::WRITE_CHUNK_BYTES);
+                    } else {
+                        $chunk = $frameOffset === 0 ? $frame : substr($frame, $frameOffset);
+                        $nextIdx = $frameIdx + 1;
+                        while ($nextIdx < $frameCount && (strlen($chunk) + strlen($frames[$nextIdx])) <= self::WRITE_CHUNK_BYTES) {
+                            $chunk .= $frames[$nextIdx];
+                            $nextIdx++;
+                        }
+                    }
+
                     $written = @fwrite($stream, $chunk);
                     if ($written === false || ($written === 0 && (feof($stream) || ++$zeroWrites >= 3))) {
                         // The peer closed its side or the socket is unwriteable: stop writing and drain any remaining replies.
                         $canWrite = false;
                     } elseif ($written > 0) {
                         $zeroWrites = 0;
-                        $writeOffset += $written;
+                        $advance = $written;
+                        while ($advance > 0 && $frameIdx < $frameCount) {
+                            $rem = strlen($frames[$frameIdx]) - $frameOffset;
+                            if ($advance >= $rem) {
+                                $advance -= $rem;
+                                $frameIdx++;
+                                $frameOffset = 0;
+                            } else {
+                                $frameOffset += $advance;
+                                $advance = 0;
+                            }
+                        }
                     }
                 }
 
@@ -126,9 +159,19 @@ final class PipelinedExchange
                 }
 
                 // Read until the socket has no more bytes: one stream_select() call per burst of replies, not per chunk.
-                // The loop ends at the last expected reply, so it never keeps more than one line per frame.
+                // Break immediately on fread() === false (I/O error) so we never busy-spin when feof() stays false.
                 $receivedBytes = false;
-                while (($chunk = @fread($stream, self::READ_CHUNK_BYTES)) !== false && $chunk !== '') {
+                $readError = false;
+                while (true) {
+                    $chunk = @fread($stream, self::READ_CHUNK_BYTES);
+                    if ($chunk === false) {
+                        $readError = true;
+                        break;
+                    }
+                    if ($chunk === '') {
+                        break;
+                    }
+
                     $receivedBytes = true;
                     $scanFrom = strlen($buffer);
                     $buffer .= $chunk;
@@ -160,7 +203,7 @@ final class PipelinedExchange
                     }
                 }
 
-                if (! $receivedBytes && feof($stream)) {
+                if ($readError || (! $receivedBytes && feof($stream))) {
                     $stop = 'closed';
                     break;
                 }
@@ -208,5 +251,11 @@ final class PipelinedExchange
             $endpoint,
             'No reply: an earlier call of this pipelined batch failed on the connection. The sidecar may have run this call.',
         );
+    }
+
+    /** The non-transport error for downstream calls aborted after an earlier caller-induced rejection closed the socket. */
+    public static function abortedInBatchFailure(string $endpoint, string $reason): SidecarTransportException
+    {
+        return SidecarTransportException::abortedInBatch($endpoint, $reason);
     }
 }

@@ -48,6 +48,15 @@ pub struct FanoutReport {
     pub checksum: u64,
 }
 
+/// RAII guard that aborts a spawned background Tokio task if the parent future is dropped or returns early.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Spawns `count` concurrent Tokio tasks that each wait `delay_ms` milliseconds simultaneously.
 ///
 /// # Errors
@@ -77,6 +86,10 @@ pub async fn run_simulated_io_jobs(
             tokio::time::sleep(wait).await;
             ((idx as u64).wrapping_mul(2_654_435_761)) ^ delay_ms
         });
+        // Periodically yield so large fanout batches do not starve peer RPCs or health checks on small runtimes.
+        if idx > 0 && idx % 1_024 == 0 {
+            tokio::task::yield_now().await;
+        }
     }
 
     // Measure live RSS immediately after all tasks are spawned and active in memory.
@@ -84,12 +97,13 @@ pub async fn run_simulated_io_jobs(
     peak_rss.fetch_max(after_spawn_rss, Ordering::Relaxed);
 
     // Sample once more mid-wait so peak RSS captures resident memory while all timers are live.
+    // RAII AbortOnDrop ensures the sampler task is never leaked if the caller cancels or errors early.
     let sampler_peak = Arc::clone(&peak_rss);
     let half_wait = Duration::from_millis((delay_ms / 2).max(1));
-    let sampler = tokio::spawn(async move {
+    let mut sampler = AbortOnDrop(tokio::spawn(async move {
         tokio::time::sleep(half_wait).await;
         sampler_peak.fetch_max(current_rss_bytes(), Ordering::Relaxed);
-    });
+    }));
 
     let mut completed = 0usize;
     let mut checksum = 0u64;
@@ -98,9 +112,12 @@ pub async fn run_simulated_io_jobs(
         let value = joined.map_err(|error| FanoutError::TaskJoin(error.to_string()))?;
         checksum = checksum.wrapping_add(value);
         completed += 1;
+        if completed % 4_096 == 0 {
+            tokio::task::yield_now().await;
+        }
     }
 
-    let _ = sampler.await;
+    let _ = (&mut sampler.0).await;
 
     let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
     let (cpu_user_end, cpu_sys_end) = cpu_usage_ms();

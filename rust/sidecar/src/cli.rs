@@ -140,6 +140,7 @@ impl CommonOptions {
             allow_unauthenticated_network: self.allow_unauthenticated_network,
             max_connections: self.max_connections,
             idle_timeout: Duration::from_millis(self.idle_timeout_ms.max(1_000)),
+            max_response_bytes: crate::server::DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
 

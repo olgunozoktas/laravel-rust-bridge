@@ -21,12 +21,21 @@ final class SidecarTransportException extends RustBridgeException
     }
 
     /**
-     * Returns true when this exception came from a live remote RPC reply (not a transport failure and not a
-     * local pre-send validation error), proving the sidecar is reachable and responding.
+     * Returns true when this batch call was aborted after an earlier caller-induced rejection
+     * closed the connection (not a transport failure and does not trip the circuit breaker).
+     */
+    public function isAbortedInBatch(): bool
+    {
+        return (bool) ($this->context()['aborted_in_batch'] ?? false);
+    }
+
+    /**
+     * Returns true when this exception came from a live remote RPC reply (not a transport failure, not a
+     * local pre-send validation error, and not a downstream batch abort), proving the sidecar is reachable.
      */
     public function provesSidecarReachable(): bool
     {
-        return ! $this->isTransportFailure() && ! $this->isLocalRequestError();
+        return ! $this->isTransportFailure() && ! $this->isLocalRequestError() && ! $this->isAbortedInBatch();
     }
 
     public static function connectionFailed(string $endpoint, string $reason): self
@@ -111,6 +120,24 @@ final class SidecarTransportException extends RustBridgeException
                 'reason' => $reason,
                 'transport_failure' => false,
                 'local_request_error' => true,
+            ],
+        );
+    }
+
+    /**
+     * A downstream call in a pipelined batch aborted because an earlier call triggered a caller-induced
+     * sidecar rejection (such as MALFORMED_JSON, FRAME_TOO_LARGE, INVALID_REQUEST_ID, or 3x UNAUTHORIZED)
+     * that closed the socket. Never counts as a transport failure and never trips the circuit breaker.
+     */
+    public static function abortedInBatch(string $endpoint, string $reason): self
+    {
+        return new self(
+            sprintf('Pipelined call aborted on sidecar "%s": %s', $endpoint, $reason),
+            [
+                'endpoint' => $endpoint,
+                'reason' => $reason,
+                'transport_failure' => false,
+                'aborted_in_batch' => true,
             ],
         );
     }

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use bridge_async_fanout::{FanoutError, MAX_JOBS, run_simulated_io_jobs};
+use bridge_async_fanout::{FanoutError, MAX_DELAY_MS, MAX_JOBS, run_simulated_io_jobs};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Semaphore;
@@ -106,6 +106,13 @@ impl SidecarModule for AsyncFanoutModule {
                             code: "INVALID_PAYLOAD".to_owned(),
                             message: format!("failed to parse run_simulated_jobs payload: {error}"),
                         })?;
+
+                    if parsed.delay_ms == 0 || parsed.delay_ms > MAX_DELAY_MS {
+                        return Err(RpcError {
+                            code: "INVALID_INPUT".to_owned(),
+                            message: FanoutError::InvalidDelay(parsed.delay_ms).to_string(),
+                        });
+                    }
 
                     let permits = self.reserve(parsed.count)?;
                     let report = run_simulated_io_jobs(parsed.count, parsed.delay_ms)

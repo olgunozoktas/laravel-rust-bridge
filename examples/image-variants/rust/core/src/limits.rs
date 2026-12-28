@@ -33,6 +33,19 @@ impl Default for ImageLimits {
     }
 }
 
+/// Clamps a configured source dimension limit to `[1, max_dim]` (formally verified by AnTT).
+///
+/// @antt requires: requested >= 1 && max_dim >= 1
+/// @antt ensures: result >= 1 && result <= max_dim && result <= requested
+#[must_use]
+pub const fn clamp_dimension_limit(requested: u32, max_dim: u32) -> u32 {
+    if requested > max_dim {
+        max_dim
+    } else {
+        requested
+    }
+}
+
 impl ImageLimits {
     /// Checks encoded byte length and requested variant count before touching the decoder.
     pub(crate) fn check_request(
@@ -68,6 +81,12 @@ impl ImageLimits {
         if width == 0 || height == 0 {
             return Err(ImageVariantError::Decode(
                 "decoded image has zero width or height".to_owned(),
+            ));
+        }
+
+        if self.max_source_width == 0 || self.max_source_height == 0 {
+            return Err(ImageVariantError::LimitExceeded(
+                "configured source dimension limits must be positive".to_owned(),
             ));
         }
 
@@ -120,8 +139,16 @@ impl ImageLimits {
     #[must_use]
     pub(crate) fn to_codec_limits(self) -> image::Limits {
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(self.max_source_width);
-        limits.max_image_height = Some(self.max_source_height);
+        limits.max_image_width = Some(if self.max_source_width == 0 {
+            0
+        } else {
+            clamp_dimension_limit(self.max_source_width, MAX_DIMENSION)
+        });
+        limits.max_image_height = Some(if self.max_source_height == 0 {
+            0
+        } else {
+            clamp_dimension_limit(self.max_source_height, MAX_DIMENSION)
+        });
         limits.max_alloc = Some(self.max_alloc_bytes());
         limits
     }

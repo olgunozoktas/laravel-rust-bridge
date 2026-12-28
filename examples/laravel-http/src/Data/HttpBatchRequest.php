@@ -29,6 +29,20 @@ final readonly class HttpBatchRequest
             throw new InvalidArgumentException(sprintf('HttpBatchRequest "%s" URL cannot be empty.', $this->key));
         }
 
+        if (trim($this->method) === '' || preg_match('/[\r\n\0]/', $this->method) === 1) {
+            throw new InvalidArgumentException(sprintf('HttpBatchRequest "%s" method is invalid or contains control characters.', $this->key));
+        }
+
+        if ($this->contentType !== null && preg_match('/[\r\n\0]/', $this->contentType) === 1) {
+            throw new InvalidArgumentException(sprintf('HttpBatchRequest "%s" contentType contains invalid control characters.', $this->key));
+        }
+
+        foreach ($this->headers as $name => $value) {
+            if (trim((string) $name) === '' || preg_match('/[\r\n\0]/', (string) $name) === 1 || preg_match('/[\r\n\0]/', (string) $value) === 1) {
+                throw new InvalidArgumentException(sprintf('HttpBatchRequest "%s" header "%s" contains invalid control characters.', $this->key, (string) $name));
+            }
+        }
+
         if ($this->timeoutMs !== null && $this->timeoutMs <= 0) {
             throw new InvalidArgumentException(sprintf('HttpBatchRequest "%s" timeoutMs must be positive.', $this->key));
         }

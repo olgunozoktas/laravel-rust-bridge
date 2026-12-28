@@ -48,7 +48,8 @@ final class SidecarManager
     }
 
     /**
-     * Disconnects every cached named sidecar transport (and optionally the default transport).
+     * Disconnects every cached named sidecar socket (and optionally the default transport) while
+     * preserving circuit breaker state across reconnects.
      */
     public function disconnectAll(bool $includeDefault = true): void
     {
@@ -56,16 +57,21 @@ final class SidecarManager
             $transport->disconnect();
         }
 
-        $this->transports = [];
-
         if (! $includeDefault) {
             return;
         }
 
+        $defaultConcrete = null;
         if ($this->app->resolved(SidecarTransport::class)) {
-            $this->app->make(SidecarTransport::class)->disconnect();
-        } elseif ($this->app->resolved(SidecarTransportInterface::class)) {
-            $this->app->make(SidecarTransportInterface::class)->disconnect();
+            $defaultConcrete = $this->app->make(SidecarTransport::class);
+            $defaultConcrete->disconnect();
+        }
+
+        if ($this->app->resolved(SidecarTransportInterface::class)) {
+            $defaultInterface = $this->app->make(SidecarTransportInterface::class);
+            if ($defaultInterface !== $defaultConcrete) {
+                $defaultInterface->disconnect();
+            }
         }
     }
 
@@ -90,6 +96,7 @@ final class SidecarManager
             persistent: $config->persistent,
             authToken: $config->authToken,
             maxResponseBytes: $config->maxResponseBytes,
+            maxBatchCalls: $config->maxBatchCalls,
         );
 
         $wrapped = $config->circuitBreakerEnabled

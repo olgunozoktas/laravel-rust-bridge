@@ -16,9 +16,10 @@ use crate::protocol::ModuleRegistry;
 
 mod connection;
 
+pub use connection::effective_write_timeout_ms;
+use connection::handle_connection_with_limit;
 #[cfg(test)]
-use connection::MAX_CONSECUTIVE_BLANK_LINES;
-use connection::handle_connection;
+use connection::{MAX_CONSECUTIVE_BLANK_LINES, handle_connection};
 
 /// Process-wide lock serializing `libc::umask(0o177)` around `UnixListener::bind`.
 #[cfg(unix)]
@@ -27,12 +28,15 @@ static UMASK_LOCK: Mutex<()> = Mutex::new(());
 /// Maximum NDJSON line length accepted from a client (4 MiB).
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Default maximum serialized NDJSON response frame length emitted by the server (16 MiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Pause after a failed `accept()` (for example `EMFILE`: too many open files) before the next try, so the
 /// listener keeps running without a busy loop.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Maximum time waited on shutdown for in-flight RPC connections to finish before returning.
-const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Guarantees the connection semaphore always has at least 1 permit (formally verified by AnTT).
 ///
@@ -49,6 +53,7 @@ pub struct ServerConfig {
     pub allow_unauthenticated_network: bool,
     pub max_connections: usize,
     pub idle_timeout: Duration,
+    pub max_response_bytes: usize,
 }
 
 impl Default for ServerConfig {
@@ -58,6 +63,7 @@ impl Default for ServerConfig {
             allow_unauthenticated_network: false,
             max_connections: 256,
             idle_timeout: Duration::from_secs(60),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
 }
@@ -76,6 +82,7 @@ pub async fn serve_with_config(
     let max_conns = effective_max_connections(config.max_connections);
     let permits = Arc::new(Semaphore::new(max_conns));
     let idle_timeout = config.idle_timeout.max(Duration::from_secs(1));
+    let max_response_bytes = config.max_response_bytes;
 
     if let Some(addr) = config.listen.strip_prefix("tcp://") {
         validate_tcp_bind_policy(
@@ -90,12 +97,20 @@ pub async fn serve_with_config(
             permits,
             idle_timeout,
             config.allow_unauthenticated_network,
+            max_response_bytes,
         )
         .await
     } else if let Some(path) = config.listen.strip_prefix("unix://") {
         #[cfg(unix)]
         {
-            serve_unix(PathBuf::from(path), registry, permits, idle_timeout).await
+            serve_unix_with_limit(
+                PathBuf::from(path),
+                registry,
+                permits,
+                idle_timeout,
+                max_response_bytes,
+            )
+            .await
         }
         #[cfg(not(unix))]
         {
@@ -118,6 +133,7 @@ pub async fn serve_with_config(
             permits,
             idle_timeout,
             config.allow_unauthenticated_network,
+            max_response_bytes,
         )
         .await
     }
@@ -181,12 +197,12 @@ pub fn validate_tcp_bind_policy(
     Ok(())
 }
 
-/// Verifies the actual resolved bound `SocketAddr` is loopback when authentication is disabled,
+/// Verifies a resolved `SocketAddr` is loopback when authentication is disabled,
 /// preventing `/etc/hosts` or DNS resolution of `localhost` from exposing an unauthenticated listener.
 ///
 /// # Errors
 ///
-/// Returns [`io::ErrorKind::PermissionDenied`] when the resolved local address is non-loopback without auth.
+/// Returns [`io::ErrorKind::PermissionDenied`] when the resolved address is non-loopback without auth.
 pub fn validate_bound_tcp_addr(
     bound: SocketAddr,
     auth_enabled: bool,
@@ -204,6 +220,26 @@ pub fn validate_bound_tcp_addr(
     ))
 }
 
+/// Pre-resolves `addr` via `tokio::net::lookup_host` and validates EVERY candidate `SocketAddr`
+/// BEFORE `TcpListener::bind()` is invoked, eliminating any post-bind exposure window.
+async fn resolve_and_validate_tcp_addrs(
+    addr: &str,
+    auth_enabled: bool,
+    allow_unauthenticated_network: bool,
+) -> io::Result<Vec<SocketAddr>> {
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(addr).await?.collect();
+    if resolved.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("TCP bind address `{addr}` resolved to zero addresses"),
+        ));
+    }
+    for &sock in &resolved {
+        validate_bound_tcp_addr(sock, auth_enabled, allow_unauthenticated_network)?;
+    }
+    Ok(resolved)
+}
+
 /// Binds a TCP listener and serves NDJSON RPC connections until shutdown signal.
 ///
 /// # Errors
@@ -215,7 +251,15 @@ pub async fn serve_tcp(
     permits: Arc<Semaphore>,
     idle_timeout: Duration,
 ) -> io::Result<()> {
-    serve_tcp_with_policy(addr, registry, permits, idle_timeout, false).await
+    serve_tcp_with_policy(
+        addr,
+        registry,
+        permits,
+        idle_timeout,
+        false,
+        DEFAULT_MAX_RESPONSE_BYTES,
+    )
+    .await
 }
 
 async fn serve_tcp_with_policy(
@@ -224,9 +268,16 @@ async fn serve_tcp_with_policy(
     permits: Arc<Semaphore>,
     idle_timeout: Duration,
     allow_unauthenticated_network: bool,
+    max_response_bytes: usize,
 ) -> io::Result<()> {
     let max_permits = u32::try_from(permits.available_permits()).unwrap_or(u32::MAX);
-    let listener = TcpListener::bind(addr).await?;
+    let resolved = resolve_and_validate_tcp_addrs(
+        addr,
+        registry.is_auth_enabled(),
+        allow_unauthenticated_network,
+    )
+    .await?;
+    let listener = TcpListener::bind(&resolved[..]).await?;
     let bound = listener.local_addr()?;
     validate_bound_tcp_addr(
         bound,
@@ -265,7 +316,14 @@ async fn serve_tcp_with_policy(
                 let conn_shutdown = shutdown_rx.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = handle_connection(stream, registry, idle_timeout, conn_shutdown).await;
+                    let _ = handle_connection_with_limit(
+                        stream,
+                        registry,
+                        idle_timeout,
+                        conn_shutdown,
+                        max_response_bytes,
+                    )
+                    .await;
                 });
             }
         }
@@ -286,8 +344,8 @@ async fn drain_active_connections(permits: &Semaphore, max_permits: u32) {
 }
 
 #[cfg(unix)]
-fn bind_private_unix_socket(path: &PathBuf) -> io::Result<UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
+fn bind_private_unix_socket(path: &PathBuf) -> io::Result<(UnixListener, SocketFileGuard)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
     // Hold UMASK_LOCK while setting umask(0o177) around bind() so the Unix socket is created
     // atomically with 0600 permissions without racing other threads in the Tokio runtime.
@@ -302,8 +360,37 @@ fn bind_private_unix_socket(path: &PathBuf) -> io::Result<UnixListener> {
     drop(_guard);
 
     let listener = bind_result?;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    Ok(listener)
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("bound path is not a Unix domain socket: {}", path.display()),
+        ));
+    }
+    let guard = SocketFileGuard {
+        path: path.clone(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+    };
+
+    // Only call set_permissions if the kernel did not already create the socket as 0600, and verify
+    // the exact (st_dev, st_ino) + socket file type immediately before modifying permissions.
+    if (meta.mode() & 0o777) != 0o600 {
+        let verify = std::fs::symlink_metadata(path)?;
+        if !verify.file_type().is_socket() || verify.dev() != guard.dev || verify.ino() != guard.ino
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!(
+                    "Unix socket metadata changed before chmod: {}",
+                    path.display()
+                ),
+            ));
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    Ok((listener, guard))
 }
 
 /// Removes the sidecar's Unix socket file when the server stops, on every exit path (RAII guard),
@@ -317,6 +404,7 @@ struct SocketFileGuard {
 
 #[cfg(unix)]
 impl SocketFileGuard {
+    #[cfg(test)]
     fn new(path: PathBuf) -> io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(&path)?;
@@ -342,10 +430,11 @@ impl Drop for SocketFileGuard {
 }
 
 /// Makes `path` free for a new listener. A socket file that no process listens on (left by a crash or
-/// `SIGKILL`) is stale and is removed. A live listener, or a path that is not a socket, is refused.
+/// `SIGKILL`) is stale and is removed only after re-verifying its `(st_dev, st_ino)` has not changed
+/// during the liveness probe (mitigating concurrent-restart TOCTOU races).
 #[cfg(unix)]
 fn clear_stale_socket(path: &std::path::Path) -> io::Result<()> {
-    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -358,14 +447,40 @@ fn clear_stale_socket(path: &std::path::Path) -> io::Result<()> {
             format!("path exists and is not a socket: {}", path.display()),
         ));
     }
+    let orig_dev = metadata.dev();
+    let orig_ino = metadata.ino();
+
     match std::os::unix::net::UnixStream::connect(path) {
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             format!("another process listens on socket: {}", path.display()),
         )),
         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-            std::fs::remove_file(path)
+            // Re-verify the exact socket inode before unlinking so a concurrent restart's fresh socket is never deleted.
+            let latest = match std::fs::symlink_metadata(path) {
+                Ok(latest) => latest,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            if !latest.file_type().is_socket()
+                || latest.dev() != orig_dev
+                || latest.ino() != orig_ino
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "socket path changed concurrently during stale cleanup: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            }
         }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
 }
@@ -385,10 +500,27 @@ pub async fn serve_unix(
     permits: Arc<Semaphore>,
     idle_timeout: Duration,
 ) -> io::Result<()> {
+    serve_unix_with_limit(
+        path,
+        registry,
+        permits,
+        idle_timeout,
+        DEFAULT_MAX_RESPONSE_BYTES,
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn serve_unix_with_limit(
+    path: PathBuf,
+    registry: Arc<ModuleRegistry>,
+    permits: Arc<Semaphore>,
+    idle_timeout: Duration,
+    max_response_bytes: usize,
+) -> io::Result<()> {
     let max_permits = u32::try_from(permits.available_permits()).unwrap_or(u32::MAX);
     clear_stale_socket(&path)?;
-    let listener = bind_private_unix_socket(&path)?;
-    let _socket_file = SocketFileGuard::new(path.clone())?;
+    let (listener, _socket_file) = bind_private_unix_socket(&path)?;
 
     println!("READY unix://{}", path.display());
     io::stdout().flush()?;
@@ -418,7 +550,14 @@ pub async fn serve_unix(
                 let conn_shutdown = shutdown_rx.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = handle_connection(stream, registry, idle_timeout, conn_shutdown).await;
+                    let _ = handle_connection_with_limit(
+                        stream,
+                        registry,
+                        idle_timeout,
+                        conn_shutdown,
+                        max_response_bytes,
+                    )
+                    .await;
                 });
             }
         }
@@ -432,15 +571,22 @@ pub async fn serve_unix(
 
 async fn shutdown_signal() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            eprintln!("WARNING: failed to register SIGINT handler: {error}");
+            std::future::pending::<()>().await;
+        }
     };
 
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                eprintln!("WARNING: failed to register SIGTERM handler: {error}");
+                std::future::pending::<()>().await;
+            }
         }
     };
 

@@ -59,6 +59,14 @@ pub(crate) fn utf8_lossy_json_text_len(bytes: &[u8]) -> usize {
     len
 }
 
+/// Computes the raw byte length of all response header names and values before cloning/extraction.
+pub(crate) fn headers_raw_bytes(headers: &laravel::http::HeaderMap) -> usize {
+    headers
+        .iter()
+        .map(|(name, value)| name.as_str().len().saturating_add(value.as_bytes().len()))
+        .fold(0usize, usize::saturating_add)
+}
+
 /// Computes the budgeted byte footprint of ASCII-convertible response headers across both the in-memory
 /// `BTreeMap` / JSON value copy and the serialized JSON frame text.
 pub(crate) fn headers_budget_bytes(headers: &laravel::http::HeaderMap) -> usize {

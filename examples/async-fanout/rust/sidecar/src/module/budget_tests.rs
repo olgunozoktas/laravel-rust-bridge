@@ -93,3 +93,24 @@ fn the_budget_is_at_least_one_job_and_defaults_to_500000() {
     assert_eq!(AsyncFanoutModule::default().free_jobs(), 500_000);
     assert_eq!(DEFAULT_MAX_INFLIGHT_JOBS, 500_000);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v060_validates_delay_ms_before_acquiring_permits() {
+    let module = AsyncFanoutModule::new(10);
+    let holder = module.clone();
+    // Occupy all 10 permits so reserve() would return BUSY if reached.
+    let running = tokio::spawn(async move { run(&holder, 10, 300).await });
+    wait_for_free(&module, 0).await;
+
+    // Invalid delay_ms (0 or > MAX_DELAY_MS) must return INVALID_INPUT, NOT BUSY.
+    let err_zero = run(&module, 5, 0).await.expect_err("delay 0 rejected");
+    assert_eq!(err_zero.code, "INVALID_INPUT");
+
+    let err_large = run(&module, 5, MAX_DELAY_MS + 1)
+        .await
+        .expect_err("delay > MAX_DELAY_MS rejected");
+    assert_eq!(err_large.code, "INVALID_INPUT");
+
+    let _ = running.await;
+    assert_eq!(module.free_jobs(), 10);
+}

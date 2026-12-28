@@ -296,3 +296,98 @@ async fn unauthorized_frame_does_not_reset_consecutive_blank_lines() {
         "UNAUTHORIZED must not reset consecutive_blank_lines"
     );
 }
+
+#[tokio::test]
+async fn v060_aborts_incomplete_partial_line_immediately_on_watch_shutdown() {
+    let registry = Arc::new(ModuleRegistry::new(
+        AuthGuard::disabled(),
+        serde_json::json!({}),
+    ));
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(handle_connection(
+        server,
+        registry,
+        Duration::from_secs(60),
+        shutdown_rx,
+    ));
+
+    // Write an incomplete partial line without a trailing '\n' and keep socket open.
+    client
+        .write_all(b"{\"id\":\"partial\",\"mod")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let started = std::time::Instant::now();
+    shutdown_tx.send(true).unwrap();
+    let ended = tokio::time::timeout(Duration::from_millis(500), task).await;
+    assert!(
+        ended.is_ok(),
+        "partial line stalled shutdown for {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn v060_enforces_server_max_response_bytes_and_prebind_loopback_check() {
+    struct BigModule;
+    impl crate::module::SidecarModule for BigModule {
+        fn name(&self) -> &'static str {
+            "big"
+        }
+        fn actions(&self) -> &'static [&'static str] {
+            &["blob"]
+        }
+        fn handle<'a>(
+            &'a self,
+            _action: &'a str,
+            _payload: serde_json::Value,
+        ) -> crate::module::ModuleFuture<'a> {
+            Box::pin(async { Ok(serde_json::json!({"data": "x".repeat(4096)})) })
+        }
+    }
+
+    let registry = Arc::new(
+        ModuleRegistry::new(AuthGuard::disabled(), serde_json::json!({})).register(BigModule),
+    );
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(handle_connection_with_limit(
+        server,
+        registry,
+        Duration::from_secs(5),
+        shutdown_rx,
+        512,
+    ));
+
+    client
+        .write_all(b"{\"id\":\"b1\",\"module\":\"big\",\"action\":\"blob\"}\n")
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    task.await.unwrap().unwrap();
+
+    let decoded: serde_json::Value = serde_json::from_str(reply.trim()).expect("valid JSON");
+    assert_eq!(decoded["id"], "b1");
+    assert_eq!(decoded["ok"], false);
+    assert_eq!(decoded["error"]["code"], "RESPONSE_TOO_LARGE");
+
+    // Pre-bind resolution & loopback enforcement before TcpListener::bind().
+    assert!(
+        resolve_and_validate_tcp_addrs("127.0.0.1:0", false, false)
+            .await
+            .is_ok()
+    );
+    let denied = resolve_and_validate_tcp_addrs("0.0.0.0:0", false, false)
+        .await
+        .expect_err("0.0.0.0 without auth must fail before bind");
+    assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+
+    // effective_write_timeout_ms clamping
+    assert_eq!(effective_write_timeout_ms(60_000, 5_000), 5_000);
+    assert_eq!(effective_write_timeout_ms(2_000, 5_000), 2_000);
+}

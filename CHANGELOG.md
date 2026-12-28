@@ -4,6 +4,27 @@ All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-28
+
+### Security, Reliability & Performance (Red-Team Hardening & Formal Proofs)
+
+- **URL credential redaction bypass & RFC 3986 `sub-delims` scrubbing (`examples/laravel-http/rust/core`):** adds a fallback raw `://...@` authority stripper in `redact_url_credentials()` when `Url::parse` fails (e.g. `https://alice:secret@bad host/v1`), and prevents RFC 3986 `sub-delims` such as `)` or `'` inside `userinfo` (`https://alice:my)pw@api.example.com/`) from prematurely ending authority scanning in `scrub_error_credentials()`.
+- **Bounded 64 KiB monotonic writes & timeout classification (`SidecarTransport`):** writes frames in bounded 64 KiB slices (eliminating `O(N^2)` partial-write `substr()` copies) via AnTT-verified `effectiveWriteChunkSize`, tightens `stream_set_timeout()` to remaining `$deadlineNs` before partial writes and before the first `fgets()`, and inspects `stream_get_meta_data($stream)['timed_out']` on write failure to throw `SidecarTransportException::timeout()` directly (never misclassified as `protocolError` and never retried).
+- **Pipelined batch client rejection isolation (`SidecarTransport`, `PipelinedExchange`, `SidecarTransportException`, `CircuitBreakerTransport`):** adds `INVALID_REQUEST_ID` to `REQUEST_REJECTION_CODES` and introduces `SidecarTransportException::abortedInBatch()` (`transport_failure => false`) for downstream batch calls aborted after a caller-induced request rejection or 3× `UNAUTHORIZED` disconnect, ensuring `CircuitBreakerTransport::callMany()` never trips on a healthy sidecar.
+- **POSIX `fork()` PID guard on persistent PHP sockets (`SidecarTransport`):** tracks `$streamOwnerPid`; `connect()` drops any inherited parent FD via `disconnect()` and opens a fresh socket whenever the OS PID changes.
+- **Pipelined `fread() === false` busy-spin fix, `EINTR` retry, `maxBatchCalls` & streaming frame writes (`PipelinedExchange`, `SidecarTransport`, `SidecarEndpointConfig`):** breaks immediately with `'closed'` on `fread() === false` even when `feof()` stays false, retries `stream_select()` on `EINTR` within `$deadlineNs`, enforces configurable `maxBatchCalls` (default `256`), and streams writes directly from `$frames[$frameIdx]` (bounded 64 KiB coalescing, eliminating `implode()` peak memory doubling).
+- **Sidecar server, connection & auth hardening (`rust/sidecar`):**
+  - Logs a warning and awaits `std::future::pending()` if `SIGTERM`/`SIGINT` signal registration fails instead of exiting immediately on startup.
+  - Clamps response write timeouts via AnTT-verified `effective_write_timeout_ms` against remaining `pre_auth_deadline` and `drain_deadline`.
+  - Aborts incomplete partial lines immediately on watch shutdown (finishing only in-flight RPCs).
+  - Enforces server-side `max_response_bytes` (default `16 MiB`) via `BoundedFrameWriter` before allocating oversized JSON replies.
+  - Pre-resolves TCP bind addresses via `tokio::net::lookup_host` and validates loopback **before** invoking `TcpListener::bind()`.
+  - Verifies Unix socket file type and `(st_dev, st_ino)` before `set_permissions(0o600)` and hardens `clear_stale_socket()` against concurrent-restart TOCTOU races.
+  - Makes `constant_time_eq` branchless and volatile-zeroizes `AuthGuard::expected` on `Drop`.
+- **`VariantPool` cancel/drain, bounded channel, `try_reserve_exact`, dimension clamping & GD post-decode limits (`examples/image-variants`):** adds `Arc<AtomicBool>` cancel flag + RAII `PendingDrainGuard` (zero orphaned `Arc<DecodedPixels>` helper tasks on error), bounds the pool with `mpsc::sync_channel(HELPER_WORKERS * 2)` (`TrySendError::Full` inline fallback + `POOL_STATE` eviction on `Disconnected`), guards `scratch.resize()` with `try_reserve_exact()`, clamps `max_source_width`/`max_source_height <= MAX_DIMENSION` via AnTT-verified `clamp_dimension_limit` in Rust FFI and `ImageInputValidator` (`<= 0` rejected), and re-checks decoded `imagesx()`/`imagesy()` post-decode in `GdImageVariantGenerator`.
+- **Octane, DI, finite floats, RFC IPv4/IPv6 SSRF & `async-fanout` fairness:** binds `SidecarPipelineInterface::class`; flushes `$event->sandbox` and `$this->app` on Octane `RequestTerminated`, `TaskTerminated`, and `TickTerminated`; disconnects custom `SidecarTransportInterface` on `WorkerStopping`; keeps `SidecarManager::disconnectAll()` preserving circuit breaker state; rejects non-finite floats (`NAN`/`INF`/`-INF`); blocks RFC 6666/5180/4843/7343/2928/9637 IPv6 and RFC 7526 `192.88.99.0/24` IPv4 ranges; validates `HeaderName`/`HeaderValue` and blocks `Host` override when `allowed_hosts` is set; validates CR/LF/NUL on PHP `HttpBatchRequest`; enforces `remaining.is_zero()`, `saturating_add`, `max_response_headers_bytes`, and `clamp_batch_deadline_ms` batch deadlines; adds periodic `yield_now()`, RAII `AbortOnDrop` sampler guard, and pre-permit `delay_ms` validation in `async-fanout`.
+- **Formal verification (`docs/formal/SidecarPipeline.tla` & AnTT Polyglot):** 18 non-tautological TLA+/TLC safety invariants (`fixed.cfg`: 82,619 states generated / 15,620 distinct states, 0 errors; all 18 `buggy-*.cfg` counterexamples exit 12) and 24/24 AnTT Polyglot proofs across Rust and PHP.
+
 ## [0.5.0] - 2026-12-28
 
 ### Security, Reliability & Performance (Zero-Trust Red-Team Audit)
