@@ -37,10 +37,36 @@ final class SidecarManager
             throw new InvalidArgumentException('Named sidecar connection cannot be empty or "default".');
         }
 
+        if (isset($this->transports[$name])) {
+            $this->transports[$name]->disconnect();
+            unset($this->transports[$name]);
+        }
+
         $this->configs[$name] = $config;
-        unset($this->transports[$name]);
 
         return $this;
+    }
+
+    /**
+     * Disconnects every cached named sidecar transport (and optionally the default transport).
+     */
+    public function disconnectAll(bool $includeDefault = true): void
+    {
+        foreach ($this->transports as $transport) {
+            $transport->disconnect();
+        }
+
+        $this->transports = [];
+
+        if (! $includeDefault) {
+            return;
+        }
+
+        if ($this->app->resolved(SidecarTransport::class)) {
+            $this->app->make(SidecarTransport::class)->disconnect();
+        } elseif ($this->app->resolved(SidecarTransportInterface::class)) {
+            $this->app->make(SidecarTransportInterface::class)->disconnect();
+        }
     }
 
     /**

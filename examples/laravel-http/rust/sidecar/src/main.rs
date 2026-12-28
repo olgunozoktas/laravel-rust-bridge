@@ -83,11 +83,17 @@ fn parse_args(
                 let raw = args
                     .next()
                     .ok_or_else(|| "--allowed-hosts requires comma-separated hosts".to_owned())?;
-                config.allowed_hosts = raw
+                let parsed: Vec<String> = raw
                     .split(',')
                     .map(|h| h.trim().to_owned())
-                    .filter(|h| !h.is_empty())
+                    .filter(|h| bridge_laravel_http::is_valid_host_pattern(h))
                     .collect();
+                if parsed.is_empty() {
+                    return Err(
+                        "--allowed-hosts must contain at least one valid host pattern".to_owned(),
+                    );
+                }
+                config.allowed_hosts = parsed;
             }
             "--max-response-bytes" => {
                 let raw = args

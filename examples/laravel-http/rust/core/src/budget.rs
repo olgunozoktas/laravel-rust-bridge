@@ -24,6 +24,58 @@ pub(crate) fn json_text_len(text: &str) -> usize {
         .sum::<usize>()
 }
 
+/// Computes the exact byte length of `String::from_utf8_lossy(bytes)` without allocating a `String`.
+///
+/// Each maximal invalid UTF-8 subsequence (1–3 bytes) expands to U+FFFD (3 UTF-8 bytes), so
+/// binary payloads cannot trigger an unchecked 3x heap allocation spike before limits are verified.
+pub(crate) fn utf8_lossy_len(bytes: &[u8]) -> usize {
+    let mut len = 0usize;
+    for chunk in bytes.utf8_chunks() {
+        len = len.saturating_add(chunk.valid().len());
+        if !chunk.invalid().is_empty() {
+            len = len.saturating_add(char::REPLACEMENT_CHARACTER.len_utf8());
+        }
+    }
+    len
+}
+
+/// Computes the exact JSON-encoded string length (with surrounding quotes) of `String::from_utf8_lossy(bytes)`
+/// without allocating a `String`.
+pub(crate) fn utf8_lossy_json_text_len(bytes: &[u8]) -> usize {
+    let mut len = 2usize;
+    for chunk in bytes.utf8_chunks() {
+        for byte in chunk.valid().bytes() {
+            len = len.saturating_add(match byte {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+                0x00..=0x1f => 6,
+                _ => 1,
+            });
+        }
+        if !chunk.invalid().is_empty() {
+            // U+FFFD is 3 UTF-8 bytes and requires no JSON escaping.
+            len = len.saturating_add(char::REPLACEMENT_CHARACTER.len_utf8());
+        }
+    }
+    len
+}
+
+/// Computes the budgeted byte footprint of ASCII-convertible response headers across both the in-memory
+/// `BTreeMap` / JSON value copy and the serialized JSON frame text.
+pub(crate) fn headers_budget_bytes(headers: &laravel::http::HeaderMap) -> usize {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value.to_str().ok().map(|text| {
+                name.as_str()
+                    .len()
+                    .saturating_add(text.len())
+                    .saturating_add(json_text_len(name.as_str()))
+                    .saturating_add(json_text_len(text))
+            })
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
 /// A shared byte count with a fixed limit.
 #[derive(Debug)]
 pub(crate) struct ByteBudget {

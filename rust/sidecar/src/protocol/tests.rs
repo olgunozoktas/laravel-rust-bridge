@@ -144,3 +144,15 @@ fn a_request_without_payload_or_token_decodes_with_defaults() {
 
     assert!(serde_json::from_str::<RpcRequest>(r#"{"id":"a","module":"m"}"#).is_err());
 }
+
+#[test]
+fn rpc_request_debug_redacts_auth_token() {
+    let req = request("echo", "echo", Some("super-secret-token"), json!({"a": 1}));
+    let debug = format!("{req:?}");
+    assert!(!debug.contains("super-secret-token"), "{debug}");
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+
+    let no_token = request("echo", "echo", None, Value::Null);
+    let debug_none = format!("{no_token:?}");
+    assert!(!debug_none.contains("[REDACTED]"), "{debug_none}");
+}

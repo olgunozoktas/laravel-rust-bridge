@@ -18,6 +18,9 @@ final class PipelinedExchange
     /** Bytes read per `fread()` call. */
     private const READ_CHUNK_BYTES = 65_536;
 
+    /** Maximum slice written per non-blocking `fwrite()` call, avoiding O(N^2) copies on large batches. */
+    private const WRITE_CHUNK_BYTES = 65_536;
+
     /**
      * Floors the maximum response line length to at least 1 byte (formally verified by AnTT).
      *
@@ -48,7 +51,7 @@ final class PipelinedExchange
      * - `too_large`: a reply line passed `$maxLineBytes`.
      *
      * It keeps at most one line per frame: a byte after the last expected reply makes `clean` `false`, and is dropped.
-     * So the memory it uses stays under `count($frames) * ($maxLineBytes + 1)` plus one chunk.
+     * So the memory it uses stays under `count($frames) * $maxLineBytes` plus one chunk.
      *
      * `clean` is `false` when the socket holds data that no request asked for: the caller must close it.
      *
@@ -67,6 +70,7 @@ final class PipelinedExchange
         $writeBuf = implode('', $frames);
         $writeTotal = strlen($writeBuf);
         $writeOffset = 0;
+        $zeroWrites = 0;
 
         $lines = [];
         $buffer = '';
@@ -104,11 +108,15 @@ final class PipelinedExchange
                 }
 
                 if ($write !== []) {
-                    $written = @fwrite($stream, $writeOffset === 0 ? $writeBuf : substr($writeBuf, $writeOffset));
-                    if ($written === false) {
-                        // The peer closed its side: keep reading, because its last replies may still be in the socket.
+                    $chunk = ($writeOffset === 0 && $writeTotal <= self::WRITE_CHUNK_BYTES)
+                        ? $writeBuf
+                        : substr($writeBuf, $writeOffset, self::WRITE_CHUNK_BYTES);
+                    $written = @fwrite($stream, $chunk);
+                    if ($written === false || ($written === 0 && (feof($stream) || ++$zeroWrites >= 3))) {
+                        // The peer closed its side or the socket is unwriteable: stop writing and drain any remaining replies.
                         $canWrite = false;
-                    } else {
+                    } elseif ($written > 0) {
+                        $zeroWrites = 0;
                         $writeOffset += $written;
                     }
                 }
@@ -127,7 +135,7 @@ final class PipelinedExchange
                     $lineStart = 0;
 
                     while (($newline = strpos($buffer, "\n", $scanFrom)) !== false) {
-                        if ($newline - $lineStart > $limit) {
+                        if (($newline - $lineStart + 1) > $limit) {
                             $stop = 'too_large';
                             break 3;
                         }

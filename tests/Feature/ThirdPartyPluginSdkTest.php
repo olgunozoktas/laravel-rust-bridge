@@ -116,8 +116,9 @@ it('registers a third-party native module with container binding, fallback event
     $this->app->make($contract);
     Event::assertDispatchedTimes(NativeFallbackTriggered::class, 1);
 
-    // Dynamic closure mode reacts immediately when config changes to strict native mode.
+    // Dynamic closure mode reacts immediately when config changes to strict native mode and cache is flushed.
     config()->set('acme_markdown.backend', 'native');
+    RustBridge::flushResolvedModules();
     expect(fn () => $this->app->make($contract))
         ->toThrow(NativeExtensionException::class, 'acme_markdown_uninstalled');
 

@@ -25,7 +25,7 @@ use crate::budget::{ByteBudget, Reservation};
 pub use crate::dns::{SafeDnsResolver, SsrfBlockedDnsError};
 pub use crate::policy::{
     DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_MAX_RESPONSE_BODY_BYTES,
-    DEFAULT_MAX_TOTAL_RESPONSE_BYTES, OutboundHttpPolicy, is_blocked_ip,
+    DEFAULT_MAX_TOTAL_RESPONSE_BYTES, OutboundHttpPolicy, is_blocked_ip, is_valid_host_pattern,
 };
 
 /// Default maximum concurrency when callers omit `max_concurrency`.
@@ -350,9 +350,12 @@ async fn read_single(
             policy::MAX_ITEM_TIMEOUT_MS,
         ))
     });
-    let safe_requested_url = policy::redact_url_credentials(&item.url);
+    let raw_url = item.url;
+    let safe_requested_url = policy::redact_url_credentials(&raw_url);
 
-    if let Err(reason) = policy.validate_url_preflight(&item.url) {
+    if let Err(reason) = policy.validate_url_preflight(&raw_url) {
+        let scrubbed_reason =
+            policy::scrub_error_credentials(&reason, &raw_url, &safe_requested_url);
         return HttpBatchItemResponse {
             key: item.key,
             ok: false,
@@ -361,7 +364,7 @@ async fn read_single(
             headers: BTreeMap::new(),
             body: None,
             error_kind: Some("policy_blocked".to_owned()),
-            error_message: Some(reason),
+            error_message: Some(scrubbed_reason),
             duration_ms: started.elapsed().as_secs_f64() * 1000.0,
         };
     }
@@ -386,7 +389,7 @@ async fn read_single(
         };
     }
 
-    let mut pending = client::request(method, item.url);
+    let mut pending = client::request(method, raw_url.clone());
 
     for (name, value) in &item.headers {
         pending = pending.header(name, value);
@@ -406,22 +409,55 @@ async fn read_single(
         pending = pending.body(body.into_bytes(), content_type);
     }
 
-    if let Some(timeout_ms) = item.timeout_ms {
-        pending = pending.timeout(Duration::from_millis(timeout_ms.max(1)));
-    }
+    // Always pass the clamped deadline to the HTTP client AND wrap stream establishment in tokio::time::timeout.
+    pending = pending.timeout(deadline);
 
     // A streamed send: the body is read chunk by chunk and the read stops at the limit, so a large (or endless)
     // response never sits whole in memory.
-    match pending.stream().await {
+    let stream_outcome = match tokio::time::timeout(deadline, pending.stream()).await {
+        Ok(result) => result,
+        Err(_) => {
+            return HttpBatchItemResponse {
+                key: item.key,
+                ok: false,
+                status: None,
+                url: safe_requested_url,
+                headers: BTreeMap::new(),
+                body: None,
+                error_kind: Some("timeout".to_owned()),
+                error_message: Some(format!(
+                    "response headers not received within {} ms",
+                    deadline.as_millis()
+                )),
+                duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
+    };
+
+    match stream_outcome {
         Ok(response) => {
             let status = response.status().as_u16();
             let safe_response_url = policy::redact_url_credentials(response.url());
-            let mut headers = BTreeMap::new();
-            for (name, value) in response.headers() {
-                if let Ok(text) = value.to_str() {
-                    headers.insert(name.as_str().to_owned(), text.to_owned());
-                }
+
+            // Budget response header bytes BEFORE cloning/streaming body; extract BTreeMap only after body validation.
+            let header_budget = budget::headers_budget_bytes(response.headers());
+            if !reservation.grow(header_budget) {
+                return HttpBatchItemResponse {
+                    key: item.key,
+                    ok: false,
+                    status: Some(status),
+                    url: safe_response_url,
+                    headers: BTreeMap::new(),
+                    body: None,
+                    error_kind: Some("response_budget_exceeded".to_owned()),
+                    error_message: Some(format!(
+                        "running batches already hold the sidecar's limit of {} response bytes; response headers rejected",
+                        policy.max_total_response_bytes
+                    )),
+                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                };
             }
+            let raw_headers = response.headers().clone();
 
             let limit = policy.max_response_body_bytes;
             let mut body = Vec::new();
@@ -451,6 +487,11 @@ async fn read_single(
                 let chunk = match chunk {
                     Ok(chunk) => chunk,
                     Err(error) => {
+                        let scrubbed = policy::scrub_error_credentials(
+                            &error.to_string(),
+                            &raw_url,
+                            &safe_response_url,
+                        );
                         return HttpBatchItemResponse {
                             key: item.key,
                             ok: false,
@@ -459,7 +500,7 @@ async fn read_single(
                             headers: BTreeMap::new(),
                             body: None,
                             error_kind: Some(classify_error(&error).to_owned()),
-                            error_message: Some(error.to_string()),
+                            error_message: Some(scrubbed),
                             duration_ms: started.elapsed().as_secs_f64() * 1000.0,
                         };
                     }
@@ -498,14 +539,28 @@ async fn read_single(
                 body.extend_from_slice(&chunk);
             }
 
-            // Valid UTF-8 reuses the read buffer; only other bytes make a lossy copy.
+            // Compute exact UTF-8 / lossy byte length and JSON copy size BEFORE allocating a lossy String,
+            // preventing a 3x unchecked allocation spike on non-UTF-8 binary responses.
             let raw_len = body.len();
-            let body = String::from_utf8(body)
-                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+            let lossy_len = budget::utf8_lossy_len(&body);
+            if lossy_len > limit {
+                return HttpBatchItemResponse {
+                    key: item.key,
+                    ok: false,
+                    status: Some(status),
+                    url: safe_response_url,
+                    headers: BTreeMap::new(),
+                    body: None,
+                    error_kind: Some("response_too_large".to_owned()),
+                    error_message: Some(format!(
+                        "UTF-8 decoded response body ({lossy_len} bytes) exceeds configured limit ({limit} bytes)"
+                    )),
+                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
 
-            // The reply makes two more copies of the body: the JSON value and the JSON text of the frame. Count them
-            // now, before they exist, so every copy has bytes in the budget behind it.
-            let reply_copies = body.len() + budget::json_text_len(&body);
+            // Reserve expansion delta plus both reply copies (JSON Value + JSON frame text) BEFORE converting.
+            let reply_copies = lossy_len.saturating_add(budget::utf8_lossy_json_text_len(&body));
             if !reservation.grow(reply_copies.saturating_sub(raw_len)) {
                 return HttpBatchItemResponse {
                     key: item.key,
@@ -523,6 +578,18 @@ async fn read_single(
                 };
             }
 
+            // Valid UTF-8 reuses the read buffer; only invalid sequences make a bounded lossy copy.
+            let body = String::from_utf8(body)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+
+            // Extract response headers into owned strings only after body validation and budgeting succeed.
+            let mut headers = BTreeMap::new();
+            for (name, value) in &raw_headers {
+                if let Ok(text) = value.to_str() {
+                    headers.insert(name.as_str().to_owned(), text.to_owned());
+                }
+            }
+
             HttpBatchItemResponse {
                 key: item.key,
                 ok: true,
@@ -537,6 +604,8 @@ async fn read_single(
         }
         Err(error) => {
             let error_kind = classify_error(&error);
+            let scrubbed =
+                policy::scrub_error_credentials(&error.to_string(), &raw_url, &safe_requested_url);
 
             HttpBatchItemResponse {
                 key: item.key,
@@ -546,7 +615,7 @@ async fn read_single(
                 headers: BTreeMap::new(),
                 body: None,
                 error_kind: Some(error_kind.to_owned()),
-                error_message: Some(error.to_string()),
+                error_message: Some(scrubbed),
                 duration_ms: started.elapsed().as_secs_f64() * 1000.0,
             }
         }

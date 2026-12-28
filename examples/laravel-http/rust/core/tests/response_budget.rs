@@ -9,8 +9,10 @@ use tokio::net::TcpListener;
 
 const BODY: usize = 64 * 1024;
 const BIG_BODY: usize = 128 * 1024;
-/// The budget bytes of one kept `BODY` of `x`: the body, its JSON value copy and its JSON text (the body and 2 quotes).
-const KEPT: usize = 2 * BODY + 2;
+/// Budget bytes of `content-length: 65536` (14+5+16+7=42) and `connection: close` (10+5+12+7=34).
+const HEADERS_BUDGET: usize = 76;
+/// The budget bytes of one kept `BODY` of `x`: headers + body + JSON value copy + JSON text (the body and 2 quotes).
+const KEPT: usize = HEADERS_BUDGET + 2 * BODY + 2;
 
 /// Answers a request for a path that starts with `/big` with `BIG_BODY` bytes of `x`, and every other request with
 /// `BODY` bytes.
@@ -182,4 +184,70 @@ fn the_default_budget_is_256_mib() {
         bridge_laravel_http::DEFAULT_MAX_TOTAL_RESPONSE_BYTES,
         256 * 1024 * 1024
     );
+}
+
+#[tokio::test]
+async fn non_utf8_lossy_expansion_is_rejected_against_max_response_body_bytes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            // 4000 bytes of 0xFF expand 3x to 12000 bytes under UTF-8 lossy conversion.
+            let raw = vec![0xffu8; 4000];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                raw.len()
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&raw).await;
+        }
+    });
+
+    let policy = OutboundHttpPolicy {
+        max_response_body_bytes: 8000,
+        ..OutboundHttpPolicy::default()
+    };
+    let bridge = LaravelHttpBridge::with_policy(5_000, 1_000, "test", policy);
+    let out = bridge
+        .send_batch(gets(&format!("http://{addr}/"), 1), None)
+        .await
+        .expect("batch");
+    assert!(!out.responses[0].ok);
+    assert_eq!(
+        out.responses[0].error_kind.as_deref(),
+        Some("response_too_large")
+    );
+    assert_eq!(bridge.response_bytes_in_use(), 0);
+}
+
+#[tokio::test]
+async fn oversized_response_headers_are_budgeted_and_rejected() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let big_val = "h".repeat(4096);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nX-Big: {big_val}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+        }
+    });
+
+    // Budget smaller than the 4 KiB header's budgeted footprint (~8.2 KiB).
+    let bridge = bridge(2048);
+    let out = bridge
+        .send_batch(gets(&format!("http://{addr}/"), 1), None)
+        .await
+        .expect("batch");
+    assert!(!out.responses[0].ok);
+    assert_eq!(
+        out.responses[0].error_kind.as_deref(),
+        Some("response_budget_exceeded")
+    );
+    assert_eq!(bridge.response_bytes_in_use(), 0);
 }

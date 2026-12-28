@@ -239,6 +239,7 @@ async fn serve_tcp_with_policy(
 
     // One signal listener for the whole accept loop: a new listener on each loop pass costs a registration on every
     // accept, and a signal that arrives between two passes is lost.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
@@ -261,14 +262,16 @@ async fn serve_tcp_with_policy(
                     continue;
                 };
                 let registry = Arc::clone(&registry);
+                let conn_shutdown = shutdown_rx.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = handle_connection(stream, registry, idle_timeout).await;
+                    let _ = handle_connection(stream, registry, idle_timeout, conn_shutdown).await;
                 });
             }
         }
     }
 
+    let _ = shutdown_tx.send(true);
     drop(listener);
     drain_active_connections(&permits, max_permits).await;
 
@@ -303,14 +306,38 @@ fn bind_private_unix_socket(path: &PathBuf) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-/// Removes the sidecar's Unix socket file when the server stops, on every exit path (RAII guard).
+/// Removes the sidecar's Unix socket file when the server stops, on every exit path (RAII guard),
+/// only if the path still points to the same `(st_dev, st_ino)` bound by this process.
 #[cfg(unix)]
-struct SocketFileGuard(PathBuf);
+struct SocketFileGuard {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl SocketFileGuard {
+    fn new(path: PathBuf) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(&path)?;
+        Ok(Self {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+}
 
 #[cfg(unix)]
 impl Drop for SocketFileGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && meta.dev() == self.dev
+            && meta.ino() == self.ino
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -361,11 +388,12 @@ pub async fn serve_unix(
     let max_permits = u32::try_from(permits.available_permits()).unwrap_or(u32::MAX);
     clear_stale_socket(&path)?;
     let listener = bind_private_unix_socket(&path)?;
-    let _socket_file = SocketFileGuard(path.clone());
+    let _socket_file = SocketFileGuard::new(path.clone())?;
 
     println!("READY unix://{}", path.display());
     io::stdout().flush()?;
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
@@ -387,14 +415,16 @@ pub async fn serve_unix(
                     continue;
                 };
                 let registry = Arc::clone(&registry);
+                let conn_shutdown = shutdown_rx.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = handle_connection(stream, registry, idle_timeout).await;
+                    let _ = handle_connection(stream, registry, idle_timeout, conn_shutdown).await;
                 });
             }
         }
     }
 
+    let _ = shutdown_tx.send(true);
     drop(listener);
     drain_active_connections(&permits, max_permits).await;
     Ok(())

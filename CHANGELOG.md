@@ -4,6 +4,22 @@ All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-28
+
+### Security, Reliability & Performance (Zero-Trust Red-Team Audit)
+
+- **Fork-safe, panic-isolated `VariantPool` (`examples/image-variants/rust/core`):** pre-validates all target widths, heights, and pixel limits before task dispatch; wraps worker execution in `std::panic::catch_unwind`; keys the pool on `std::process::id()` so POSIX `fork()` (PHP-FPM / Horizon) initializes fresh child workers cleanly, with inline sequential fallback if thread spawn fails.
+- **Persistent socket timeout reset (`SidecarTransport`):** resets `stream_set_timeout()` to full `readTimeoutSeconds` at the start of `exchange()` and restores in `finally` whenever multi-chunk deadline clamping shortened it.
+- **Bounded pipelined writes, EOF busy-spin guard & exact frame limit (`PipelinedExchange`):** writes in 64 KiB slices (eliminating `O(N^2)` large-batch copies), breaks write loops on `false` or peer EOF / 3 zero-byte writes, and fixes the `maxResponseBytes` off-by-one check (`($newline - $lineStart + 1) > $limit`).
+- **CircuitBreaker local-validation isolation & monotonic clock (`CircuitBreakerTransport`, `SidecarTransportException`):** distinguishes local pre-send validation errors (`isLocalRequestError()`) from remote RPC errors (`provesSidecarReachable()`) so local `invalidRequest()` never closes a half-open circuit; switches default clock to monotonic `hrtime(true) / 1e9`.
+- **Upscaling memory-bomb & tall-variant parity (`examples/image-variants` Rust + PHP GD):** enforces `target_width * target_height <= max_source_pixels` and `MAX_DIMENSION` (`16,383`) height bounds in both Rust and PHP GD before allocating buffers/canvases.
+- **Secret redaction & credential scrubbing (`rust/sidecar`, `examples/laravel-http`):** manual `fmt::Debug` on `RpcRequest` redacting `auth_token` as `[REDACTED]`; scrubs `user:pass@` credentials from `HttpBatchItemResponse.error_message`.
+- **HTTP deadline, lossy UTF-8 & header budgeting + fail-closed `--allowed-hosts` (`examples/laravel-http`):** applies clamped `deadline` to `pending.timeout(deadline)` and `tokio::time::timeout(deadline, pending.stream())`; computes UTF-8 lossy length and JSON copy size zero-copy via `utf8_chunks()` before allocating `String::from_utf8_lossy`; budgets response header bytes and extracts headers after body validation; exits `2` when `--allowed-hosts` parses to zero valid host patterns.
+- **Graceful watch-signal shutdown & inode-verified Unix socket guard (`rust/sidecar`):** broadcasts `tokio::sync::watch` shutdown to wake idle persistent sockets immediately while in-flight RPCs finish; verifies `(st_dev, st_ino)` in `SocketFileGuard::drop` before unlinking.
+- **Laravel Octane lifecycle & transport cleanup (`SidecarManager`, `BridgeManager`, `RustBridgeServiceProvider`):** disconnects overwritten transports in `SidecarManager::register()`; adds `disconnectAll()`, `flushResolvedModules()`, `disconnectSidecars()`, and string-named Octane `RequestTerminated` / `WorkerStopping` listeners.
+- **Auth/blank-line hardening, 4 MiB client frame cap & FFI/job pre-checks:** stops resetting `consecutive_blank_lines` on `UNAUTHORIZED` and enforces a `5s` pre-auth deadline; enforces 4 MiB request frame cap client-side in `SidecarTransport::encodeFrame()`; checks `widths.len() <= limits.max_variants` before `Vec::with_capacity` in `ext-php-rs`; re-validates relative paths (rejecting leading `/`) and checks `$storage->size()` against `maxInputBytes` before `$storage->get()` in `GenerateScreenshotVariantsJob`.
+- **Non-tautological TLA+ / TLC verification (`docs/formal/SidecarPipeline.tla`):** 12 real state-machine safety invariants verified with TLC (`fixed.cfg`: 7,879 states / 1,633 distinct, 0 errors; all 12 `buggy-*.cfg` counterexamples exit 12) plus 16/16 AnTT Polyglot proofs.
+
 ## [Unreleased]
 
 ### Fixed

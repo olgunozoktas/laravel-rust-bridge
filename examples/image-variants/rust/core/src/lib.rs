@@ -229,7 +229,7 @@ pub fn generate_webp_variants_with_limits(
     validate_args(input_bytes, widths, quality, effort, limits)?;
     let source = Arc::new(decode_once(input_bytes, limits)?);
     let (source_width, source_height) = source.dimensions();
-    let variants = pool::render_all_parallel(source, widths, quality, effort)?;
+    let variants = pool::render_all_parallel(source, widths, quality, effort, limits)?;
 
     Ok(VariantBatch {
         source_width,
@@ -262,7 +262,7 @@ pub fn profile_webp_variants(
     let mut timings = Vec::with_capacity(widths.len());
 
     for &target_width in widths {
-        let (variant, timing) = render_variant(&source, target_width, quality, effort)?;
+        let (variant, timing) = render_variant(&source, target_width, quality, effort, limits)?;
         variants.push(variant);
         timings.push(timing);
     }
@@ -396,23 +396,55 @@ impl Drop for ScratchGuard<'_> {
     }
 }
 
-pub(crate) fn render_variant(
-    source: &DecodedPixels,
+pub(crate) fn validate_target_variant(
+    source_width: u32,
+    source_height: u32,
     target_width: u32,
-    quality: u8,
-    effort: u8,
-) -> Result<(WebpVariant, VariantStageTiming), ImageVariantError> {
-    let (source_width, source_height) = source.dimensions();
-    let target_height = proportional_height(source_width, source_height, target_width);
+    limits: ImageLimits,
+) -> Result<u32, ImageVariantError> {
+    if source_width == 0 || source_height == 0 {
+        return Err(ImageVariantError::Decode(
+            "decoded image has zero width or height".to_owned(),
+        ));
+    }
+
+    if target_width == 0 || target_width > MAX_DIMENSION {
+        return Err(ImageVariantError::InvalidWidths(format!(
+            "width {target_width} must be between 1 and {MAX_DIMENSION}"
+        )));
+    }
+
     // `proportional_height` clamps to MAX_DIMENSION; refuse a variant whose true height is larger instead of
     // allocating and encoding a distorted image.
-    if u64::from(source_height) * u64::from(target_width)
-        > u64::from(MAX_DIMENSION) * u64::from(source_width)
+    if u64::from(source_height).saturating_mul(u64::from(target_width))
+        > u64::from(MAX_DIMENSION).saturating_mul(u64::from(source_width))
     {
         return Err(ImageVariantError::LimitExceeded(format!(
             "variant {target_width}px wide would be taller than {MAX_DIMENSION}px"
         )));
     }
+
+    let target_height = proportional_height(source_width, source_height, target_width);
+    let target_pixels = u64::from(target_width).saturating_mul(u64::from(target_height));
+    if target_pixels > limits.max_source_pixels {
+        return Err(ImageVariantError::LimitExceeded(format!(
+            "variant {target_width}x{target_height} has {target_pixels} pixels, exceeding pixel limit {}",
+            limits.max_source_pixels
+        )));
+    }
+
+    Ok(target_height)
+}
+
+pub(crate) fn render_variant(
+    source: &DecodedPixels,
+    target_width: u32,
+    quality: u8,
+    effort: u8,
+    limits: ImageLimits,
+) -> Result<(WebpVariant, VariantStageTiming), ImageVariantError> {
+    let (source_width, source_height) = source.dimensions();
+    let target_height = validate_target_variant(source_width, source_height, target_width, limits)?;
 
     let (resize_ms, encode_ms, encoded) =
         if target_width == source_width && target_height == source_height {
@@ -729,8 +761,14 @@ mod tests {
     #[test]
     fn hardening_variant_taller_than_the_limit_is_refused_before_allocation() {
         let before = scratch_capacity();
-        let error = render_variant(&rgb_source(100, 16_000), 1536, 80, 0)
-            .expect_err("the variant would be 245760 px tall");
+        let error = render_variant(
+            &rgb_source(100, 16_000),
+            1536,
+            80,
+            0,
+            ImageLimits::default(),
+        )
+        .expect_err("the variant would be 245760 px tall");
         assert!(
             matches!(error, ImageVariantError::LimitExceeded(_)),
             "{error}"
@@ -743,10 +781,33 @@ mod tests {
     }
 
     #[test]
+    fn hardening_upscaling_pixel_bomb_is_refused_before_allocation() {
+        // 100x100 -> 16383x16383 would be 268.4 MP (~805 MB RGB / > 1 GB RGBA + encoder), well over 40 MP.
+        let before = scratch_capacity();
+        let error = render_variant(
+            &rgb_source(100, 100),
+            MAX_DIMENSION,
+            80,
+            0,
+            ImageLimits::default(),
+        )
+        .expect_err("upscaling beyond max_source_pixels must be refused");
+        assert!(
+            matches!(error, ImageVariantError::LimitExceeded(ref msg) if msg.contains("pixel limit")),
+            "{error}"
+        );
+        assert_eq!(
+            scratch_capacity(),
+            before,
+            "no scratch buffer for an upscaling bomb"
+        );
+    }
+
+    #[test]
     fn hardening_scratch_buffer_shrinks_after_an_encode_error() {
         // 2400x2400 RGB needs 17.3 MB of scratch, over the 16 MiB kept; effort 7 makes libwebp refuse the config
         // after the resize.
-        let error = render_variant(&rgb_source(3000, 3000), 2400, 80, 7)
+        let error = render_variant(&rgb_source(3000, 3000), 2400, 80, 7, ImageLimits::default())
             .expect_err("libwebp refuses effort 7");
         assert!(matches!(error, ImageVariantError::Encode { .. }), "{error}");
         assert!(

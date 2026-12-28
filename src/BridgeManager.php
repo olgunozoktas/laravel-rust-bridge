@@ -152,6 +152,22 @@ final class BridgeManager
     }
 
     /**
+     * Clears memoized module instances (e.g. between Laravel Octane requests).
+     */
+    public function flushResolvedModules(): void
+    {
+        $this->resolvedModules = [];
+    }
+
+    /**
+     * Disconnects all cached persistent sidecar sockets (e.g. on Octane WorkerStopping).
+     */
+    public function disconnectSidecars(bool $includeDefault = true): void
+    {
+        $this->sidecars->disconnectAll($includeDefault);
+    }
+
+    /**
      * Resolves the default sidecar transport or any named sidecar transport.
      */
     public function sidecar(string $name = 'default'): SidecarTransportInterface

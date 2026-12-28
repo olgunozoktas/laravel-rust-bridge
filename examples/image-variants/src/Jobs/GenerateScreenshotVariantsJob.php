@@ -9,6 +9,7 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Olgun\RustBridge\Examples\ImageVariants\Contracts\ImageVariantGenerator;
 use Olgun\RustBridge\Examples\ImageVariants\Exceptions\InvalidImageInputException;
+use Olgun\RustBridge\Examples\ImageVariants\Support\ImageInputValidator;
 
 /**
  * Existing-style Laravel Horizon job that generates three WebP variants (768, 960, 1536)
@@ -57,14 +58,39 @@ class GenerateScreenshotVariantsJob implements ShouldQueue
         return $tags;
     }
 
-    public function handle(ImageVariantGenerator $variants, FilesystemFactory $filesystems): void
-    {
+    public function handle(
+        ImageVariantGenerator $variants,
+        FilesystemFactory $filesystems,
+        ?ImageInputValidator $validator = null,
+    ): void {
+        // Re-validate paths on execution to defend against tampered deserialized queue payloads.
+        self::assertSafeRelativePath($this->sourcePath, 'sourcePath');
+        self::assertSafeRelativePath($this->outputDirectory, 'outputDirectory', allowEmpty: true);
+
+        $maxInputBytes = ($validator ?? new ImageInputValidator)->maxInputBytes;
         $storage = $filesystems->disk($this->disk);
 
         if (! $storage->exists($this->sourcePath)) {
             throw new InvalidImageInputException(
                 sprintf('Screenshot "%s" was not found on disk "%s".', $this->sourcePath, $this->disk),
             );
+        }
+
+        $size = $storage->size($this->sourcePath);
+        if ($size <= 0) {
+            throw new InvalidImageInputException(
+                sprintf('Screenshot "%s" on disk "%s" is empty.', $this->sourcePath, $this->disk),
+            );
+        }
+
+        if ($size > $maxInputBytes) {
+            throw new InvalidImageInputException(sprintf(
+                'Screenshot "%s" on disk "%s" (%d bytes) exceeds maximum allowed limit (%d bytes).',
+                $this->sourcePath,
+                $this->disk,
+                $size,
+                $maxInputBytes,
+            ));
         }
 
         $bytes = $storage->get($this->sourcePath);
@@ -96,6 +122,10 @@ class GenerateScreenshotVariantsJob implements ShouldQueue
     {
         if (! $allowEmpty && trim($path) === '') {
             throw new InvalidImageInputException(sprintf('%s cannot be empty.', $field));
+        }
+
+        if (str_starts_with($path, '/')) {
+            throw new InvalidImageInputException(sprintf('%s must be a relative path without a leading "/".', $field));
         }
 
         if (str_contains($path, "\0") || str_contains($path, '\\')) {

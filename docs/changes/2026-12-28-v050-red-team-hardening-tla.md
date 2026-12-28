@@ -1,0 +1,40 @@
+# 2026-12-28 — v0.5.0: Zero-Trust Red-Team Audit Hardening & Non-Tautological TLA+ Verification
+
+- **C1 — Fork-Safe, Panic-Isolated `VariantPool` (`examples/image-variants/rust/core/src/pool.rs`, `lib.rs`):**
+  - Pre-validates every requested target width, scaled height (`<= MAX_DIMENSION`), and target pixel area (`<= limits.max_source_pixels`) before submitting tasks to helper worker threads.
+  - Wraps worker task execution in `std::panic::catch_unwind` so a worker panic converts cleanly to `ImageVariantError::Encode` without killing pool threads or hanging callers.
+  - Keys `VariantPool` on `std::process::id()` inside a `Mutex<Option<(u32, Arc<VariantPool>)>>` so POSIX `fork()` (PHP-FPM / Laravel Horizon) transparently initializes a fresh worker pool per child process, falling back cleanly to inline sequential execution if thread spawn fails.
+- **H1 — Persistent Socket Timeout Reset & Restore (`src/Sidecar/SidecarTransport.php`):**
+  - Resets `stream_set_timeout()` to full `$this->readTimeoutSeconds` at the start of every `exchange()` and restores it in `finally` whenever multi-chunk deadline shrinking modified the socket timeout, preventing persistent sockets from inheriting stale millisecond timeouts across calls.
+- **H2 — Clamped Deadline on HTTP Stream Headers (`examples/laravel-http/rust/core/src/lib.rs`):**
+  - Passes the clamped `deadline` unconditionally to `pending.timeout(deadline)` and wraps `pending.stream().await` in `tokio::time::timeout(deadline, ...)`, eliminating unclamped `item.timeout_ms` header pinning.
+- **H3 & L1 — Bounded Pipelined Write Slices, EOF Busy-Spin Guard & Exact Frame Limit (`src/Sidecar/PipelinedExchange.php`):**
+  - Slices non-blocking writes into bounded 64 KiB chunks (`WRITE_CHUNK_BYTES = 65_536`), eliminating `O(N^2)` buffer copies on large batches.
+  - Clears `$canWrite = false` on `$written === false || ($written === 0 && (feof($stream) || ++$zeroWrites >= 3))` to prevent 100% CPU busy-spin on peer disconnect (`EPIPE`/`ECONNRESET`).
+  - Fixes `maxResponseBytes` off-by-one check to `($newline - $lineStart + 1) > $limit` (inclusive of trailing `\n`).
+- **H4 & M3 — Half-Open CircuitBreaker Local Validation Isolation & Monotonic Clock (`src/Support/CircuitBreakerTransport.php`, `src/Exceptions/SidecarTransportException.php`):**
+  - Distinguishes local pre-send validation errors (`isLocalRequestError()`) from remote RPC errors (`provesSidecarReachable()`), ensuring local `invalidRequest()` failures during a half-open probe never call `$this->reset()` and never close the circuit breaker.
+  - Switches `CircuitBreakerTransport::now()` default clock from wall-clock `microtime(true)` to monotonic `hrtime(true) / 1e9`, immune to NTP clock jumps.
+- **H5 — Upscaling Memory-Bomb & Tall-Variant Parity (`examples/image-variants/rust/core/src/lib.rs`, `examples/image-variants/src/Support/ImageInputValidator.php`, `examples/image-variants/src/Php/GdImageVariantGenerator.php`):**
+  - Enforces `target_width * target_height <= max_source_pixels` in both Rust `render_variant()` / `validate_target_variant()` and PHP `GdImageVariantGenerator` (blocking `100x100 -> 16383x16383` upscaling memory bombs before allocation) and rejects tall variants exceeding `MAX_DIMENSION` (`16,383`) in PHP GD for full Rust parity.
+- **H6 — Secret Redaction in `RpcRequest` Debug & HTTP Error Messages (`rust/sidecar/src/protocol.rs`, `examples/laravel-http/rust/core/src/policy.rs`, `lib.rs`):**
+  - Implements manual `fmt::Debug` on `RpcRequest` redacting `auth_token` as `[REDACTED]`.
+  - Scrubs embedded `user:pass@` URL credentials from `HttpBatchItemResponse.error_message` on all error paths.
+- **H7 & H8 — Pre-Allocation UTF-8 Lossy & Header Budgeting + Fail-Closed `--allowed-hosts` (`examples/laravel-http/rust/core/src/budget.rs`, `lib.rs`, `examples/laravel-http/rust/sidecar/src/main.rs`):**
+  - Computes exact UTF-8 lossy byte length and JSON escaped length zero-copy via `utf8_chunks()` and verifies both `max_response_body_bytes` and `ByteBudget` before allocating `String::from_utf8_lossy` (eliminating 3x unchecked allocation spikes).
+  - Budgets response header bytes before body streaming and extracts header `BTreeMap` only after body validation succeeds.
+  - Fails closed (exit code `2`) when `--allowed-hosts` is passed on the CLI but parses to zero valid host patterns.
+- **H9 — Watch-Signal Graceful Shutdown & Inode-Verified Unix Socket Guard (`rust/sidecar/src/server.rs`, `rust/sidecar/src/server/connection.rs`):**
+  - Broadcasts a `tokio::sync::watch` shutdown signal into `handle_connection` so idle persistent sockets exit immediately on `SIGINT`/`SIGTERM` (no 5s stall) while in-flight RPCs complete cleanly.
+  - Records Unix `(st_dev, st_ino)` in `SocketFileGuard` and only unlinks in `Drop` if `symlink_metadata` matches the bound socket's device and inode.
+- **H10 — Transport Cleanup & Laravel Octane Lifecycle Hooks (`src/Sidecar/SidecarManager.php`, `src/BridgeManager.php`, `src/RustBridgeServiceProvider.php`, `src/Facades/RustBridge.php`):**
+  - Calls `$this->transports[$name]->disconnect()` when `SidecarManager::register()` overwrites an existing transport; adds `SidecarManager::disconnectAll()`, `BridgeManager::flushResolvedModules()`, `BridgeManager::disconnectSidecars()`, and string-named Octane `RequestTerminated` / `WorkerStopping` listeners in `RustBridgeServiceProvider`.
+- **M1, M2, M5 — Auth/Blank-Line Hardening, Client Frame Cap & FFI/Job Pre-Checks:**
+  - Stops resetting `consecutive_blank_lines` on `UNAUTHORIZED` (only resets on authenticated requests) and enforces a fixed `5s` pre-auth deadline in `connection.rs`.
+  - Enforces 4 MiB client-side request frame cap (`SidecarTransport::MAX_REQUEST_FRAME_BYTES`) in `SidecarTransport::encodeFrame()`, throwing `invalidRequest()`.
+  - Checks `widths.len() <= limits.max_variants` before `Vec::with_capacity` in `examples/image-variants/rust/ext/src/lib.rs`.
+  - Re-validates safe relative paths (rejecting leading `/`) and checks `$storage->size()` against `maxInputBytes` before `$storage->get()` in `GenerateScreenshotVariantsJob::handle()`.
+- **L2 — Non-Tautological TLA+ / TLC Formal Verification (`docs/formal/SidecarPipeline.tla`):**
+  - Upgraded `SidecarPipeline.tla` to a genuine state-machine model over concrete protocol state variables with 12 non-tautological safety invariants (including `NoStaleSocketTimeoutInherited`, `NoLocalValidationClosingCircuit`, `NoBusySpinOnPeerDisconnect`, and `GracefulDrainWithoutIdleStall`).
+  - Exhaustively verified `fixed.cfg` (7,879 states generated, 1,633 distinct states, depth 6, 0 errors) and all 12 `buggy-*.cfg` counterexamples (all exit 12 with expected invariant violations).
+  - Verified 16/16 AnTT Polyglot formal contracts (0 refused, 0 skipped), 129/129 Rust release tests, and 198/198 Pest PHP tests (1,537 assertions, 6 skipped without native `.so`).
