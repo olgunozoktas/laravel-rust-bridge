@@ -357,7 +357,10 @@ fn host_matches_allowlist(host: &str, patterns: &[String]) -> bool {
             return false;
         }
         if let Some(suffix) = p.strip_prefix("*.") {
-            !suffix.is_empty() && lower_host.ends_with(&format!(".{suffix}"))
+            !suffix.is_empty()
+                && lower_host.strip_suffix(suffix).is_some_and(|prefix| {
+                    prefix.len() >= 2 && prefix.ends_with('.') && !prefix.starts_with('.')
+                })
         } else {
             lower_host == p
         }
@@ -908,5 +911,25 @@ mod tests {
         assert!(!scrubbed_ws.contains("alice"), "{scrubbed_ws}");
         assert!(!scrubbed_ws.contains("pa ss"), "{scrubbed_ws}");
         assert!(scrubbed_ws.contains("https://badhost/v1"), "{scrubbed_ws}");
+    }
+
+    #[test]
+    fn v0110_wildcard_host_allowlist_edge_cases() {
+        let patterns = vec!["*.example.com".to_owned(), "exact.org.".to_owned()];
+
+        assert!(host_matches_allowlist("api.example.com", &patterns));
+        assert!(host_matches_allowlist("a.example.com", &patterns));
+        assert!(host_matches_allowlist("deep.sub.example.com.", &patterns));
+        assert!(host_matches_allowlist("API.EXAMPLE.COM", &patterns));
+        assert!(host_matches_allowlist("exact.org", &patterns));
+        assert!(host_matches_allowlist("exact.org.", &patterns));
+
+        // Reject apex, suffix-confusion, and degenerate leading-dot hosts.
+        assert!(!host_matches_allowlist("example.com", &patterns));
+        assert!(!host_matches_allowlist("badexample.com", &patterns));
+        assert!(!host_matches_allowlist(".example.com", &patterns));
+        assert!(!host_matches_allowlist("..example.com", &patterns));
+        assert!(!host_matches_allowlist("", &patterns));
+        assert!(!host_matches_allowlist(".", &patterns));
     }
 }

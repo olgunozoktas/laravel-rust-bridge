@@ -14,6 +14,7 @@ final readonly class HttpBatchRequest
      */
     public function __construct(
         public string $key,
+        #[\SensitiveParameter]
         public string $url,
         public string $method = 'GET',
         #[\SensitiveParameter]
@@ -54,6 +55,7 @@ final readonly class HttpBatchRequest
      */
     public static function get(
         string $key,
+        #[\SensitiveParameter]
         string $url,
         #[\SensitiveParameter]
         array $headers = [],
@@ -76,6 +78,7 @@ final readonly class HttpBatchRequest
      */
     public static function postJson(
         string $key,
+        #[\SensitiveParameter]
         string $url,
         array $payload,
         #[\SensitiveParameter]
@@ -144,7 +147,7 @@ final readonly class HttpBatchRequest
         return $payload;
     }
 
-    private static function isSensitiveHeaderName(string $name): bool
+    public static function isSensitiveHeaderName(string $name): bool
     {
         $lower = strtolower($name);
 
@@ -154,7 +157,7 @@ final readonly class HttpBatchRequest
             || str_contains($lower, 'key');
     }
 
-    private static function redactUrlCredentials(string $url): string
+    public static function redactUrlCredentials(string $url): string
     {
         $result = $url;
         $cursor = 0;
@@ -170,12 +173,26 @@ final readonly class HttpBatchRequest
             $atRel = strrpos($authority, '@');
 
             if ($atRel === false) {
-                // Handle malformed URLs containing whitespace or ?/# inside userinfo (e.g. `https://alice:pa ss@bad host/v1`).
-                $parsed = @parse_url(substr($result, $sepPos > 0 ? 0 : $sepPos, $segmentEnd));
                 $rawAt = strrpos($segment, '@');
-                if ($rawAt !== false && ($parsed === false || ! isset($parsed['host']))) {
-                    $beforeAt = substr($segment, 0, $rawAt);
-                    if (str_contains($beforeAt, ':')) {
+                if ($rawAt !== false) {
+                    // Locate the inner scheme immediately preceding `$sepPos` so `@parse_url()` inspects
+                    // only this inner URL slice (never an outer chained URL).
+                    $schemeStart = $sepPos;
+                    while ($schemeStart > $cursor) {
+                        $ch = $result[$schemeStart - 1];
+                        if (ctype_alnum($ch) || $ch === '+' || $ch === '-' || $ch === '.') {
+                            $schemeStart--;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    $innerUrl = substr($result, $schemeStart, $segmentEnd - $schemeStart);
+                    $parsed = @parse_url($innerUrl);
+                    if ($parsed === false
+                        || ! isset($parsed['host'])
+                        || isset($parsed['user'])
+                        || isset($parsed['pass'])) {
                         $atRel = $rawAt;
                     }
                 }

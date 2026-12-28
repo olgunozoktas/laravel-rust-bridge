@@ -93,11 +93,40 @@ class GenerateScreenshotVariantsJob implements ShouldQueue
             ));
         }
 
-        $bytes = $storage->get($this->sourcePath);
+        $bytes = null;
+        if (method_exists($storage, 'readStream')) {
+            $stream = $storage->readStream($this->sourcePath);
+            if (is_resource($stream)) {
+                try {
+                    $read = stream_get_contents($stream, $maxInputBytes + 1);
+                    $bytes = is_string($read) ? $read : null;
+                } finally {
+                    if (is_resource($stream)) {
+                        @fclose($stream);
+                    }
+                }
+            }
+        }
+
+        if ($bytes === null) {
+            // Fallback only if a test fake or custom adapter does not provide a stream resource.
+            $fallback = $storage->get($this->sourcePath);
+            $bytes = is_string($fallback) ? $fallback : null;
+        }
+
         if (! is_string($bytes) || $bytes === '') {
             throw new InvalidImageInputException(
                 sprintf('Screenshot "%s" on disk "%s" is empty.', $this->sourcePath, $this->disk),
             );
+        }
+
+        if (strlen($bytes) > $maxInputBytes) {
+            throw new InvalidImageInputException(sprintf(
+                'Screenshot "%s" on disk "%s" exceeds maximum allowed limit (%d bytes).',
+                $this->sourcePath,
+                $this->disk,
+                $maxInputBytes,
+            ));
         }
 
         $batch = $variants->generateWebpVariants(

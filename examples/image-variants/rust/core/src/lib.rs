@@ -466,19 +466,20 @@ pub(crate) fn validate_target_variants(
     Ok(total_output_pixels)
 }
 
-/// Resets `THREAD_RESIZER`'s internal scratch buffers when a single call needed more than
-/// [`MAX_RETAINED_SCRATCH_BYTES`] (RAII guard), preventing oversized buffers from lingering on worker threads.
-struct ResizerResetGuard {
-    should_reset: bool,
-}
+/// Resets `THREAD_RESIZER`'s internal scratch buffers whenever their retained size exceeds
+/// [`MAX_RETAINED_SCRATCH_BYTES`] on scope exit (RAII guard), preventing oversized intermediate
+/// buffers (e.g. from large-source downscales to small target widths) from lingering on worker threads.
+struct ResizerResetGuard;
 
 impl Drop for ResizerResetGuard {
     fn drop(&mut self) {
-        if self.should_reset {
-            THREAD_RESIZER.with(|cell| {
-                cell.borrow_mut().reset_internal_buffers();
-            });
-        }
+        THREAD_RESIZER.with(|cell| {
+            if let Ok(mut resizer) = cell.try_borrow_mut()
+                && resizer.size_of_internal_buffers() > MAX_RETAINED_SCRATCH_BYTES
+            {
+                resizer.reset_internal_buffers();
+            }
+        });
     }
 }
 
@@ -545,9 +546,7 @@ pub(crate) fn render_variant_with_mt(
             THREAD_SCRATCH.with(|scratch_cell| {
                 // Both guards shrink/reset buffers on every exit, also after a resize or encode error.
                 let mut guard = ScratchGuard(scratch_cell.borrow_mut());
-                let _resizer_guard = ResizerResetGuard {
-                    should_reset: needed_bytes > MAX_RETAINED_SCRATCH_BYTES,
-                };
+                let _resizer_guard = ResizerResetGuard;
                 let scratch = &mut *guard.0;
                 if scratch.len() < needed_bytes {
                     let additional = needed_bytes.saturating_sub(scratch.len());
@@ -981,5 +980,74 @@ mod tests {
             generate_webp_variants_with_limits(&png, &[160], 80, 4, tight_limits),
             Err(ImageVariantError::LimitExceeded(_))
         ));
+    }
+
+    fn rgba_source(width: u32, height: u32) -> DecodedPixels {
+        DecodedPixels::Rgba {
+            width,
+            height,
+            data: vec![128; width as usize * height as usize * 4],
+        }
+    }
+
+    fn resizer_buffer_bytes() -> usize {
+        THREAD_RESIZER.with(|cell| cell.borrow().size_of_internal_buffers())
+    }
+
+    #[test]
+    fn v0110_large_source_downscale_resets_thread_resizer_internal_buffers() {
+        let resize_options =
+            ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom));
+
+        // 1. Large RGBA source (3000x3000 = 36 MB premultiplied-alpha buffer) downscaled to tiny 64x64
+        //    (target needed_bytes = 16 KiB << 16 MiB). Confirm non-tautologically that fast_image_resize
+        //    itself retains > MAX_RETAINED_SCRATCH_BYTES without reset, then confirm render_variant resets it.
+        let large_rgba = rgba_source(3000, 3000);
+        {
+            let mut probe = Resizer::new();
+            let src = ImageRef::new(3000, 3000, large_rgba.raw(), PixelType::U8x4).expect("src");
+            let mut dst = Image::new(64, 64, PixelType::U8x4);
+            probe
+                .resize(&src, &mut dst, Some(&resize_options))
+                .expect("probe rgba resize");
+            assert!(
+                probe.size_of_internal_buffers() > MAX_RETAINED_SCRATCH_BYTES,
+                "expected RGBA downscale to allocate > 16 MiB internal resizer buffers, got {}",
+                probe.size_of_internal_buffers()
+            );
+        }
+
+        render_variant(&large_rgba, 64, 80, 0, ImageLimits::default())
+            .expect("RGBA downscale should succeed");
+        assert_eq!(
+            resizer_buffer_bytes(),
+            0,
+            "THREAD_RESIZER must reset oversized RGBA internal buffers on exit"
+        );
+
+        // 2. Large RGB source (4000x6000) downscaled to 1200x1800 (target needed_bytes = 6.48 MB << 16 MiB,
+        //    but intermediate horizontal-pass buffer 1200x6000x3 > 16 MiB).
+        let large_rgb = rgb_source(4000, 6000);
+        {
+            let mut probe = Resizer::new();
+            let src = ImageRef::new(4000, 6000, large_rgb.raw(), PixelType::U8x3).expect("src");
+            let mut dst = Image::new(1200, 1800, PixelType::U8x3);
+            probe
+                .resize(&src, &mut dst, Some(&resize_options))
+                .expect("probe rgb resize");
+            assert!(
+                probe.size_of_internal_buffers() > MAX_RETAINED_SCRATCH_BYTES,
+                "expected RGB downscale to allocate > 16 MiB internal resizer buffers, got {}",
+                probe.size_of_internal_buffers()
+            );
+        }
+
+        render_variant(&large_rgb, 1200, 80, 0, ImageLimits::default())
+            .expect("RGB downscale should succeed");
+        assert_eq!(
+            resizer_buffer_bytes(),
+            0,
+            "THREAD_RESIZER must reset oversized RGB internal buffers on exit"
+        );
     }
 }

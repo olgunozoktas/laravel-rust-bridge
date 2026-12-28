@@ -55,6 +55,32 @@ final readonly class HttpBatchResponse
     }
 
     /**
+     * Redacts URL credentials and sensitive response header values in dumps, logs, and error trackers.
+     *
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        $redactedHeaders = [];
+        foreach ($this->headers as $name => $value) {
+            $nameStr = (string) $name;
+            $redactedHeaders[$nameStr] = HttpBatchRequest::isSensitiveHeaderName($nameStr) ? '[REDACTED]' : $value;
+        }
+
+        return [
+            'key' => $this->key,
+            'ok' => $this->ok,
+            'status' => $this->status,
+            'url' => HttpBatchRequest::redactUrlCredentials($this->url),
+            'headers' => $redactedHeaders,
+            'body' => $this->body,
+            'errorKind' => $this->errorKind,
+            'errorMessage' => $this->errorMessage,
+            'durationMs' => $this->durationMs,
+        ];
+    }
+
+    /**
      * @throws JsonException
      */
     public function json(): mixed

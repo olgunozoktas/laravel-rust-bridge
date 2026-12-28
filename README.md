@@ -438,7 +438,7 @@ php -d extension=./target/release/liblaravel_rust_image_variants.so vendor/bin/p
 php -d extension=./target/release/liblaravel_rust_image_variants.dylib vendor/bin/pest # macOS
 ```
 
-Security invariants, Octane multi-tenant sandbox isolation, NDJSON framing, and Unix socket lifecycle are formally verified with TLA+ / TLC (`docs/formal/*.tla`: **45 domain safety invariants**, **44/44** buggy counterexamples, **0 errors** across all 4 fixed specs) and **62** AnTT Polyglot proofs (see [`docs/architecture-and-security.md`](docs/architecture-and-security.md)).
+Security invariants, Octane multi-tenant sandbox isolation & single-tenant root reuse, NDJSON framing, and Unix socket lifecycle are formally verified with TLA+ / TLC (`docs/formal/*.tla`: **47 domain safety invariants**, **46/46** buggy counterexamples, **0 errors** across all 4 fixed specs) and **62** AnTT Polyglot proofs (see [`docs/architecture-and-security.md`](docs/architecture-and-security.md)).
 
 ---
 

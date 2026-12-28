@@ -115,21 +115,24 @@ fn is_sensitive_header_name(name: &str) -> bool {
         || lower.contains("key")
 }
 
+fn redact_headers_for_debug(headers: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let display_value = if is_sensitive_header_name(name) {
+                "[REDACTED]"
+            } else {
+                value.as_str()
+            };
+            (name.as_str(), display_value)
+        })
+        .collect()
+}
+
 impl fmt::Debug for HttpBatchItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let safe_url = policy::redact_url_credentials(&self.url);
-        let redacted_headers: BTreeMap<&str, &str> = self
-            .headers
-            .iter()
-            .map(|(name, value)| {
-                let display_value = if is_sensitive_header_name(name) {
-                    "[REDACTED]"
-                } else {
-                    value.as_str()
-                };
-                (name.as_str(), display_value)
-            })
-            .collect();
+        let redacted_headers = redact_headers_for_debug(&self.headers);
 
         f.debug_struct("HttpBatchItem")
             .field("key", &self.key)
@@ -148,7 +151,11 @@ fn default_method() -> String {
 }
 
 /// Typed outcome for one request in the batch.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+///
+/// Implements a manual [`fmt::Debug`] that redacts URL userinfo credentials and sensitive response
+/// header values (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`,
+/// `*token*`, `*secret*`, `*key*`) as `"[REDACTED]"`.
+#[derive(Clone, Deserialize, Serialize)]
 pub struct HttpBatchItemResponse {
     pub key: String,
     pub ok: bool,
@@ -159,6 +166,25 @@ pub struct HttpBatchItemResponse {
     pub error_kind: Option<String>,
     pub error_message: Option<String>,
     pub duration_ms: f64,
+}
+
+impl fmt::Debug for HttpBatchItemResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_url = policy::redact_url_credentials(&self.url);
+        let redacted_headers = redact_headers_for_debug(&self.headers);
+
+        f.debug_struct("HttpBatchItemResponse")
+            .field("key", &self.key)
+            .field("ok", &self.ok)
+            .field("status", &self.status)
+            .field("url", &safe_url)
+            .field("headers", &redacted_headers)
+            .field("body", &self.body)
+            .field("error_kind", &self.error_kind)
+            .field("error_message", &self.error_message)
+            .field("duration_ms", &self.duration_ms)
+            .finish()
+    }
 }
 
 /// Aggregated result returned to PHP after all concurrent requests finish.
@@ -1291,5 +1317,63 @@ mod tests {
             MAX_ALLOWED_CONCURRENCY
         );
         assert_eq!(clamp_concurrency(usize::MAX), MAX_ALLOWED_CONCURRENCY);
+    }
+
+    #[test]
+    fn v0110_http_batch_item_response_debug_redacts_url_credentials_and_sensitive_headers() {
+        let response = HttpBatchItemResponse {
+            key: "session".to_owned(),
+            ok: true,
+            status: Some(200),
+            url: "https://alice:RESP_URL_SECRET_PW@api.example.com/v1/session".to_owned(),
+            headers: BTreeMap::from([
+                ("content-type".to_owned(), "application/json".to_owned()),
+                (
+                    "set-cookie".to_owned(),
+                    "sid=super_secret_cookie_999; HttpOnly".to_owned(),
+                ),
+                (
+                    "authorization".to_owned(),
+                    "Bearer resp_bearer_123".to_owned(),
+                ),
+                (
+                    "proxy-authorization".to_owned(),
+                    "Basic resp_proxy_456".to_owned(),
+                ),
+                ("cookie".to_owned(), "echoed_cookie=secret_789".to_owned()),
+                ("x-api-key".to_owned(), "resp_api_key_abc".to_owned()),
+                ("x-refresh-token".to_owned(), "refresh_tok_def".to_owned()),
+                ("x-webhook-secret".to_owned(), "whsec_resp_ghi".to_owned()),
+                ("x-idempotency-key".to_owned(), "idem_key_jkl".to_owned()),
+                ("x-request-id".to_owned(), "resp-visible-77".to_owned()),
+            ]),
+            body: Some("{\"ok\":true}".to_owned()),
+            error_kind: None,
+            error_message: None,
+            duration_ms: 12.5,
+        };
+
+        let rendered = format!("{response:?}");
+        for secret in [
+            "RESP_URL_SECRET_PW",
+            "super_secret_cookie_999",
+            "resp_bearer_123",
+            "resp_proxy_456",
+            "secret_789",
+            "resp_api_key_abc",
+            "refresh_tok_def",
+            "whsec_resp_ghi",
+            "idem_key_jkl",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "HttpBatchItemResponse Debug leaked secret `{secret}`: {rendered}"
+            );
+        }
+
+        assert!(rendered.contains("https://api.example.com/v1/session"));
+        assert!(rendered.contains("application/json"));
+        assert!(rendered.contains("resp-visible-77"));
+        assert!(rendered.contains("[REDACTED]"));
     }
 }

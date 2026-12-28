@@ -93,6 +93,31 @@ final readonly class SidecarEndpointConfig implements JsonSerializable
     }
 
     /**
+     * Compares all endpoint, auth, timeout, limit, and circuit-breaker settings using constant-time
+     * comparison (`hash_equals`) when both auth tokens are present.
+     */
+    public function equals(self $other): bool
+    {
+        $tokensEqual = match (true) {
+            $this->authToken === null && $other->authToken === null => true,
+            $this->authToken !== null && $other->authToken !== null => hash_equals($this->authToken, $other->authToken),
+            default => false,
+        };
+
+        return $tokensEqual
+            && $this->endpoint === $other->endpoint
+            && $this->connectTimeoutSeconds === $other->connectTimeoutSeconds
+            && $this->readTimeoutSeconds === $other->readTimeoutSeconds
+            && $this->persistent === $other->persistent
+            && $this->circuitBreakerEnabled === $other->circuitBreakerEnabled
+            && $this->circuitBreakerFailureThreshold === $other->circuitBreakerFailureThreshold
+            && $this->circuitBreakerCooldownSeconds === $other->circuitBreakerCooldownSeconds
+            && $this->maxResponseBytes === $other->maxResponseBytes
+            && $this->maxBatchCalls === $other->maxBatchCalls
+            && $this->maxBatchResponseBytes === $other->maxBatchResponseBytes;
+    }
+
+    /**
      * Redacts the shared auth token during JSON serialization.
      *
      * @return array<string, mixed>

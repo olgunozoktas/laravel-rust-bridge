@@ -139,9 +139,12 @@ final class SidecarManager
     /**
      * Resolves a persistent (and optionally circuit-broken) transport for "default" or any named sidecar.
      *
-     * When `$app` is a separate Octane sandbox container (`$app !== $this->app`), both `"default"` and named
-     * sidecars are resolved strictly against `$app` and cached exclusively in `$this->sandboxTransports[$app]`
-     * without reading or mutating root `$this->configs`, `$this->transports`, or root default singletons.
+     * When `$app` is a separate Octane sandbox container (`$app !== $this->app`), `$name` is first
+     * resolved against `$app` (preserving fail-closed rejection if removed from sandbox config).
+     * When the resolved sandbox config matches root's config (`SidecarEndpointConfig::equals()`),
+     * the call delegates to root so single-tenant Octane workers reuse persistent sockets and shared
+     * `CircuitBreakerTransport` state across requests. Any tenant override stays strictly isolated in
+     * `$this->sandboxTransports[$app]` and is disconnected on `RequestTerminated`.
      */
     public function connection(string $name = 'default', ?Application $app = null): SidecarTransportInterface
     {
@@ -174,8 +177,13 @@ final class SidecarManager
                 return $sandboxMap[$name];
             }
 
-            $config = $this->resolveConfig($name, $container);
-            $wrapped = $this->buildTransport($config);
+            $sandboxConfig = $this->resolveConfig($name, $container);
+            $rootConfig = $this->tryResolveRootConfig($name);
+            if ($rootConfig !== null && $sandboxConfig->equals($rootConfig)) {
+                return $this->connection($name, $this->app);
+            }
+
+            $wrapped = $this->buildTransport($sandboxConfig);
             $sandboxMap[$name] = $wrapped;
             $this->sandboxTransports[$container] = $sandboxMap;
 
@@ -305,6 +313,38 @@ final class SidecarManager
             $name,
             $name,
         ));
+    }
+
+    /**
+     * Resolves root's configured endpoint for `$name` without mutating root `$this->configs` or throwing.
+     */
+    private function tryResolveRootConfig(string $name): ?SidecarEndpointConfig
+    {
+        try {
+            if ($name === 'default') {
+                /** @var ConfigRepository $config */
+                $config = $this->app->make('config');
+
+                return SidecarEndpointConfig::fromArray((array) $config->get('rust_bridge.sidecar', []));
+            }
+
+            if (isset($this->registeredConfigs[$name])) {
+                return $this->registeredConfigs[$name];
+            }
+
+            if (isset($this->configs[$name])) {
+                return $this->configs[$name];
+            }
+
+            /** @var ConfigRepository $config */
+            $config = $this->app->make('config');
+            $configured = $config->get('rust_bridge.sidecars', []);
+            $raw = is_array($configured) ? ($configured[$name] ?? null) : null;
+
+            return is_array($raw) ? SidecarEndpointConfig::fromArray($raw) : null;
+        } catch (InvalidArgumentException) {
+            return null;
+        }
     }
 
     /**
