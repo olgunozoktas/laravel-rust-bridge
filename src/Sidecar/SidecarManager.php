@@ -7,6 +7,7 @@ namespace Olgun\RustBridge\Sidecar;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Foundation\Application;
 use InvalidArgumentException;
+use Olgun\RustBridge\Contracts\SidecarPipelineInterface;
 use Olgun\RustBridge\Contracts\SidecarTransportInterface;
 use Olgun\RustBridge\Data\SidecarEndpointConfig;
 use Olgun\RustBridge\Support\CircuitBreakerTransport;
@@ -48,8 +49,8 @@ final class SidecarManager
     }
 
     /**
-     * Disconnects every cached named sidecar socket (and optionally the default transport) while
-     * preserving circuit breaker state across reconnects.
+     * Disconnects every cached named sidecar socket (and optionally resolved shared default transports)
+     * while preserving circuit breaker state across reconnects and never instantiating non-shared bindings.
      */
     public function disconnectAll(bool $includeDefault = true): void
     {
@@ -61,16 +62,24 @@ final class SidecarManager
             return;
         }
 
-        $defaultConcrete = null;
-        if ($this->app->resolved(SidecarTransport::class)) {
-            $defaultConcrete = $this->app->make(SidecarTransport::class);
-            $defaultConcrete->disconnect();
-        }
+        $disconnected = [];
+        foreach ([
+            SidecarTransport::class,
+            CircuitBreakerTransport::class,
+            SidecarTransportInterface::class,
+            SidecarPipelineInterface::class,
+        ] as $abstract) {
+            if (! $this->app->resolved($abstract)) {
+                continue;
+            }
+            if (! method_exists($this->app, 'isShared') || ! $this->app->isShared($abstract)) {
+                continue;
+            }
 
-        if ($this->app->resolved(SidecarTransportInterface::class)) {
-            $defaultInterface = $this->app->make(SidecarTransportInterface::class);
-            if ($defaultInterface !== $defaultConcrete) {
-                $defaultInterface->disconnect();
+            $instance = $this->app->make($abstract);
+            if ($instance instanceof SidecarTransportInterface && ! in_array($instance, $disconnected, true)) {
+                $instance->disconnect();
+                $disconnected[] = $instance;
             }
         }
     }
@@ -97,6 +106,7 @@ final class SidecarManager
             authToken: $config->authToken,
             maxResponseBytes: $config->maxResponseBytes,
             maxBatchCalls: $config->maxBatchCalls,
+            maxBatchResponseBytes: $config->maxBatchResponseBytes,
         );
 
         $wrapped = $config->circuitBreakerEnabled
@@ -151,7 +161,8 @@ final class SidecarManager
 
         /** @var ConfigRepository $config */
         $config = $this->app->make('config');
-        $raw = $config->get('rust_bridge.sidecars.'.$name);
+        $configured = $config->get('rust_bridge.sidecars', []);
+        $raw = is_array($configured) ? ($configured[$name] ?? null) : null;
 
         if (is_array($raw)) {
             return $this->configs[$name] = SidecarEndpointConfig::fromArray($raw);

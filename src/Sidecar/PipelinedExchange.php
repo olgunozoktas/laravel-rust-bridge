@@ -16,6 +16,15 @@ use Olgun\RustBridge\Exceptions\SidecarTransportException;
  */
 final class PipelinedExchange
 {
+    /** Maximum allowed timeout in seconds (24 hours), preventing 64-bit nanosecond int overflow. */
+    public const MAX_TIMEOUT_SECONDS = 86_400.0;
+
+    /** Maximum allowed timeout in milliseconds (24 hours). */
+    public const MAX_TIMEOUT_MS = 86_400_000;
+
+    /** Default aggregate byte cap across all response lines of one pipelined batch (64 MiB). */
+    public const DEFAULT_MAX_BATCH_RESPONSE_BYTES = 64 * 1024 * 1024;
+
     /** Bytes read per `fread()` call. */
     private const READ_CHUNK_BYTES = 65_536;
 
@@ -45,30 +54,92 @@ final class PipelinedExchange
     }
 
     /**
+     * Converts a bounded timeout in milliseconds (1..=86_400_000) to nanoseconds without 64-bit integer overflow (formally verified by AnTT).
+     *
+     * @antt requires: timeoutMs >= 1 && timeoutMs <= 86400000
+     * @antt ensures: result >= 1000000 && result <= 86400000000000
+     */
+    public static function timeoutBudgetNs(int $timeoutMs): int
+    {
+        return $timeoutMs * 1_000_000;
+    }
+
+    /**
+     * Validates that a timeout/cooldown in seconds is finite, strictly positive, and <= 86_400.0 seconds.
+     */
+    public static function validateTimeoutSeconds(float $seconds, string $label): void
+    {
+        if (! is_finite($seconds)) {
+            throw new InvalidArgumentException(sprintf('%s must be a finite float.', $label));
+        }
+
+        if ($seconds <= 0.0 || $seconds > self::MAX_TIMEOUT_SECONDS) {
+            throw new InvalidArgumentException(sprintf(
+                '%s must be greater than 0 and at most %.1f seconds.',
+                $label,
+                self::MAX_TIMEOUT_SECONDS,
+            ));
+        }
+    }
+
+    /**
+     * Converts a validated timeout in seconds to a strictly positive nanosecond budget.
+     */
+    public static function computeTimeoutBudgetNs(float $timeoutSeconds): int
+    {
+        $timeoutMs = max(1, min(self::MAX_TIMEOUT_MS, (int) round($timeoutSeconds * 1_000)));
+
+        return self::timeoutBudgetNs($timeoutMs);
+    }
+
+    /**
+     * Detects whether a captured `stream_select()` warning indicates `EINTR` (errno 4), across both
+     * English and localized libc error strings.
+     */
+    public static function isInterruptedSystemCall(?string $warningMessage): bool
+    {
+        if ($warningMessage === null || $warningMessage === '') {
+            return false;
+        }
+
+        return stripos($warningMessage, 'Interrupted system call') !== false
+            || str_contains($warningMessage, '[4]')
+            || (bool) preg_match('/\bEINTR\b/i', $warningMessage);
+    }
+
+    /**
      * Returns the complete reply lines (each with its "\n") in arrival order, and why the exchange stopped early:
      *
-     * - `timeout`: no byte was written or read for `$timeoutSeconds`.
+     * - `timeout`: total monotonic wall-clock budget `$timeoutSeconds` elapsed.
      * - `closed`: the sidecar closed the connection (or the socket failed) before all replies arrived.
-     * - `too_large`: a reply line passed `$maxLineBytes`.
+     * - `too_large`: a single reply line passed `$maxLineBytes`.
+     * - `batch_too_large`: aggregate response bytes across the batch passed `$maxBatchResponseBytes`.
      *
      * It keeps at most one line per frame: a byte after the last expected reply makes `clean` `false`, and is dropped.
-     * So the memory it uses stays under `count($frames) * $maxLineBytes` plus one chunk.
+     * So the memory it uses stays under `min(count($frames) * $maxLineBytes, $maxBatchResponseBytes)` plus one chunk.
      *
      * `clean` is `false` when the socket holds data that no request asked for: the caller must close it.
      *
      * @param  resource  $stream  a connected, blocking stream; it is blocking again when this method returns.
      * @param  list<string>  $frames  request frames, each ending in "\n".
-     * @return array{lines: list<string>, stop: 'timeout'|'closed'|'too_large'|null, clean: bool}
+     * @return array{lines: list<string>, stop: 'timeout'|'closed'|'too_large'|'batch_too_large'|null, clean: bool}
      */
-    public static function run($stream, array $frames, int $maxLineBytes, float $timeoutSeconds): array
-    {
-        if (! is_finite($timeoutSeconds)) {
-            throw new InvalidArgumentException('PipelinedExchange timeoutSeconds must be a finite float.');
+    public static function run(
+        $stream,
+        array $frames,
+        int $maxLineBytes,
+        float $timeoutSeconds,
+        int $maxBatchResponseBytes = self::DEFAULT_MAX_BATCH_RESPONSE_BYTES,
+    ): array {
+        self::validateTimeoutSeconds($timeoutSeconds, 'PipelinedExchange timeoutSeconds');
+
+        if ($maxBatchResponseBytes < 1) {
+            throw new InvalidArgumentException('PipelinedExchange maxBatchResponseBytes must be >= 1.');
         }
 
         $frameCount = count($frames);
         $limit = self::effectiveLineLimit(max(0, $maxLineBytes));
-        $totalBudgetNs = max(1_000_000, (int) round(max(0.001, $timeoutSeconds) * 1_000_000_000));
+        $totalBudgetNs = self::computeTimeoutBudgetNs($timeoutSeconds);
         $deadlineNs = hrtime(true) + $totalBudgetNs;
 
         // Stream directly from $frames[$frameIdx] (coalescing only up to 64 KiB per write)
@@ -78,6 +149,7 @@ final class PipelinedExchange
         $zeroWrites = 0;
 
         $lines = [];
+        $totalResponseBytes = 0;
         $buffer = '';
         $canWrite = true;
         $stop = null;
@@ -102,12 +174,21 @@ final class PipelinedExchange
                 $write = $canWrite && $frameIdx < $frameCount ? [$stream] : [];
                 $except = null;
 
-                error_clear_last();
-                $ready = @stream_select($read, $write, $except, $seconds, $microseconds);
+                $selectWarning = null;
+                set_error_handler(static function (int $severity, string $message) use (&$selectWarning): bool {
+                    $selectWarning = $message;
+
+                    return true;
+                });
+                try {
+                    $ready = stream_select($read, $write, $except, $seconds, $microseconds);
+                } finally {
+                    restore_error_handler();
+                }
+
                 if ($ready === false) {
-                    $lastError = error_get_last();
-                    if (is_array($lastError) && stripos($lastError['message'], 'Interrupted system call') !== false) {
-                        // Retry EINTR cleanly under the shared monotonic $deadlineNs.
+                    if (self::isInterruptedSystemCall($selectWarning)) {
+                        // Retry EINTR cleanly under the shared monotonic $deadlineNs without clobbering error_get_last().
                         continue;
                     }
                     $stop = 'closed';
@@ -159,10 +240,16 @@ final class PipelinedExchange
                 }
 
                 // Read until the socket has no more bytes: one stream_select() call per burst of replies, not per chunk.
+                // Check $deadlineNs inside the loop so a continuously readable peer cannot extend past timeoutSeconds.
                 // Break immediately on fread() === false (I/O error) so we never busy-spin when feof() stays false.
                 $receivedBytes = false;
                 $readError = false;
                 while (true) {
+                    if (hrtime(true) >= $deadlineNs) {
+                        $stop = 'timeout';
+                        break 2;
+                    }
+
                     $chunk = @fread($stream, self::READ_CHUNK_BYTES);
                     if ($chunk === false) {
                         $readError = true;
@@ -178,11 +265,18 @@ final class PipelinedExchange
                     $lineStart = 0;
 
                     while (($newline = strpos($buffer, "\n", $scanFrom)) !== false) {
-                        if (($newline - $lineStart + 1) > $limit) {
+                        $lineLen = $newline - $lineStart + 1;
+                        if ($lineLen > $limit) {
                             $stop = 'too_large';
                             break 3;
                         }
-                        $lines[] = substr($buffer, $lineStart, $newline - $lineStart + 1);
+                        if (($totalResponseBytes + $lineLen) > $maxBatchResponseBytes) {
+                            $stop = 'batch_too_large';
+                            break 3;
+                        }
+
+                        $lines[] = substr($buffer, $lineStart, $lineLen);
+                        $totalResponseBytes += $lineLen;
                         $lineStart = $newline + 1;
                         $scanFrom = $lineStart;
 
@@ -199,6 +293,10 @@ final class PipelinedExchange
                     }
                     if (strlen($buffer) > $limit) {
                         $stop = 'too_large';
+                        break 2;
+                    }
+                    if (($totalResponseBytes + strlen($buffer)) > $maxBatchResponseBytes) {
+                        $stop = 'batch_too_large';
                         break 2;
                     }
                 }
@@ -222,7 +320,7 @@ final class PipelinedExchange
     /**
      * The error of the first call without a reply, from the reason why the exchange stopped.
      *
-     * @param  'timeout'|'closed'|'too_large'|null  $stop
+     * @param  'timeout'|'closed'|'too_large'|'batch_too_large'|null  $stop
      */
     public static function stopFailure(
         ?string $stop,
@@ -230,12 +328,17 @@ final class PipelinedExchange
         float $timeoutSeconds,
         int $maxLineBytes,
         SidecarCall $call,
+        ?int $maxBatchResponseBytes = null,
     ): SidecarTransportException {
         return match ($stop) {
             'timeout' => SidecarTransportException::timeout($endpoint, $timeoutSeconds, $call->module, $call->action),
             'too_large' => SidecarTransportException::protocolError($endpoint, sprintf(
                 'Response line exceeds the %d byte limit (rust_bridge.sidecar.max_response_bytes).',
                 $maxLineBytes,
+            )),
+            'batch_too_large' => SidecarTransportException::protocolError($endpoint, sprintf(
+                'Pipelined batch responses exceed the %d byte limit (rust_bridge.sidecar.max_batch_response_bytes).',
+                $maxBatchResponseBytes ?? self::DEFAULT_MAX_BATCH_RESPONSE_BYTES,
             )),
             default => SidecarTransportException::protocolError(
                 $endpoint,

@@ -70,7 +70,7 @@ fn parse_args(
 }
 
 fn main() -> ExitCode {
-    let config = match parse_args(env::args().skip(1), &|name| env::var(name).ok()) {
+    let mut config = match parse_args(env::args().skip(1), &|name| env::var(name).ok()) {
         Ok(Command::Run(config)) => config,
         Ok(Command::Help) => {
             println!(
@@ -86,8 +86,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let options = &config.common;
-    let runtime = match options.build_runtime() {
+    let runtime = match config.common.build_runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("sidecar error: cannot start the Tokio runtime: {error}");
@@ -96,17 +95,18 @@ fn main() -> ExitCode {
     };
 
     let security_summary = json!({
-        "max_connections": options.max_connections,
+        "max_connections": config.common.max_connections,
         "max_frame_bytes": MAX_LINE_BYTES,
-        "worker_threads": options.worker_threads,
+        "max_frame_response_bytes": config.common.max_response_bytes,
+        "worker_threads": config.common.worker_threads,
         "max_inflight_jobs": config.max_inflight_jobs,
     });
     let registry = Arc::new(
-        ModuleRegistry::new(options.auth_guard(), security_summary)
+        ModuleRegistry::new(config.common.take_auth_guard(), security_summary)
             .register(AsyncFanoutModule::new(config.max_inflight_jobs)),
     );
 
-    match runtime.block_on(serve_with_config(&options.server_config(), registry)) {
+    match runtime.block_on(serve_with_config(&config.common.server_config(), registry)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("sidecar error: {error}");

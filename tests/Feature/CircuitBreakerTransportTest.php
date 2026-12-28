@@ -112,7 +112,7 @@ it('never counts RPC errors, request errors or other exceptions as transport fai
 it('treats a threshold under 1 as 1 and a cooldown under 0.1 s as 0.1 s', function (): void {
     $now = 50.0;
     $inner = new RecordingTransport([transportDown()]);
-    $breaker = new CircuitBreakerTransport($inner, failureThreshold: 0, cooldownSeconds: 0.0, clock: function () use (&$now): float {
+    $breaker = new CircuitBreakerTransport($inner, failureThreshold: 0, cooldownSeconds: 0.01, clock: function () use (&$now): float {
         return $now;
     });
 

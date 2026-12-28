@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Olgun\RustBridge\Data;
 
 use InvalidArgumentException;
+use Olgun\RustBridge\Sidecar\PipelinedExchange;
 use Olgun\RustBridge\Sidecar\SidecarTransport;
 
 /**
@@ -25,21 +26,32 @@ final readonly class SidecarEndpointConfig
         public float $circuitBreakerCooldownSeconds = 10.0,
         public int $maxResponseBytes = SidecarTransport::DEFAULT_MAX_RESPONSE_BYTES,
         public int $maxBatchCalls = SidecarTransport::DEFAULT_MAX_BATCH_CALLS,
+        public int $maxBatchResponseBytes = SidecarTransport::DEFAULT_MAX_BATCH_RESPONSE_BYTES,
     ) {
         if (trim($this->endpoint) === '') {
             throw new InvalidArgumentException('Sidecar endpoint cannot be empty.');
         }
 
-        if (! is_finite($this->connectTimeoutSeconds)) {
-            throw new InvalidArgumentException('Sidecar connectTimeoutSeconds must be a finite float.');
+        PipelinedExchange::validateTimeoutSeconds($this->connectTimeoutSeconds, 'Sidecar connectTimeoutSeconds');
+        PipelinedExchange::validateTimeoutSeconds($this->readTimeoutSeconds, 'Sidecar readTimeoutSeconds');
+        PipelinedExchange::validateTimeoutSeconds($this->circuitBreakerCooldownSeconds, 'Sidecar circuitBreakerCooldownSeconds');
+
+        if ($this->maxResponseBytes < SidecarTransport::MIN_MAX_RESPONSE_BYTES) {
+            throw new InvalidArgumentException(sprintf(
+                'Sidecar maxResponseBytes must be >= %d.',
+                SidecarTransport::MIN_MAX_RESPONSE_BYTES,
+            ));
         }
 
-        if (! is_finite($this->readTimeoutSeconds)) {
-            throw new InvalidArgumentException('Sidecar readTimeoutSeconds must be a finite float.');
+        if ($this->maxBatchCalls < 1) {
+            throw new InvalidArgumentException('Sidecar maxBatchCalls must be >= 1.');
         }
 
-        if (! is_finite($this->circuitBreakerCooldownSeconds)) {
-            throw new InvalidArgumentException('Sidecar circuitBreakerCooldownSeconds must be a finite float.');
+        if ($this->maxBatchResponseBytes < SidecarTransport::MIN_MAX_RESPONSE_BYTES) {
+            throw new InvalidArgumentException(sprintf(
+                'Sidecar maxBatchResponseBytes must be >= %d.',
+                SidecarTransport::MIN_MAX_RESPONSE_BYTES,
+            ));
         }
     }
 
@@ -63,6 +75,7 @@ final readonly class SidecarEndpointConfig
             circuitBreakerCooldownSeconds: (float) ($breaker['cooldown_seconds'] ?? ($config['circuit_breaker_cooldown_seconds'] ?? 10.0)),
             maxResponseBytes: (int) ($config['max_response_bytes'] ?? SidecarTransport::DEFAULT_MAX_RESPONSE_BYTES),
             maxBatchCalls: (int) ($config['max_batch_calls'] ?? SidecarTransport::DEFAULT_MAX_BATCH_CALLS),
+            maxBatchResponseBytes: (int) ($config['max_batch_response_bytes'] ?? SidecarTransport::DEFAULT_MAX_BATCH_RESPONSE_BYTES),
         );
     }
 
@@ -89,6 +102,7 @@ final readonly class SidecarEndpointConfig
             'circuitBreakerCooldownSeconds' => $this->circuitBreakerCooldownSeconds,
             'maxResponseBytes' => $this->maxResponseBytes,
             'maxBatchCalls' => $this->maxBatchCalls,
+            'maxBatchResponseBytes' => $this->maxBatchResponseBytes,
         ];
     }
 }

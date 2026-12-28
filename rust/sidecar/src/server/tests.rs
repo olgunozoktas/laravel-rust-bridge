@@ -21,7 +21,7 @@ use crate::auth::AuthGuard;
 async fn exchange(auth: AuthGuard, input: &str) -> Vec<String> {
     let registry = Arc::new(ModuleRegistry::new(auth, serde_json::json!({})));
     let (mut client, server) = tokio::io::duplex(64 * 1024);
-    let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
     let task = tokio::spawn(handle_connection(
         server,
         registry,
@@ -86,7 +86,7 @@ async fn hardening_blank_lines_close_the_connection() {
         serde_json::json!({}),
     ));
     let (mut client, server) = tokio::io::duplex(64 * 1024);
-    let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
     let task = tokio::spawn(handle_connection(
         server,
         registry,
@@ -122,24 +122,24 @@ fn socket_dir(name: &str) -> PathBuf {
 }
 
 #[cfg(unix)]
-#[test]
-fn hardening_stale_socket_file_is_removed() {
+#[tokio::test]
+async fn hardening_stale_socket_file_is_removed() {
     let path = socket_dir("stale").join("s.sock");
     drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
     assert!(
         path.exists(),
         "a dropped std listener leaves its socket file"
     );
-    clear_stale_socket(&path).unwrap();
+    clear_stale_socket(&path).await.unwrap();
     assert!(!path.exists());
 }
 
 #[cfg(unix)]
-#[test]
-fn hardening_live_socket_is_refused() {
+#[tokio::test]
+async fn hardening_live_socket_is_refused() {
     let path = socket_dir("live").join("s.sock");
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    let error = clear_stale_socket(&path).unwrap_err();
+    let error = clear_stale_socket(&path).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
     assert!(path.exists());
     drop(listener);
@@ -147,11 +147,11 @@ fn hardening_live_socket_is_refused() {
 }
 
 #[cfg(unix)]
-#[test]
-fn hardening_regular_file_is_refused() {
+#[tokio::test]
+async fn hardening_regular_file_is_refused() {
     let path = socket_dir("file").join("s.sock");
     std::fs::write(&path, b"not a socket").unwrap();
-    let error = clear_stale_socket(&path).unwrap_err();
+    let error = clear_stale_socket(&path).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     assert!(path.exists());
     let _ = std::fs::remove_file(&path);
@@ -238,7 +238,8 @@ async fn watch_shutdown_wakes_idle_persistent_connection_immediately() {
         serde_json::json!({}),
     ));
     let (mut client, server) = tokio::io::duplex(64 * 1024);
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, shutdown_rx) =
+        tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
     let task = tokio::spawn(handle_connection(
         server,
         registry,
@@ -258,7 +259,9 @@ async fn watch_shutdown_wakes_idle_persistent_connection_immediately() {
 
     // Broadcast shutdown: idle socket must exit promptly (< 500 ms), not stall for 60s / 5s.
     let started = std::time::Instant::now();
-    shutdown_tx.send(true).unwrap();
+    shutdown_tx
+        .send(Some(tokio::time::Instant::now() + GRACEFUL_DRAIN_TIMEOUT))
+        .unwrap();
     let ended = tokio::time::timeout(Duration::from_millis(500), task).await;
     assert!(
         ended.is_ok(),
@@ -274,7 +277,7 @@ async fn unauthorized_frame_does_not_reset_consecutive_blank_lines() {
         serde_json::json!({}),
     ));
     let (mut client, server) = tokio::io::duplex(64 * 1024);
-    let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
     let task = tokio::spawn(handle_connection(
         server,
         registry,
@@ -304,7 +307,8 @@ async fn v060_aborts_incomplete_partial_line_immediately_on_watch_shutdown() {
         serde_json::json!({}),
     ));
     let (mut client, server) = tokio::io::duplex(64 * 1024);
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, shutdown_rx) =
+        tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
     let task = tokio::spawn(handle_connection(
         server,
         registry,
@@ -320,7 +324,9 @@ async fn v060_aborts_incomplete_partial_line_immediately_on_watch_shutdown() {
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let started = std::time::Instant::now();
-    shutdown_tx.send(true).unwrap();
+    shutdown_tx
+        .send(Some(tokio::time::Instant::now() + GRACEFUL_DRAIN_TIMEOUT))
+        .unwrap();
     let ended = tokio::time::timeout(Duration::from_millis(500), task).await;
     assert!(
         ended.is_ok(),
@@ -352,7 +358,7 @@ async fn v060_enforces_server_max_response_bytes_and_prebind_loopback_check() {
         ModuleRegistry::new(AuthGuard::disabled(), serde_json::json!({})).register(BigModule),
     );
     let (mut client, server) = tokio::io::duplex(64 * 1024);
-    let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
     let task = tokio::spawn(handle_connection_with_limit(
         server,
         registry,
@@ -390,4 +396,178 @@ async fn v060_enforces_server_max_response_bytes_and_prebind_loopback_check() {
     // effective_write_timeout_ms clamping
     assert_eq!(effective_write_timeout_ms(60_000, 5_000), 5_000);
     assert_eq!(effective_write_timeout_ms(2_000, 5_000), 2_000);
+}
+
+#[tokio::test]
+async fn v070_dropped_shutdown_sender_exits_cleanly_without_busy_spin() {
+    let registry = Arc::new(ModuleRegistry::new(
+        AuthGuard::disabled(),
+        serde_json::json!({}),
+    ));
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let (shutdown_tx, shutdown_rx) =
+        tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+    let task = tokio::spawn(handle_connection(
+        server,
+        registry,
+        Duration::from_secs(60),
+        shutdown_rx,
+    ));
+
+    // Complete one RPC so the connection is idle waiting inside select! on shutdown.changed().
+    client.write_all(HEALTH.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = client.read(&mut buf).await.unwrap();
+    assert!(
+        std::str::from_utf8(&buf[..n])
+            .unwrap()
+            .contains("\"ok\":true")
+    );
+
+    // Drop shutdown_tx WITHOUT sending Some(deadline): connection must treat Err(_) as shutdown and exit immediately.
+    drop(shutdown_tx);
+    let ended = tokio::time::timeout(Duration::from_millis(500), task).await;
+    assert!(
+        ended.is_ok(),
+        "dropped watch::Sender must exit immediately without busy-spinning"
+    );
+    ended.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn v070_global_drain_deadline_caps_post_rpc_flush_on_stalled_peer() {
+    struct SlowBigModule;
+    impl crate::module::SidecarModule for SlowBigModule {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+        fn actions(&self) -> &'static [&'static str] {
+            &["run"]
+        }
+        fn handle<'a>(
+            &'a self,
+            _action: &'a str,
+            _payload: serde_json::Value,
+        ) -> crate::module::ModuleFuture<'a> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                Ok(serde_json::json!({"blob": "x".repeat(32 * 1024)}))
+            })
+        }
+    }
+
+    let registry = Arc::new(
+        ModuleRegistry::new(AuthGuard::disabled(), serde_json::json!({})).register(SlowBigModule),
+    );
+    // Tiny 256-byte duplex buffer so flushing the 32 KiB reply blocks when client stops reading.
+    let (mut client, server) = tokio::io::duplex(256);
+    let (shutdown_tx, shutdown_rx) =
+        tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+    let task = tokio::spawn(handle_connection(
+        server,
+        registry,
+        Duration::from_secs(30),
+        shutdown_rx,
+    ));
+
+    client
+        .write_all(b"{\"id\":\"s1\",\"module\":\"slow\",\"action\":\"run\"}\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Broadcast a short global drain deadline (220 ms from now) while the RPC is in flight.
+    // The RPC finishes ~100 ms later and must flush under only the remaining ~120 ms (NOT a fresh 5s window).
+    let global_deadline = tokio::time::Instant::now() + Duration::from_millis(220);
+    shutdown_tx.send(Some(global_deadline)).unwrap();
+
+    let started = std::time::Instant::now();
+    let ended = tokio::time::timeout(Duration::from_millis(700), task).await;
+    assert!(
+        ended.is_ok(),
+        "post-RPC flush ignored global drain deadline and stalled for {:?}",
+        started.elapsed()
+    );
+    // Keep client alive until after assertion so write stalled due to deadline rather than broken pipe.
+    drop(client);
+}
+
+#[tokio::test]
+async fn v070_fallback_response_frame_never_exceeds_max_response_bytes() {
+    struct OversizedModule;
+    impl crate::module::SidecarModule for OversizedModule {
+        fn name(&self) -> &'static str {
+            "over"
+        }
+        fn actions(&self) -> &'static [&'static str] {
+            &["blob"]
+        }
+        fn handle<'a>(
+            &'a self,
+            _action: &'a str,
+            _payload: serde_json::Value,
+        ) -> crate::module::ModuleFuture<'a> {
+            Box::pin(async { Ok(serde_json::json!({"data": "z".repeat(2048)})) })
+        }
+    }
+
+    // Even when a caller passes a tiny limit (< 512) and a pathological 128-byte control-char ID
+    // (which escapes to 768 JSON bytes, exceeding 512), BoundedFrameWriter bounds the fallback frame <= 512.
+    assert_eq!(effective_max_response_bytes(0), MIN_MAX_RESPONSE_BYTES);
+    assert_eq!(effective_max_response_bytes(128), MIN_MAX_RESPONSE_BYTES);
+    assert_eq!(effective_max_response_bytes(512), 512);
+    assert_eq!(effective_max_response_bytes(4096), 4096);
+
+    assert_eq!(effective_max_connections(0), 1);
+    assert_eq!(effective_max_connections(256), 256);
+    assert_eq!(effective_max_connections(usize::MAX), MAX_CONNECTIONS);
+
+    let registry = Arc::new(
+        ModuleRegistry::new(AuthGuard::disabled(), serde_json::json!({})).register(OversizedModule),
+    );
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+    let task = tokio::spawn(handle_connection_with_limit(
+        server,
+        registry,
+        Duration::from_secs(5),
+        shutdown_rx,
+        128, // floored to MIN_MAX_RESPONSE_BYTES (512)
+    ));
+
+    // 128 bytes of '\u{0001}' escapes to 768 bytes in JSON, which exceeds 512 bytes if echoed raw.
+    let escaped_id = "\\u0001".repeat(128);
+    let frame = format!("{{\"id\":\"{escaped_id}\",\"module\":\"over\",\"action\":\"blob\"}}\n");
+    client.write_all(frame.as_bytes()).await.unwrap();
+    client.shutdown().await.unwrap();
+
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    task.await.unwrap().unwrap();
+
+    assert!(
+        reply.len() <= MIN_MAX_RESPONSE_BYTES,
+        "fallback frame ({} bytes) exceeded limit {}",
+        reply.len(),
+        MIN_MAX_RESPONSE_BYTES
+    );
+    let decoded: serde_json::Value = serde_json::from_str(reply.trim()).expect("valid JSON");
+    assert_eq!(decoded["ok"], false);
+    assert_eq!(decoded["error"]["code"], "RESPONSE_TOO_LARGE");
+}
+
+#[cfg(unix)]
+#[test]
+fn v070_unix_socket_bind_lock_serializes_concurrent_acquirers() {
+    let path = socket_dir("flock").join("s.sock");
+    let lock1 = UnixSocketBindLock::acquire(&path).expect("first lock succeeds");
+    let err = UnixSocketBindLock::acquire(&path)
+        .err()
+        .expect("second lock must fail while first holds flock");
+    assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    drop(lock1);
+
+    let lock2 = UnixSocketBindLock::acquire(&path).expect("lock succeeds after release");
+    drop(lock2);
+    let _ = std::fs::remove_file(socket_lock_path(&path));
 }

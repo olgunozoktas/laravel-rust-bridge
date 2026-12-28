@@ -68,7 +68,7 @@ final class BridgeManager
         $contract = $definition->contract();
         if ($contract !== null) {
             $this->app->bind($contract, function (Application $app) use ($name): object {
-                return $app->make(self::class)->module($name);
+                return $app->make(self::class)->module($name, $app);
             });
         }
 
@@ -114,12 +114,18 @@ final class BridgeManager
     }
 
     /**
-     * Resolves any registered Rust module by name (memoized per BridgeManager lifecycle).
+     * Resolves any registered Rust module by name (memoized per BridgeManager lifecycle on the root container;
+     * sandbox containers resolve directly against `$app` without leaking request state into root cache).
      */
-    public function module(string $name): object
+    public function module(string $name, ?Application $app = null): object
     {
         if (! isset($this->modules[$name])) {
             throw new InvalidArgumentException(sprintf('Rust bridge module "%s" is not registered.', $name));
+        }
+
+        $container = $app ?? $this->app;
+        if ($container !== $this->app) {
+            return $this->modules[$name]->resolve($container, $this->runtimeContext());
         }
 
         return $this->resolvedModules[$name] ??= $this->modules[$name]->resolve($this->app, $this->runtimeContext());

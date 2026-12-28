@@ -33,6 +33,9 @@ impl Default for ImageLimits {
     }
 }
 
+/// Maximum possible pixel area of a valid WebP image (`MAX_DIMENSION * MAX_DIMENSION` = `268_402_689`).
+pub const MAX_SOURCE_PIXELS_LIMIT: u64 = (MAX_DIMENSION as u64) * (MAX_DIMENSION as u64);
+
 /// Clamps a configured source dimension limit to `[1, max_dim]` (formally verified by AnTT).
 ///
 /// @antt requires: requested >= 1 && max_dim >= 1
@@ -45,6 +48,23 @@ pub const fn clamp_dimension_limit(requested: u32, max_dim: u32) -> u32 {
         requested
     }
 }
+
+/// Clamps a configured source pixel limit to `[1, 268_402_689]` (`MAX_DIMENSION^2`, formally verified by AnTT),
+/// preventing extreme values such as `u64::MAX` from disabling codec `max_alloc` bounds.
+///
+/// @antt ensures: result >= 1 && result <= 268402689
+#[must_use]
+pub const fn clamp_source_pixels_limit(requested: u64) -> u64 {
+    if requested < 1 {
+        1
+    } else if requested > 268_402_689 {
+        268_402_689
+    } else {
+        requested
+    }
+}
+
+const _: () = assert!(MAX_SOURCE_PIXELS_LIMIT == 268_402_689);
 
 impl ImageLimits {
     /// Checks encoded byte length and requested variant count before touching the decoder.
@@ -108,10 +128,15 @@ impl ImageLimits {
         Ok(())
     }
 
-    /// The memory budget for one decode: 4 bytes/pixel RGBA plus modest decoder working headroom.
+    /// The memory budget for one decode: 4 bytes/pixel RGBA (capped at `MAX_DIMENSION^2`) plus modest decoder headroom.
     #[must_use]
     pub(crate) fn max_alloc_bytes(&self) -> u64 {
-        self.max_source_pixels
+        let effective_pixels = if self.max_source_pixels == 0 {
+            0
+        } else {
+            clamp_source_pixels_limit(self.max_source_pixels)
+        };
+        effective_pixels
             .saturating_mul(4)
             .saturating_add(32 * 1024 * 1024)
     }

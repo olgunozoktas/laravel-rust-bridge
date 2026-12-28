@@ -58,7 +58,7 @@ final readonly class ImageInputValidator
         $this->maxInputBytes = $maxInputBytes;
         $this->maxSourceWidth = min($maxSourceWidth, ImageVariantGenerator::MAX_DIMENSION);
         $this->maxSourceHeight = min($maxSourceHeight, ImageVariantGenerator::MAX_DIMENSION);
-        $this->maxSourcePixels = $maxSourcePixels;
+        $this->maxSourcePixels = min($maxSourcePixels, ImageVariantGenerator::MAX_DIMENSION * ImageVariantGenerator::MAX_DIMENSION);
         $this->maxVariants = $maxVariants;
     }
 
@@ -110,6 +110,13 @@ final readonly class ImageInputValidator
 
         $seen = [];
         foreach ($widths as $width) {
+            if (! is_int($width)) {
+                throw new InvalidImageInputException(sprintf(
+                    'Target width must be an integer, got %s.',
+                    get_debug_type($width),
+                ));
+            }
+
             if ($width <= 0 || $width > ImageVariantGenerator::MAX_DIMENSION) {
                 throw new InvalidImageInputException(
                     sprintf('Target width %d must be between 1 and %d.', $width, ImageVariantGenerator::MAX_DIMENSION),

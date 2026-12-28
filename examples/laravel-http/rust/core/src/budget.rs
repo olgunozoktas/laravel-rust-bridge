@@ -24,39 +24,43 @@ pub(crate) fn json_text_len(text: &str) -> usize {
         .sum::<usize>()
 }
 
-/// Computes the exact byte length of `String::from_utf8_lossy(bytes)` without allocating a `String`.
-///
-/// Each maximal invalid UTF-8 subsequence (1–3 bytes) expands to U+FFFD (3 UTF-8 bytes), so
-/// binary payloads cannot trigger an unchecked 3x heap allocation spike before limits are verified.
-pub(crate) fn utf8_lossy_len(bytes: &[u8]) -> usize {
-    let mut len = 0usize;
-    for chunk in bytes.utf8_chunks() {
-        len = len.saturating_add(chunk.valid().len());
-        if !chunk.invalid().is_empty() {
-            len = len.saturating_add(char::REPLACEMENT_CHARACTER.len_utf8());
-        }
-    }
-    len
+/// Exact lossy UTF-8 byte length and JSON-encoded string length computed in one UTF-8 pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Utf8LossyMetrics {
+    pub(crate) lossy_len: usize,
+    pub(crate) json_text_len: usize,
 }
 
-/// Computes the exact JSON-encoded string length (with surrounding quotes) of `String::from_utf8_lossy(bytes)`
-/// without allocating a `String`.
-pub(crate) fn utf8_lossy_json_text_len(bytes: &[u8]) -> usize {
-    let mut len = 2usize;
+/// Computes both the exact byte length and JSON-encoded string length (with surrounding quotes)
+/// of `String::from_utf8_lossy(bytes)` in a single pass without allocating a `String`.
+///
+/// Each maximal invalid UTF-8 subsequence (1–3 bytes) expands to U+FFFD (3 UTF-8 bytes, no JSON
+/// escaping), so binary payloads cannot trigger an unchecked 3x heap allocation spike before limits
+/// are verified.
+pub(crate) fn utf8_lossy_metrics(bytes: &[u8]) -> Utf8LossyMetrics {
+    let mut lossy_len = 0usize;
+    let mut json_len = 2usize;
     for chunk in bytes.utf8_chunks() {
-        for byte in chunk.valid().bytes() {
-            len = len.saturating_add(match byte {
+        let valid = chunk.valid();
+        lossy_len = lossy_len.saturating_add(valid.len());
+        for byte in valid.bytes() {
+            json_len = json_len.saturating_add(match byte {
                 b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
                 0x00..=0x1f => 6,
                 _ => 1,
             });
         }
         if !chunk.invalid().is_empty() {
+            let rep_len = char::REPLACEMENT_CHARACTER.len_utf8();
+            lossy_len = lossy_len.saturating_add(rep_len);
             // U+FFFD is 3 UTF-8 bytes and requires no JSON escaping.
-            len = len.saturating_add(char::REPLACEMENT_CHARACTER.len_utf8());
+            json_len = json_len.saturating_add(rep_len);
         }
     }
-    len
+    Utf8LossyMetrics {
+        lossy_len,
+        json_text_len: json_len,
+    }
 }
 
 /// Computes the raw byte length of all response header names and values before cloning/extraction.

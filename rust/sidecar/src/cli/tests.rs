@@ -232,3 +232,46 @@ fn the_runtime_has_the_requested_worker_count() {
     assert_eq!(runtime.metrics().num_workers(), 3);
     assert_eq!(runtime.block_on(async { 40 + 2 }), 42);
 }
+
+#[test]
+fn v070_validates_max_connections_upper_bound_max_frame_response_bytes_and_take_auth_guard() {
+    use crate::server::{MAX_CONNECTIONS, MIN_MAX_RESPONSE_BYTES};
+
+    let mut options = CommonOptions::new("tcp://127.0.0.1:1", &no_env);
+
+    // --max-connections upper bound
+    let too_many = (MAX_CONNECTIONS + 1).to_string();
+    let err = accept_all(&mut options, &["--max-connections", &too_many], &no_env).unwrap_err();
+    assert!(err.contains("<= 65535"), "{err}");
+
+    let max_ok = MAX_CONNECTIONS.to_string();
+    accept_all(&mut options, &["--max-connections", &max_ok], &no_env).unwrap();
+    assert_eq!(options.max_connections, MAX_CONNECTIONS);
+
+    // --max-frame-response-bytes lower bound
+    let too_small = (MIN_MAX_RESPONSE_BYTES - 1).to_string();
+    let err = accept_all(
+        &mut options,
+        &["--max-frame-response-bytes", &too_small],
+        &no_env,
+    )
+    .unwrap_err();
+    assert!(err.contains(">= 512"), "{err}");
+
+    accept_all(
+        &mut options,
+        &["--max-frame-response-bytes", "65536"],
+        &no_env,
+    )
+    .unwrap();
+    assert_eq!(options.max_response_bytes, 65_536);
+    assert_eq!(options.server_config().max_response_bytes, 65_536);
+
+    // take_auth_guard moves secret out of CommonOptions so no duplicate remains
+    options.auth_token = Some("moved-secret".to_owned());
+    let guard = options.take_auth_guard();
+    assert!(options.auth_token.is_none());
+    assert!(guard.is_enabled());
+    assert!(guard.verify(Some("moved-secret")));
+    assert!(!guard.verify(Some("wrong")));
+}

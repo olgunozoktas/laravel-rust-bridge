@@ -24,7 +24,7 @@ use thiserror::Error;
 
 pub use crate::limits::{
     DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_SOURCE_PIXELS, DEFAULT_MAX_VARIANTS, ImageLimits,
-    clamp_dimension_limit,
+    MAX_SOURCE_PIXELS_LIMIT, clamp_dimension_limit, clamp_source_pixels_limit,
 };
 
 /// Default target widths for responsive screenshot variants.
@@ -437,12 +437,39 @@ pub(crate) fn validate_target_variant(
     Ok(target_height)
 }
 
+/// Resets `THREAD_RESIZER`'s internal scratch buffers when a single call needed more than
+/// [`MAX_RETAINED_SCRATCH_BYTES`] (RAII guard), preventing oversized buffers from lingering on worker threads.
+struct ResizerResetGuard {
+    should_reset: bool,
+}
+
+impl Drop for ResizerResetGuard {
+    fn drop(&mut self) {
+        if self.should_reset {
+            THREAD_RESIZER.with(|cell| {
+                cell.borrow_mut().reset_internal_buffers();
+            });
+        }
+    }
+}
+
 pub(crate) fn render_variant(
     source: &DecodedPixels,
     target_width: u32,
     quality: u8,
     effort: u8,
     limits: ImageLimits,
+) -> Result<(WebpVariant, VariantStageTiming), ImageVariantError> {
+    render_variant_with_mt(source, target_width, quality, effort, limits, true)
+}
+
+pub(crate) fn render_variant_with_mt(
+    source: &DecodedPixels,
+    target_width: u32,
+    quality: u8,
+    effort: u8,
+    limits: ImageLimits,
+    allow_libwebp_mt: bool,
 ) -> Result<(WebpVariant, VariantStageTiming), ImageVariantError> {
     let (source_width, source_height) = source.dimensions();
     let target_height = validate_target_variant(source_width, source_height, target_width, limits)?;
@@ -457,6 +484,7 @@ pub(crate) fn render_variant(
                 target_height,
                 quality,
                 effort,
+                allow_libwebp_mt,
             )?;
             (0.0, encode_started.elapsed().as_secs_f64() * 1000.0, bytes)
         } else {
@@ -486,8 +514,11 @@ pub(crate) fn render_variant(
 
             // Reuse a per-thread scratch buffer to eliminate per-call multi-MiB mmap/page-fault overhead.
             THREAD_SCRATCH.with(|scratch_cell| {
-                // The guard shrinks the buffer on every exit, also after a resize or encode error.
+                // Both guards shrink/reset buffers on every exit, also after a resize or encode error.
                 let mut guard = ScratchGuard(scratch_cell.borrow_mut());
+                let _resizer_guard = ResizerResetGuard {
+                    should_reset: needed_bytes > MAX_RETAINED_SCRATCH_BYTES,
+                };
                 let scratch = &mut *guard.0;
                 if scratch.len() < needed_bytes {
                     let additional = needed_bytes.saturating_sub(scratch.len());
@@ -534,6 +565,7 @@ pub(crate) fn render_variant(
                     target_height,
                     quality,
                     effort,
+                    allow_libwebp_mt,
                 )?;
                 let encode_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
 
@@ -602,6 +634,7 @@ fn encode_webp_yuv(
     height: u32,
     quality: u8,
     effort: u8,
+    allow_libwebp_mt: bool,
 ) -> Result<Vec<u8>, ImageVariantError> {
     let bpp: usize = if has_alpha { 4 } else { 3 };
     let expected_len = (width as usize)
@@ -646,7 +679,7 @@ fn encode_webp_yuv(
     config.quality = f32::from(quality);
     config.method = i32::from(effort);
     config.alpha_compression = 1;
-    config.thread_level = i32::from(pixel_count >= LIBWEBP_MT_PIXEL_THRESHOLD);
+    config.thread_level = i32::from(allow_libwebp_mt && pixel_count >= LIBWEBP_MT_PIXEL_THRESHOLD);
 
     let valid = unsafe { WebPValidateConfig(&raw const config) };
     if valid == 0 {
@@ -681,9 +714,16 @@ fn encode_webp_yuv(
         });
     }
 
-    // Reserve an estimated output size (~1 byte per 12 pixels, at least 16 KiB) to avoid reallocations.
+    // Reserve an estimated output size (~1 byte per 12 pixels, at least 16 KiB) fallibly via try_reserve.
     let estimated_bytes = ((width as usize).saturating_mul(height as usize) / 12).max(16 * 1024);
-    let mut output = Vec::<u8>::with_capacity(estimated_bytes);
+    let mut output = Vec::<u8>::new();
+    output
+        .try_reserve(estimated_bytes)
+        .map_err(|_| ImageVariantError::Encode {
+            width,
+            height,
+            reason: format!("failed to reserve {estimated_bytes} bytes for WebP output buffer"),
+        })?;
 
     picture.0.writer = Some(vec_webp_writer);
     picture.0.custom_ptr = (&raw mut output).cast();

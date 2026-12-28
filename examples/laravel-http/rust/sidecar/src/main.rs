@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use bridge_laravel_http::{
     DEFAULT_MAX_RESPONSE_BODY_BYTES, DEFAULT_MAX_TOTAL_RESPONSE_BYTES, LaravelHttpBridge,
-    OutboundHttpPolicy,
+    MAX_ITEM_TIMEOUT_MS, OutboundHttpPolicy,
 };
 use laravel_rust_bridge_sidecar::{
     COMMON_USAGE, CommonOptions, MAX_LINE_BYTES, ModuleRegistry, serve_with_config,
@@ -61,17 +61,29 @@ fn parse_args(
                 let raw = args
                     .next()
                     .ok_or_else(|| "--timeout-ms requires a value".to_owned())?;
-                config.timeout_ms = raw
+                let parsed = raw
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --timeout-ms value: {raw}"))?;
+                if !(1..=MAX_ITEM_TIMEOUT_MS).contains(&parsed) {
+                    return Err(format!(
+                        "invalid --timeout-ms value: {raw} (expected 1 to {MAX_ITEM_TIMEOUT_MS})"
+                    ));
+                }
+                config.timeout_ms = parsed;
             }
             "--connect-timeout-ms" => {
                 let raw = args
                     .next()
                     .ok_or_else(|| "--connect-timeout-ms requires a value".to_owned())?;
-                config.connect_timeout_ms = raw
+                let parsed = raw
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --connect-timeout-ms value: {raw}"))?;
+                if !(1..=MAX_ITEM_TIMEOUT_MS).contains(&parsed) {
+                    return Err(format!(
+                        "invalid --connect-timeout-ms value: {raw} (expected 1 to {MAX_ITEM_TIMEOUT_MS})"
+                    ));
+                }
+                config.connect_timeout_ms = parsed;
             }
             "--user-agent" => {
                 config.user_agent = args
@@ -83,11 +95,19 @@ fn parse_args(
                 let raw = args
                     .next()
                     .ok_or_else(|| "--allowed-hosts requires comma-separated hosts".to_owned())?;
-                let parsed: Vec<String> = raw
-                    .split(',')
-                    .map(|h| h.trim().to_owned())
-                    .filter(|h| bridge_laravel_http::is_valid_host_pattern(h))
-                    .collect();
+                let mut parsed = Vec::new();
+                for entry in raw.split(',') {
+                    let trimmed = entry.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if !bridge_laravel_http::is_valid_host_pattern(trimmed) {
+                        return Err(format!(
+                            "invalid host pattern in --allowed-hosts: `{trimmed}`"
+                        ));
+                    }
+                    parsed.push(trimmed.to_owned());
+                }
                 if parsed.is_empty() {
                     return Err(
                         "--allowed-hosts must contain at least one valid host pattern".to_owned(),
@@ -169,7 +189,7 @@ fn main() -> ExitCode {
 }
 
 /// Builds the HTTP module inside the runtime and serves until a stop signal.
-async fn run(config: CliConfig) -> std::io::Result<()> {
+async fn run(mut config: CliConfig) -> std::io::Result<()> {
     let policy = OutboundHttpPolicy {
         block_private_networks: config.block_private_networks,
         allowed_hosts: config.allowed_hosts.clone(),
@@ -192,11 +212,12 @@ async fn run(config: CliConfig) -> std::io::Result<()> {
         "max_total_response_bytes": config.max_total_response_bytes,
         "max_connections": config.common.max_connections,
         "max_frame_bytes": MAX_LINE_BYTES,
+        "max_frame_response_bytes": config.common.max_response_bytes,
         "worker_threads": config.common.worker_threads,
     });
 
     let registry = Arc::new(
-        ModuleRegistry::new(config.common.auth_guard(), security_summary)
+        ModuleRegistry::new(config.common.take_auth_guard(), security_summary)
             .register(LaravelHttpModule::new(http)),
     );
 
