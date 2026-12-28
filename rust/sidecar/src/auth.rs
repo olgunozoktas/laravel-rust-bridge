@@ -28,6 +28,15 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     black_box(diff) == 0
 }
 
+/// Volatile-zeroizes a uniquely owned `Vec<u8>` buffer in place so secrets do not linger in freed heap memory.
+pub(crate) fn zeroize_bytes(buf: &mut Vec<u8>) {
+    for byte in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    buf.clear();
+}
+
 /// Volatile-zeroizes a uniquely owned `String` buffer in place so secrets do not linger in freed heap memory.
 pub(crate) fn zeroize_string(secret: &mut String) {
     // SAFETY: `secret` is uniquely owned and immediately cleared after volatile zeroing.

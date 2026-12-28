@@ -20,7 +20,8 @@ use connection::handle_connection_with_limit;
 #[cfg(test)]
 use connection::{MAX_CONSECUTIVE_BLANK_LINES, handle_connection};
 pub use connection::{
-    MIN_MAX_RESPONSE_BYTES, effective_max_response_bytes, effective_write_timeout_ms,
+    MIN_MAX_RESPONSE_BYTES, bounded_frame_remaining_capacity, effective_max_response_bytes,
+    effective_write_timeout_ms,
 };
 
 /// Process-wide lock serializing `libc::umask(0o177)` around `UnixListener::bind`.
@@ -384,7 +385,7 @@ struct UnixSocketBindLock {
 #[cfg(unix)]
 impl UnixSocketBindLock {
     fn acquire(socket_path: &std::path::Path) -> io::Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         use std::os::unix::io::AsRawFd;
 
         let lock_path = socket_lock_path(socket_path);
@@ -393,7 +394,36 @@ impl UnixSocketBindLock {
             .read(true)
             .write(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&lock_path)?;
+
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "socket bind lock path is not a regular file: {}",
+                    lock_path.display()
+                ),
+            ));
+        }
+
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "socket bind lock file is not owned by effective uid {euid}: {}",
+                    lock_path.display()
+                ),
+            ));
+        }
+
+        // Enforce owner-only 0600 permissions directly on the open file descriptor (zero path TOCTOU).
+        let fchmod_rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
+        if fchmod_rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
 
         loop {
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -420,7 +450,7 @@ impl UnixSocketBindLock {
 
 #[cfg(unix)]
 fn bind_private_unix_socket(path: &PathBuf) -> io::Result<(UnixListener, SocketFileGuard)> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     // Hold UMASK_LOCK while setting umask(0o177) around bind() so the Unix socket is created
     // atomically with 0600 permissions without racing other threads in the Tokio runtime.
@@ -448,21 +478,28 @@ fn bind_private_unix_socket(path: &PathBuf) -> io::Result<(UnixListener, SocketF
         ino: meta.ino(),
     };
 
-    // Only call set_permissions if the kernel did not already create the socket as 0600, and verify
-    // the exact (st_dev, st_ino) + socket file type immediately before modifying permissions.
+    // Fail closed if the bound socket is not owned by our effective UID or did not receive 0600
+    // under umask(0o177), avoiding any path-based chmod(2) symlink TOCTOU window. Dropping `guard`
+    // unlinks the exact (dev, ino) socket we just bound.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "bound Unix socket is not owned by effective uid {euid}: {}",
+                path.display()
+            ),
+        ));
+    }
     if (meta.mode() & 0o777) != 0o600 {
-        let verify = std::fs::symlink_metadata(path)?;
-        if !verify.file_type().is_socket() || verify.dev() != guard.dev || verify.ino() != guard.ino
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!(
-                    "Unix socket metadata changed before chmod: {}",
-                    path.display()
-                ),
-            ));
-        }
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "bound Unix socket `{}` has unexpected mode {:04o} (expected 0600 under umask 0177)",
+                path.display(),
+                meta.mode() & 0o777
+            ),
+        ));
     }
 
     Ok((listener, guard))

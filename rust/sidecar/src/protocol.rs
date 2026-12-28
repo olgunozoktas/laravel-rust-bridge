@@ -28,7 +28,8 @@ pub const fn clamp_request_id_len(len: usize) -> usize {
 
 /// Incoming NDJSON request frame from PHP.
 ///
-/// Implements a manual [`fmt::Debug`] so `auth_token` is always redacted as `[REDACTED]`.
+/// Implements a manual [`fmt::Debug`] so `auth_token` is always redacted as `[REDACTED]`, and a
+/// custom [`Drop`] that volatile-zeroizes `auth_token` before freeing heap memory.
 #[derive(Deserialize)]
 pub struct RpcRequest {
     pub id: String,
@@ -38,6 +39,14 @@ pub struct RpcRequest {
     pub auth_token: Option<String>,
     #[serde(default)]
     pub payload: Value,
+}
+
+impl Drop for RpcRequest {
+    fn drop(&mut self) {
+        if let Some(mut token) = self.auth_token.take() {
+            crate::auth::zeroize_string(&mut token);
+        }
+    }
 }
 
 impl fmt::Debug for RpcRequest {
@@ -73,6 +82,14 @@ struct RequestEnvelope<'a> {
     payload: Option<&'a RawValue>,
 }
 
+impl Drop for RequestEnvelope<'_> {
+    fn drop(&mut self) {
+        if let Some(Cow::Owned(mut token)) = self.auth_token.take() {
+            crate::auth::zeroize_string(&mut token);
+        }
+    }
+}
+
 /// Outgoing NDJSON response frame returned to PHP.
 #[derive(Debug, Serialize)]
 pub struct RpcResponse {
@@ -82,6 +99,41 @@ pub struct RpcResponse {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
+}
+
+/// Zero-DOM outgoing NDJSON response frame carrying a pre-serialized `Box<RawValue>` result.
+#[derive(Debug, Serialize)]
+pub(crate) struct RawRpcResponse {
+    pub(crate) id: String,
+    pub(crate) ok: bool,
+    pub(crate) result: Box<RawValue>,
+}
+
+/// Unified wire response emitted by [`ModuleRegistry::dispatch_frame_wire_held`].
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum WireResponse {
+    Value(RpcResponse),
+    Raw(RawRpcResponse),
+}
+
+impl WireResponse {
+    pub(crate) fn id(&self) -> &str {
+        match self {
+            Self::Value(resp) => &resp.id,
+            Self::Raw(resp) => &resp.id,
+        }
+    }
+
+    pub(crate) fn is_unauthorized(&self) -> bool {
+        match self {
+            Self::Value(resp) => resp
+                .error
+                .as_ref()
+                .is_some_and(|err| err.code == "UNAUTHORIZED"),
+            Self::Raw(_) => false,
+        }
+    }
 }
 
 /// Structured error returned inside an [`RpcResponse`].
@@ -146,7 +198,7 @@ impl ModuleRegistry {
     }
 
     /// Authenticates and dispatches a decoded RPC request to the matching registered module.
-    pub async fn dispatch(&self, request: RpcRequest) -> RpcResponse {
+    pub async fn dispatch(&self, mut request: RpcRequest) -> RpcResponse {
         if !self.auth.verify(request.auth_token.as_deref()) {
             return unauthorized(&request.id);
         }
@@ -154,14 +206,11 @@ impl ModuleRegistry {
             return invalid_request_id();
         }
 
-        self.route(
-            request.id,
-            &request.module,
-            &request.action,
-            request.payload,
-        )
-        .await
-        .0
+        let id = std::mem::take(&mut request.id);
+        let payload = std::mem::take(&mut request.payload);
+        self.route(id, &request.module, &request.action, payload)
+            .await
+            .0
     }
 
     /// Decodes one NDJSON frame, checks its token, and dispatches it.
@@ -198,12 +247,99 @@ impl ModuleRegistry {
 
         Ok(self
             .route(
-                envelope.id.into_owned(),
+                envelope.id.as_ref().to_owned(),
                 envelope.module.as_ref(),
                 envelope.action.as_ref(),
                 payload,
             )
             .await)
+    }
+
+    /// Zero-DOM connection hot path: dispatches via [`SidecarModule::handle_raw_held`] when the target
+    /// module opts in, falling back to `Value` + [`SidecarModule::handle_held`] for all other modules.
+    pub(crate) async fn dispatch_frame_wire_held(
+        &self,
+        frame: &str,
+    ) -> Result<(WireResponse, Option<ReplyHold>), serde_json::Error> {
+        let envelope: RequestEnvelope<'_> = serde_json::from_str(frame)?;
+
+        if !self.auth.verify(envelope.auth_token.as_deref()) {
+            return Ok((
+                WireResponse::Value(unauthorized(envelope.id.as_ref())),
+                None,
+            ));
+        }
+        if envelope.id.len() > MAX_REQUEST_ID_BYTES {
+            return Ok((WireResponse::Value(invalid_request_id()), None));
+        }
+
+        let id = envelope.id.as_ref().to_owned();
+        let module_name = envelope.module.as_ref();
+        let action = envelope.action.as_ref();
+
+        if module_name == "system" && action == "health" {
+            return Ok((WireResponse::Value(self.health_response(id)), None));
+        }
+
+        let Some(module) = self.modules.get(module_name) else {
+            let unknown = RpcResponse::err(
+                id,
+                "UNKNOWN_MODULE",
+                format!("unsupported module `{module_name}`"),
+            );
+            return Ok((WireResponse::Value(unknown), None));
+        };
+
+        let raw_payload: &RawValue = match envelope.payload {
+            Some(raw) => raw,
+            None => serde_json::from_str("null")?,
+        };
+
+        if let Some(raw_fut) = module.handle_raw_held(action, raw_payload) {
+            let (result, hold) = raw_fut.await;
+            let response = match result {
+                Ok(raw_result) => WireResponse::Raw(RawRpcResponse {
+                    id,
+                    ok: true,
+                    result: raw_result,
+                }),
+                Err(error) => WireResponse::Value(RpcResponse::err(id, error.code, error.message)),
+            };
+            return Ok((response, hold));
+        }
+
+        let payload = match envelope.payload {
+            Some(raw) => serde_json::from_str(raw.get())?,
+            None => Value::Null,
+        };
+        let (result, hold) = module.handle_held(action, payload).await;
+        let response = match result {
+            Ok(value) => RpcResponse::ok(id, value),
+            Err(error) => RpcResponse::err(id, error.code, error.message),
+        };
+        Ok((WireResponse::Value(response), hold))
+    }
+
+    fn health_response(&self, id: String) -> RpcResponse {
+        let module_names: Vec<&str> = self.modules.keys().copied().collect();
+        let actions: BTreeMap<&str, &[&str]> = self
+            .modules
+            .iter()
+            .map(|(&name, module)| (name, module.actions()))
+            .collect();
+
+        RpcResponse::ok(
+            id,
+            json!({
+                "status": "ok",
+                "protocol_version": PROTOCOL_VERSION,
+                "sidecar_version": env!("CARGO_PKG_VERSION"),
+                "auth_enabled": self.auth.is_enabled(),
+                "modules": module_names,
+                "actions": actions,
+                "security": self.security_summary,
+            }),
+        )
     }
 
     /// Runs an authenticated request: the built-in health action, or the registered module.
@@ -215,26 +351,7 @@ impl ModuleRegistry {
         payload: Value,
     ) -> (RpcResponse, Option<ReplyHold>) {
         if module_name == "system" && action == "health" {
-            let module_names: Vec<&str> = self.modules.keys().copied().collect();
-            let actions: BTreeMap<&str, &[&str]> = self
-                .modules
-                .iter()
-                .map(|(&name, module)| (name, module.actions()))
-                .collect();
-
-            let health = RpcResponse::ok(
-                id,
-                json!({
-                    "status": "ok",
-                    "protocol_version": PROTOCOL_VERSION,
-                    "sidecar_version": env!("CARGO_PKG_VERSION"),
-                    "auth_enabled": self.auth.is_enabled(),
-                    "modules": module_names,
-                    "actions": actions,
-                    "security": self.security_summary,
-                }),
-            );
-            return (health, None);
+            return (self.health_response(id), None);
         }
 
         let Some(module) = self.modules.get(module_name) else {

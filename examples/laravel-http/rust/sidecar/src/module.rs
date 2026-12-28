@@ -3,9 +3,11 @@
 use bridge_laravel_http::{HttpBatchItem, HttpBridgeError, LaravelHttpBridge};
 use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use laravel_rust_bridge_sidecar::{
-    HeldModuleFuture, ModuleFuture, ReplyHold, RpcError, SidecarModule,
+    HeldModuleFuture, HeldRawModuleFuture, ModuleFuture, RawModuleFuture, ReplyHold, RpcError,
+    SidecarModule,
 };
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +45,21 @@ impl SidecarModule for LaravelHttpModule {
     /// reply's copies of the bodies.
     fn handle_held<'a>(&'a self, action: &'a str, payload: Value) -> HeldModuleFuture<'a> {
         Box::pin(self.run(action, payload))
+    }
+
+    /// Zero-DOM fast path: parses the raw JSON payload directly into `SendBatchPayload` and serializes
+    /// `HttpBatchOutput` straight into `Box<RawValue>`, eliminating double `serde_json::Value` DOM trees.
+    fn handle_raw<'a>(&'a self, action: &'a str, payload: &'a RawValue) -> RawModuleFuture<'a> {
+        Box::pin(async move { self.run_raw(action, payload).await.0 })
+    }
+
+    /// Server hot-path raw-JSON handler keeping the batch's `ReplyHold` alive until the response is flushed.
+    fn handle_raw_held<'a>(
+        &'a self,
+        action: &'a str,
+        payload: &'a RawValue,
+    ) -> Option<HeldRawModuleFuture<'a>> {
+        Some(Box::pin(self.run_raw(action, payload)))
     }
 }
 
@@ -97,6 +114,58 @@ impl LaravelHttpModule {
             message: format!("failed to serialize batch output: {error}"),
         });
         (value, Some(ReplyHold::new(hold)))
+    }
+
+    async fn run_raw(
+        &self,
+        action: &str,
+        payload: &RawValue,
+    ) -> (Result<Box<RawValue>, RpcError>, Option<ReplyHold>) {
+        if action != "send_batch" {
+            return (
+                Err(RpcError {
+                    code: "UNKNOWN_ACTION".to_owned(),
+                    message: format!("unsupported action `laravel-http.{action}`"),
+                }),
+                None,
+            );
+        }
+
+        let parsed: SendBatchPayload = match serde_json::from_str(payload.get()) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return (
+                    Err(RpcError {
+                        code: "INVALID_PAYLOAD".to_owned(),
+                        message: format!("failed to parse send_batch payload: {error}"),
+                    }),
+                    None,
+                );
+            }
+        };
+
+        let (output, hold) = match self
+            .bridge
+            .send_batch_held(parsed.requests, parsed.max_concurrency)
+            .await
+        {
+            Ok(sent) => sent,
+            Err(error) => {
+                return (
+                    Err(RpcError {
+                        code: http_error_code(&error).to_owned(),
+                        message: error.to_string(),
+                    }),
+                    None,
+                );
+            }
+        };
+
+        let raw = serde_json::value::to_raw_value(&output).map_err(|error| RpcError {
+            code: "SERIALIZATION_ERROR".to_owned(),
+            message: format!("failed to serialize batch output: {error}"),
+        });
+        (raw, Some(ReplyHold::new(hold)))
     }
 }
 

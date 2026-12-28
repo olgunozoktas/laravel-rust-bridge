@@ -159,3 +159,79 @@ async fn a_frame_that_is_not_an_envelope_is_an_error() {
         assert!(registry.dispatch_frame(line).await.is_err(), "{line}");
     }
 }
+
+#[tokio::test]
+async fn v080_handle_raw_default_and_raw_held_dispatch_work_end_to_end() {
+    use crate::module::{HeldRawModuleFuture, RawModuleFuture};
+
+    struct RawEchoModule;
+
+    impl SidecarModule for RawEchoModule {
+        fn name(&self) -> &'static str {
+            "raw_echo"
+        }
+
+        fn actions(&self) -> &'static [&'static str] {
+            &["ping"]
+        }
+
+        fn handle<'a>(&'a self, _action: &'a str, _payload: Value) -> ModuleFuture<'a> {
+            Box::pin(async { unreachable!("handle_raw_held must bypass Value DOM") })
+        }
+
+        fn handle_raw<'a>(
+            &'a self,
+            _action: &'a str,
+            payload: &'a RawValue,
+        ) -> RawModuleFuture<'a> {
+            let owned = format!(r#"{{"raw":{}}}"#, payload.get());
+            Box::pin(async move {
+                RawValue::from_string(owned).map_err(|e| RpcError {
+                    code: "SERIALIZATION_ERROR".to_owned(),
+                    message: e.to_string(),
+                })
+            })
+        }
+
+        fn handle_raw_held<'a>(
+            &'a self,
+            action: &'a str,
+            payload: &'a RawValue,
+        ) -> Option<HeldRawModuleFuture<'a>> {
+            Some(Box::pin(async move {
+                (self.handle_raw(action, payload).await, None)
+            }))
+        }
+    }
+
+    // Default handle_raw delegates to handle_held cleanly on EchoModule.
+    let raw_in: &RawValue = serde_json::from_str(r#"{"k":42}"#).expect("valid json");
+    let raw_out = EchoModule.handle_raw("echo", raw_in).await.expect("raw ok");
+    assert_eq!(raw_out.get(), r#"{"k":42}"#);
+
+    // ModuleRegistry::dispatch_frame_wire_held routes RawEchoModule through handle_raw_held without hitting handle().
+    let reg = ModuleRegistry::new(AuthGuard::disabled(), json!({})).register(RawEchoModule);
+    let (wire, hold) = reg
+        .dispatch_frame_wire_held(
+            r#"{"id":"r1","module":"raw_echo","action":"ping","payload":{"n":7}}"#,
+        )
+        .await
+        .expect("wire ok");
+    assert!(hold.is_none());
+    let serialized = serde_json::to_string(&wire).expect("serialize wire");
+    let decoded: Value = serde_json::from_str(&serialized).expect("valid json");
+    assert_eq!(decoded["id"], "r1");
+    assert_eq!(decoded["ok"], true);
+    assert_eq!(decoded["result"]["raw"]["n"], 7);
+
+    // RpcRequest implements Drop zeroization on auth_token without panicking or breaking dispatch().
+    let req = RpcRequest {
+        id: "r2".to_owned(),
+        module: "system".to_owned(),
+        action: "health".to_owned(),
+        auth_token: Some("ephemeral-secret".to_owned()),
+        payload: Value::Null,
+    };
+    let resp = reg.dispatch(req).await;
+    assert!(resp.ok);
+}

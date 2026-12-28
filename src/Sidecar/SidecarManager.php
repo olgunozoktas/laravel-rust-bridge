@@ -34,7 +34,8 @@ final class SidecarManager
 
     public function register(string $name, SidecarEndpointConfig $config): self
     {
-        if (trim($name) === '' || $name === 'default') {
+        $trimmed = trim($name);
+        if ($trimmed === '' || $trimmed === 'default') {
             throw new InvalidArgumentException('Named sidecar connection cannot be empty or "default".');
         }
 
@@ -86,18 +87,23 @@ final class SidecarManager
 
     /**
      * Resolves a persistent (and optionally circuit-broken) transport for "default" or any named sidecar.
+     *
+     * When `$app` is supplied (for example an Octane request sandbox container), `"default"` resolves
+     * `SidecarTransportInterface` from `$app` rather than the root container, preserving sandbox isolation.
      */
-    public function connection(string $name = 'default'): SidecarTransportInterface
+    public function connection(string $name = 'default', ?Application $app = null): SidecarTransportInterface
     {
+        $container = $app ?? $this->app;
+
         if ($name === 'default') {
-            return $this->app->make(SidecarTransportInterface::class);
+            return $container->make(SidecarTransportInterface::class);
         }
 
         if (isset($this->transports[$name])) {
             return $this->transports[$name];
         }
 
-        $config = $this->resolveConfig($name);
+        $config = $this->resolveConfig($name, $container);
         $transport = new SidecarTransport(
             endpoint: $config->endpoint,
             connectTimeoutSeconds: $config->connectTimeoutSeconds,
@@ -153,14 +159,15 @@ final class SidecarManager
         return $results;
     }
 
-    private function resolveConfig(string $name): SidecarEndpointConfig
+    private function resolveConfig(string $name, ?Application $app = null): SidecarEndpointConfig
     {
         if (isset($this->configs[$name])) {
             return $this->configs[$name];
         }
 
+        $container = $app ?? $this->app;
         /** @var ConfigRepository $config */
-        $config = $this->app->make('config');
+        $config = $container->make('config');
         $configured = $config->get('rust_bridge.sidecars', []);
         $raw = is_array($configured) ? ($configured[$name] ?? null) : null;
 
@@ -188,7 +195,7 @@ final class SidecarManager
 
         if (is_array($configured)) {
             foreach ($configured as $name => $raw) {
-                if (is_string($name) && $name !== '' && $name !== 'default' && is_array($raw) && ! isset($all[$name])) {
+                if (is_string($name) && trim($name) !== '' && trim($name) !== 'default' && is_array($raw) && ! isset($all[$name])) {
                     $all[$name] = SidecarEndpointConfig::fromArray($raw);
                 }
             }

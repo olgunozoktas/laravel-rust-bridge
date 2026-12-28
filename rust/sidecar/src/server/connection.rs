@@ -12,7 +12,8 @@ use tokio::sync::watch;
 #[cfg(test)]
 use super::DEFAULT_MAX_RESPONSE_BYTES;
 use super::{GRACEFUL_DRAIN_TIMEOUT, MAX_LINE_BYTES};
-use crate::protocol::{ModuleRegistry, RpcResponse};
+use crate::auth::zeroize_bytes;
+use crate::protocol::{ModuleRegistry, RpcResponse, WireResponse};
 
 /// Initial read/write buffer capacity per persistent client connection (64 KiB).
 const CONNECTION_BUFFER_BYTES: usize = 64 * 1024;
@@ -44,6 +45,16 @@ pub const fn effective_max_response_bytes(requested: usize) -> usize {
 
 const _: () = assert!(MIN_MAX_RESPONSE_BYTES == 512);
 
+/// Computes remaining payload byte capacity inside [`BoundedFrameWriter`] after reserving 1 byte
+/// for the trailing `\n` delimiter (formally verified by AnTT).
+///
+/// @antt requires: max_frame_bytes >= 1 && written + 1 <= max_frame_bytes
+/// @antt ensures: result <= max_frame_bytes && result + written <= max_frame_bytes
+#[must_use]
+pub const fn bounded_frame_remaining_capacity(max_frame_bytes: usize, written: usize) -> usize {
+    (max_frame_bytes - 1) - written
+}
+
 /// Clamps a connection's write timeout against remaining pre-auth or shutdown-drain budget
 /// (formally verified by AnTT).
 ///
@@ -52,6 +63,45 @@ const _: () = assert!(MIN_MAX_RESPONSE_BYTES == 512);
 #[must_use]
 pub const fn effective_write_timeout_ms(idle_ms: u64, cap_ms: u64) -> u64 {
     if cap_ms < idle_ms { cap_ms } else { idle_ms }
+}
+
+/// Per-connection NDJSON byte buffer that volatile-zeroizes its bytes before clearing or dropping
+/// whenever sidecar shared-secret authentication is enabled.
+struct LineBuf {
+    inner: Vec<u8>,
+    zeroize: bool,
+}
+
+impl LineBuf {
+    fn with_capacity(capacity: usize, zeroize: bool) -> Self {
+        Self {
+            inner: Vec::with_capacity(capacity),
+            zeroize,
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.zeroize {
+            zeroize_bytes(&mut self.inner);
+        } else {
+            self.inner.clear();
+        }
+    }
+
+    fn shrink_if_oversized(&mut self) {
+        if self.inner.capacity() > MAX_RETAINED_BUFFER_BYTES {
+            self.clear();
+            self.inner = Vec::with_capacity(CONNECTION_BUFFER_BYTES);
+        }
+    }
+}
+
+impl Drop for LineBuf {
+    fn drop(&mut self) {
+        if self.zeroize {
+            zeroize_bytes(&mut self.inner);
+        }
+    }
 }
 
 fn compute_write_timeout(
@@ -143,12 +193,13 @@ where
     // A connection runs its requests one after another (read a line, then write its answer), so one `BufReader` owns
     // the whole stream and writes pass through it. `tokio::io::split` would add a lock to each read and each write.
     let mut reader = BufReader::with_capacity(CONNECTION_BUFFER_BYTES, stream);
-    let mut line = String::with_capacity(4096);
+    let auth_enabled = registry.is_auth_enabled();
+    let mut line_buf = LineBuf::with_capacity(4096, auth_enabled);
     let mut write_buf = Vec::with_capacity(4096);
     let mut pending_holds = Vec::new();
     let mut consecutive_auth_failures: u8 = 0;
     let mut consecutive_blank_lines: u8 = 0;
-    let mut authenticated = !registry.is_auth_enabled();
+    let mut authenticated = !auth_enabled;
     let pre_auth_deadline = tokio::time::Instant::now() + PRE_AUTH_TIMEOUT.min(idle_timeout);
     let mut drain_deadline: Option<tokio::time::Instant> = None;
     let mut shutdown_closed = false;
@@ -159,12 +210,13 @@ where
             sync_shutdown_deadline(&shutdown, &mut shutdown_closed, &mut drain_deadline)
         {
             // Only finish already-complete buffered frames on shutdown; abort idle sockets and incomplete partial lines.
-            if !reader.buffer().contains(&b'\n') {
+            if !line_buf.inner.ends_with(b"\n") && !reader.buffer().contains(&b'\n') {
                 if let Some(wt) =
                     compute_write_timeout(idle_timeout, authenticated, pre_auth_deadline, Some(dl))
                 {
                     let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
                 }
+                line_buf.clear();
                 pending_holds.clear();
                 break;
             }
@@ -176,6 +228,7 @@ where
             let remaining =
                 pre_auth_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
+                line_buf.clear();
                 pending_holds.clear();
                 break;
             }
@@ -184,98 +237,97 @@ where
         if let Some(dl) = drain_deadline {
             let rem = dl.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
+                line_buf.clear();
                 pending_holds.clear();
                 break;
             }
             read_timeout = read_timeout.min(rem);
         }
 
-        // Strictly cap frame allocation to MAX_LINE_BYTES + 1 before reading from the socket.
-        let max_remaining = (MAX_LINE_BYTES + 1).saturating_sub(line.len()) as u64;
-        let read_result = if drain_deadline.is_some() {
-            tokio::time::timeout(read_timeout, async {
-                let mut bounded = (&mut reader).take(max_remaining);
-                bounded.read_line(&mut line).await
-            })
-            .await
-        } else {
-            tokio::select! {
-                biased;
-                changed = shutdown.changed() => {
-                    if changed.is_err() {
-                        // Treat dropped watch::Sender identically to shutdown so we never spin at 100% CPU.
-                        shutdown_closed = true;
-                    }
-                    if let Some(dl) = sync_shutdown_deadline(
-                        &shutdown,
-                        &mut shutdown_closed,
-                        &mut drain_deadline,
-                    ) {
-                        // Abort idle connections and incomplete partial lines immediately on shutdown.
-                        if !reader.buffer().contains(&b'\n') {
-                            if let Some(wt) = compute_write_timeout(
-                                idle_timeout,
-                                authenticated,
-                                pre_auth_deadline,
-                                Some(dl),
-                            ) {
-                                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
-                            }
-                            pending_holds.clear();
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                res = tokio::time::timeout(read_timeout, async {
+        let mut read_bytes = line_buf.inner.len();
+        if !line_buf.inner.ends_with(b"\n") {
+            // Strictly cap frame allocation to MAX_LINE_BYTES + 1 before reading from the socket.
+            // `read_until(b'\n', &mut Vec<u8>)` is cancel-safe under `tokio::select!` and never rejects
+            // oversized lines that split a multi-byte UTF-8 character at the byte limit.
+            let max_remaining = (MAX_LINE_BYTES + 1).saturating_sub(line_buf.inner.len()) as u64;
+            let read_result = if drain_deadline.is_some() {
+                tokio::time::timeout(read_timeout, async {
                     let mut bounded = (&mut reader).take(max_remaining);
-                    bounded.read_line(&mut line).await
-                }) => res,
-            }
-        };
-
-        let read = match read_result {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(error)) => {
-                if let Some(wt) = compute_write_timeout(
-                    idle_timeout,
-                    authenticated,
-                    pre_auth_deadline,
-                    drain_deadline,
-                ) {
-                    let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                    bounded.read_until(b'\n', &mut line_buf.inner).await
+                })
+                .await
+            } else {
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() {
+                            // Treat dropped watch::Sender identically to shutdown so we never spin at 100% CPU.
+                            shutdown_closed = true;
+                        }
+                        if let Some(dl) = sync_shutdown_deadline(
+                            &shutdown,
+                            &mut shutdown_closed,
+                            &mut drain_deadline,
+                        ) {
+                            // Abort idle connections and incomplete partial lines immediately on shutdown.
+                            if !line_buf.inner.ends_with(b"\n") && !reader.buffer().contains(&b'\n') {
+                                if let Some(wt) = compute_write_timeout(
+                                    idle_timeout,
+                                    authenticated,
+                                    pre_auth_deadline,
+                                    Some(dl),
+                                ) {
+                                    let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                                }
+                                line_buf.clear();
+                                pending_holds.clear();
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    res = tokio::time::timeout(read_timeout, async {
+                        let mut bounded = (&mut reader).take(max_remaining);
+                        bounded.read_until(b'\n', &mut line_buf.inner).await
+                    }) => res,
                 }
-                pending_holds.clear();
-                return Err(error);
-            }
-            Err(_) => {
-                if let Some(wt) = compute_write_timeout(
-                    idle_timeout,
-                    authenticated,
-                    pre_auth_deadline,
-                    drain_deadline,
-                ) {
-                    let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
-                }
-                pending_holds.clear();
-                break;
-            }
-        };
+            };
 
-        if read == 0 {
-            if let Some(wt) = compute_write_timeout(
-                idle_timeout,
-                authenticated,
-                pre_auth_deadline,
-                drain_deadline,
-            ) {
-                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
-            }
-            pending_holds.clear();
-            break;
+            read_bytes = match read_result {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(error)) => {
+                    if let Some(wt) = compute_write_timeout(
+                        idle_timeout,
+                        authenticated,
+                        pre_auth_deadline,
+                        drain_deadline,
+                    ) {
+                        let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                    }
+                    line_buf.clear();
+                    pending_holds.clear();
+                    return Err(error);
+                }
+                Err(_) => {
+                    if let Some(wt) = compute_write_timeout(
+                        idle_timeout,
+                        authenticated,
+                        pre_auth_deadline,
+                        drain_deadline,
+                    ) {
+                        let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                    }
+                    line_buf.clear();
+                    pending_holds.clear();
+                    break;
+                }
+            };
         }
 
-        if line.len() > MAX_LINE_BYTES {
+        // Enforce MAX_LINE_BYTES BEFORE UTF-8 validation so oversized frames splitting a multi-byte
+        // UTF-8 sequence always produce `FRAME_TOO_LARGE`.
+        if line_buf.inner.len() > MAX_LINE_BYTES {
+            line_buf.clear();
             let response = RpcResponse::err(
                 String::new(),
                 "FRAME_TOO_LARGE",
@@ -294,9 +346,46 @@ where
             break;
         }
 
-        let trimmed = line.trim();
+        if read_bytes == 0 {
+            if let Some(wt) = compute_write_timeout(
+                idle_timeout,
+                authenticated,
+                pre_auth_deadline,
+                drain_deadline,
+            ) {
+                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+            }
+            line_buf.clear();
+            pending_holds.clear();
+            break;
+        }
+
+        let line_str = match std::str::from_utf8(&line_buf.inner) {
+            Ok(text) => text,
+            Err(error) => {
+                line_buf.clear();
+                let response = RpcResponse::err(
+                    String::new(),
+                    "MALFORMED_JSON",
+                    format!("invalid UTF-8 in JSON request: {error}"),
+                );
+                let _ = append_response(&mut write_buf, &response, max_response_bytes);
+                if let Some(wt) = compute_write_timeout(
+                    idle_timeout,
+                    authenticated,
+                    pre_auth_deadline,
+                    drain_deadline,
+                ) {
+                    let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                }
+                pending_holds.clear();
+                break;
+            }
+        };
+
+        let trimmed = line_str.trim();
         if trimmed.is_empty() {
-            line.clear();
+            line_buf.clear();
             consecutive_blank_lines = consecutive_blank_lines.saturating_add(1);
             if consecutive_blank_lines >= MAX_CONSECUTIVE_BLANK_LINES {
                 if let Some(wt) = compute_write_timeout(
@@ -326,8 +415,52 @@ where
             continue;
         }
 
+        // Bound in-flight dispatch against the global `drain_deadline` if shutdown is already active
+        // OR arrives while the RPC module is executing, ensuring graceful drain never stalls past deadline.
+        let dispatch_outcome = {
+            let dispatch_fut = registry.dispatch_frame_wire_held(trimmed);
+            tokio::pin!(dispatch_fut);
+
+            if let Some(dl) = drain_deadline {
+                tokio::time::timeout_at(dl, &mut dispatch_fut).await
+            } else {
+                tokio::select! {
+                    biased;
+                    res = &mut dispatch_fut => Ok(res),
+                    changed = shutdown.changed() => {
+                        if changed.is_err() {
+                            shutdown_closed = true;
+                        }
+                        if let Some(dl) = sync_shutdown_deadline(
+                            &shutdown,
+                            &mut shutdown_closed,
+                            &mut drain_deadline,
+                        ) {
+                            tokio::time::timeout_at(dl, &mut dispatch_fut).await
+                        } else {
+                            Ok(dispatch_fut.await)
+                        }
+                    }
+                }
+            }
+        };
+        line_buf.clear();
+
+        let Ok(dispatch_result) = dispatch_outcome else {
+            if let Some(wt) = compute_write_timeout(
+                idle_timeout,
+                authenticated,
+                pre_auth_deadline,
+                drain_deadline,
+            ) {
+                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+            }
+            pending_holds.clear();
+            break;
+        };
+
         // The hold stays alive until the response is flushed: a module can count the reply's bytes until then.
-        let (response, hold) = match registry.dispatch_frame_held(trimmed).await {
+        let (response, hold) = match dispatch_result {
             Ok(dispatched) => dispatched,
             Err(error) => {
                 // A peer that does not speak NDJSON RPC (for example an HTTP request sent to this port) gets one
@@ -350,18 +483,14 @@ where
                 break;
             }
         };
-        line.clear();
 
         // Capture the server's single shared global drain deadline if shutdown occurred during RPC execution.
         let shutting_down =
             sync_shutdown_deadline(&shutdown, &mut shutdown_closed, &mut drain_deadline).is_some();
 
-        let is_unauthorized = response
-            .error
-            .as_ref()
-            .is_some_and(|err| err.code == "UNAUTHORIZED");
+        let is_unauthorized = response.is_unauthorized();
 
-        append_response(&mut write_buf, &response, max_response_bytes)?;
+        append_wire_response(&mut write_buf, &response, max_response_bytes)?;
         drop(response);
         if let Some(h) = hold {
             pending_holds.push(h);
@@ -397,9 +526,7 @@ where
             consecutive_blank_lines = 0;
         }
 
-        if line.capacity() > MAX_RETAINED_BUFFER_BYTES {
-            line = String::with_capacity(CONNECTION_BUFFER_BYTES);
-        }
+        line_buf.shrink_if_oversized();
         if write_buf.is_empty() && write_buf.capacity() > MAX_RETAINED_BUFFER_BYTES {
             write_buf = Vec::with_capacity(CONNECTION_BUFFER_BYTES);
         }
@@ -416,9 +543,16 @@ struct BoundedFrameWriter<'a> {
 
 impl io::Write for BoundedFrameWriter<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let max_payload = self.max_frame_bytes.saturating_sub(1);
         let written = self.buf.len().saturating_sub(self.start_len);
-        // Reserve 1 byte for the trailing '\n' delimiter.
-        if written.saturating_add(data.len()).saturating_add(1) > self.max_frame_bytes {
+        if written > max_payload {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "serialized response exceeds max_response_bytes",
+            ));
+        }
+        let remaining = bounded_frame_remaining_capacity(self.max_frame_bytes, written);
+        if data.len() > remaining {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "serialized response exceeds max_response_bytes",
@@ -438,6 +572,23 @@ fn append_response(
     response: &RpcResponse,
     max_response_bytes: usize,
 ) -> io::Result<()> {
+    append_serializable_response(write_buf, &response.id, response, max_response_bytes)
+}
+
+fn append_wire_response(
+    write_buf: &mut Vec<u8>,
+    response: &WireResponse,
+    max_response_bytes: usize,
+) -> io::Result<()> {
+    append_serializable_response(write_buf, response.id(), response, max_response_bytes)
+}
+
+fn append_serializable_response<T: serde::Serialize>(
+    write_buf: &mut Vec<u8>,
+    response_id: &str,
+    response: &T,
+    max_response_bytes: usize,
+) -> io::Result<()> {
     let max_response_bytes = effective_max_response_bytes(max_response_bytes);
     let start_len = write_buf.len();
     let mut writer = BoundedFrameWriter {
@@ -455,7 +606,7 @@ fn append_response(
             write_buf.truncate(start_len);
             if error.io_error_kind() == Some(io::ErrorKind::WriteZero) {
                 let fallback = RpcResponse::err(
-                    response.id.clone(),
+                    response_id.to_owned(),
                     "RESPONSE_TOO_LARGE",
                     format!("response exceeds {max_response_bytes} byte limit"),
                 );

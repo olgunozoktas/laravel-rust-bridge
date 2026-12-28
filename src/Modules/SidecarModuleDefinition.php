@@ -59,7 +59,7 @@ final readonly class SidecarModuleDefinition implements RustModuleDefinition
 
     public function resolve(Application $app, BridgeContext $context): object
     {
-        $transport = $context->sidecars->connection($this->sidecarConnection);
+        $transport = $context->sidecars->connection($this->sidecarConnection, $app);
 
         return ($this->factory)($app, $transport);
     }

@@ -33,7 +33,7 @@ final class RustBridgeServiceProvider extends ServiceProvider
             /** @var ConfigRepository $config */
             $config = $app->make('config');
             $rawToken = $config->get('rust_bridge.sidecar.auth_token');
-            $authToken = is_string($rawToken) && trim($rawToken) !== '' ? $rawToken : null;
+            $authToken = is_string($rawToken) && trim($rawToken) !== '' ? trim($rawToken) : null;
 
             return new SidecarTransport(
                 endpoint: (string) $config->get('rust_bridge.sidecar.endpoint', 'tcp://127.0.0.1:7878'),
