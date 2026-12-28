@@ -87,3 +87,33 @@ fn v070_utf8_lossy_metrics_matches_from_utf8_lossy_and_serde_json_in_one_pass() 
         assert_eq!(metrics.json_text_len, serialized.len());
     }
 }
+
+#[test]
+fn v080_swar_json_text_len_matches_serde_across_all_byte_lanes() {
+    // Test every ASCII byte (0x00..=0x7F) placed at every lane offset (0..8) inside an 8-byte word
+    // plus unaligned tail lengths (1..16) and large printable-ASCII payloads.
+    for byte in 0u8..=0x7fu8 {
+        for lane in 0..8 {
+            let mut buf = [b'A'; 16];
+            buf[lane] = byte;
+            let text = std::str::from_utf8(&buf).expect("valid ASCII");
+            let expected = serde_json::to_string(text).expect("serialize").len();
+            assert_eq!(
+                json_text_len(text),
+                expected,
+                "mismatch for byte 0x{byte:02x} at lane {lane}"
+            );
+        }
+    }
+
+    // Pure printable ASCII (fast path) and mixed UTF-8 across every alignment offset.
+    let pure_ascii = "abcdefgh01234567!#$%&'()*+,-./:;<=>?@[]^_`{|}~ ".repeat(128);
+    assert_eq!(
+        json_text_len(&pure_ascii),
+        serde_json::to_string(&pure_ascii).unwrap().len()
+    );
+    for prefix_len in 0..16 {
+        let s = format!("{}{}", "x".repeat(prefix_len), "€🦀é\"\\\x07\n");
+        assert_eq!(json_text_len(&s), serde_json::to_string(&s).unwrap().len());
+    }
+}

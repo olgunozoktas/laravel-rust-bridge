@@ -571,3 +571,158 @@ fn v070_unix_socket_bind_lock_serializes_concurrent_acquirers() {
     drop(lock2);
     let _ = std::fs::remove_file(socket_lock_path(&path));
 }
+
+#[tokio::test]
+async fn v080_oversized_multibyte_utf8_emits_frame_too_large_and_invalid_utf8_emits_malformed_json()
+{
+    let registry = Arc::new(ModuleRegistry::new(
+        AuthGuard::disabled(),
+        serde_json::json!({}),
+    ));
+
+    // 1. Frame whose (MAX_LINE_BYTES - 1) ASCII bytes + 3-byte UTF-8 '€' crosses MAX_LINE_BYTES mid-codepoint.
+    {
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let (_tx, shutdown_rx) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+        let task = tokio::spawn(handle_connection(
+            server,
+            Arc::clone(&registry),
+            Duration::from_secs(5),
+            shutdown_rx,
+        ));
+
+        let writer = tokio::spawn(async move {
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut remaining = MAX_LINE_BYTES - 1;
+            while remaining > 0 {
+                let n = remaining.min(chunk.len());
+                if client.write_all(&chunk[..n]).await.is_err() {
+                    break;
+                }
+                remaining -= n;
+            }
+            let _ = client.write_all("€\n".as_bytes()).await;
+            let _ = client.shutdown().await;
+            let mut reply = String::new();
+            let _ = client.read_to_string(&mut reply).await;
+            reply
+        });
+
+        let reply = writer.await.unwrap();
+        task.await.unwrap().unwrap();
+        let decoded: serde_json::Value = serde_json::from_str(reply.trim()).expect("valid JSON");
+        assert_eq!(decoded["ok"], false);
+        assert_eq!(decoded["error"]["code"], "FRAME_TOO_LARGE");
+    }
+
+    // 2. Invalid UTF-8 within MAX_LINE_BYTES emits MALFORMED_JSON cleanly.
+    {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let (_tx, shutdown_rx) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+        let task = tokio::spawn(handle_connection(
+            server,
+            Arc::clone(&registry),
+            Duration::from_secs(5),
+            shutdown_rx,
+        ));
+
+        client.write_all(b"\xff\xfe\xfd\n").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        task.await.unwrap().unwrap();
+        let decoded: serde_json::Value = serde_json::from_str(reply.trim()).expect("valid JSON");
+        assert_eq!(decoded["ok"], false);
+        assert_eq!(decoded["error"]["code"], "MALFORMED_JSON");
+    }
+}
+
+#[tokio::test]
+async fn v080_dispatch_is_bounded_by_drain_deadline_during_shutdown() {
+    struct SlowModule;
+
+    impl crate::module::SidecarModule for SlowModule {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+        fn actions(&self) -> &'static [&'static str] {
+            &["sleep"]
+        }
+        fn handle<'a>(
+            &'a self,
+            _action: &'a str,
+            _payload: serde_json::Value,
+        ) -> crate::module::ModuleFuture<'a> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(serde_json::json!({"ok": true}))
+            })
+        }
+    }
+
+    let registry = Arc::new(
+        ModuleRegistry::new(AuthGuard::disabled(), serde_json::json!({})).register(SlowModule),
+    );
+    let (mut client, server) = tokio::io::duplex(4096);
+    let (shutdown_tx, shutdown_rx) =
+        tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+    let task = tokio::spawn(handle_connection(
+        server,
+        registry,
+        Duration::from_secs(30),
+        shutdown_rx,
+    ));
+
+    client
+        .write_all(b"{\"id\":\"s1\",\"module\":\"slow\",\"action\":\"sleep\"}\n")
+        .await
+        .unwrap();
+
+    // Allow slow RPC to enter dispatch, then trigger shutdown with a 150 ms drain deadline.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = tokio::time::Instant::now();
+    let _ = shutdown_tx.send(Some(started + Duration::from_millis(150)));
+
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("connection must exit promptly at drain_deadline")
+        .unwrap()
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn v080_unix_socket_bind_lock_rejects_symlink_and_enforces_0600_via_fchmod() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // 1. Pre-existing symlink at `<socket>.lock` MUST be rejected (O_NOFOLLOW).
+    let dir = socket_dir("symlink-lock");
+    let sock_path = dir.join("s.sock");
+    let lock_path = socket_lock_path(&sock_path);
+    let target = dir.join("victim.txt");
+    std::fs::write(&target, b"victim").unwrap();
+    std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+
+    let err = UnixSocketBindLock::acquire(&sock_path)
+        .err()
+        .expect("symlink lock path must fail closed");
+    assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+    let _ = std::fs::remove_file(&lock_path);
+    let _ = std::fs::remove_file(&target);
+
+    // 2. Pre-existing regular lock file with permissive 0644 mode is tightened to 0600 via fchmod.
+    std::fs::write(&lock_path, b"").unwrap();
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let lock = UnixSocketBindLock::acquire(&sock_path).expect("owned regular lock succeeds");
+    let mode = std::fs::symlink_metadata(&lock_path).unwrap().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    drop(lock);
+    let _ = std::fs::remove_file(&lock_path);
+
+    // 3. bounded_frame_remaining_capacity contract sanity.
+    assert_eq!(bounded_frame_remaining_capacity(512, 0), 511);
+    assert_eq!(bounded_frame_remaining_capacity(512, 256), 255);
+    assert_eq!(bounded_frame_remaining_capacity(512, 511), 0);
+}

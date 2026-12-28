@@ -65,6 +65,32 @@ final class PipelinedExchange
     }
 
     /**
+     * Computes remaining coalesce capacity in the current write buffer without exceeding `$maxChunk` bytes
+     * (formally verified by AnTT).
+     *
+     * @antt requires: currentLen >= 0 && maxChunk >= 1 && currentLen <= maxChunk
+     * @antt ensures: result >= 0 && result <= maxChunk && (currentLen + result) == maxChunk
+     */
+    public static function remainingCoalesceBytes(int $currentLen, int $maxChunk): int
+    {
+        return $maxChunk - $currentLen;
+    }
+
+    /**
+     * Returns the bounded coalesced write length after optionally appending `$nextFrameLen` within `$maxChunk`
+     * (formally verified by AnTT).
+     *
+     * @antt requires: currentLen >= 0 && nextFrameLen >= 0 && nextFrameLen <= 4194304 && maxChunk >= 1 && maxChunk <= 65536 && currentLen <= maxChunk
+     * @antt ensures: result >= currentLen && result <= maxChunk
+     */
+    public static function coalescedWriteLength(int $currentLen, int $nextFrameLen, int $maxChunk): int
+    {
+        return $nextFrameLen <= ($maxChunk - $currentLen)
+            ? $currentLen + $nextFrameLen
+            : $currentLen;
+    }
+
+    /**
      * Validates that a timeout/cooldown in seconds is finite, strictly positive, and <= 86_400.0 seconds.
      */
     public static function validateTimeoutSeconds(float $seconds, string $label): void
@@ -126,6 +152,7 @@ final class PipelinedExchange
      */
     public static function run(
         $stream,
+        #[\SensitiveParameter]
         array $frames,
         int $maxLineBytes,
         float $timeoutSeconds,
@@ -208,7 +235,10 @@ final class PipelinedExchange
                     } else {
                         $chunk = $frameOffset === 0 ? $frame : substr($frame, $frameOffset);
                         $nextIdx = $frameIdx + 1;
-                        while ($nextIdx < $frameCount && (strlen($chunk) + strlen($frames[$nextIdx])) <= self::WRITE_CHUNK_BYTES) {
+                        while (
+                            $nextIdx < $frameCount
+                            && strlen($frames[$nextIdx]) <= self::remainingCoalesceBytes(strlen($chunk), self::WRITE_CHUNK_BYTES)
+                        ) {
                             $chunk .= $frames[$nextIdx];
                             $nextIdx++;
                         }

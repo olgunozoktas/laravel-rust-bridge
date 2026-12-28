@@ -14,10 +14,12 @@ use Olgun\RustBridge\Sidecar\SidecarTransport;
  */
 final readonly class SidecarEndpointConfig
 {
+    public ?string $authToken;
+
     public function __construct(
         public string $endpoint,
         #[\SensitiveParameter]
-        public ?string $authToken = null,
+        ?string $authToken = null,
         public float $connectTimeoutSeconds = 2.0,
         public float $readTimeoutSeconds = 30.0,
         public bool $persistent = true,
@@ -31,6 +33,9 @@ final readonly class SidecarEndpointConfig
         if (trim($this->endpoint) === '') {
             throw new InvalidArgumentException('Sidecar endpoint cannot be empty.');
         }
+
+        $trimmedToken = $authToken !== null ? trim($authToken) : null;
+        $this->authToken = ($trimmedToken !== null && $trimmedToken !== '') ? $trimmedToken : null;
 
         PipelinedExchange::validateTimeoutSeconds($this->connectTimeoutSeconds, 'Sidecar connectTimeoutSeconds');
         PipelinedExchange::validateTimeoutSeconds($this->readTimeoutSeconds, 'Sidecar readTimeoutSeconds');
@@ -61,7 +66,7 @@ final readonly class SidecarEndpointConfig
     public static function fromArray(array $config): self
     {
         $rawToken = $config['auth_token'] ?? null;
-        $authToken = is_string($rawToken) && trim($rawToken) !== '' ? $rawToken : null;
+        $authToken = is_string($rawToken) && trim($rawToken) !== '' ? trim($rawToken) : null;
         $breaker = is_array($config['circuit_breaker'] ?? null) ? $config['circuit_breaker'] : [];
 
         return new self(
@@ -81,7 +86,7 @@ final readonly class SidecarEndpointConfig
 
     public function hasAuthToken(): bool
     {
-        return $this->authToken !== null && trim($this->authToken) !== '';
+        return $this->authToken !== null;
     }
 
     /**

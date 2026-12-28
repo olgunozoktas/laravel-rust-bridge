@@ -397,21 +397,24 @@ async fn read_single(
     let clamped_ms = policy::clamp_batch_deadline_ms(item_ms, batch_rem_ms);
     let deadline = Duration::from_millis(clamped_ms).min(batch_remaining);
 
-    if let Err(reason) = policy.validate_url_preflight(&raw_url) {
-        let scrubbed_reason =
-            policy::scrub_error_credentials(&reason, &raw_url, &safe_requested_url);
-        return HttpBatchItemResponse {
-            key: item.key,
-            ok: false,
-            status: None,
-            url: safe_requested_url,
-            headers: BTreeMap::new(),
-            body: None,
-            error_kind: Some("policy_blocked".to_owned()),
-            error_message: Some(scrubbed_reason),
-            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-        };
-    }
+    let parsed_url = match policy.validate_url_preflight(&raw_url) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            let scrubbed_reason =
+                policy::scrub_error_credentials(&reason, &raw_url, &safe_requested_url);
+            return HttpBatchItemResponse {
+                key: item.key,
+                ok: false,
+                status: None,
+                url: safe_requested_url,
+                headers: BTreeMap::new(),
+                body: None,
+                error_kind: Some("policy_blocked".to_owned()),
+                error_message: Some(scrubbed_reason),
+                duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
+    };
 
     if let Some(body) = item.body.as_ref()
         && body.len() > policy.max_request_body_bytes
@@ -433,7 +436,9 @@ async fn read_single(
         };
     }
 
-    let mut pending = client::request(method, raw_url.clone());
+    // Pass the canonicalized `url::Url` serialization that passed preflight validation so downstream
+    // HTTP transport parsers see the exact same scheme, authority, and host.
+    let mut pending = client::request(method, parsed_url.as_str().to_owned());
 
     for (name, value) in &item.headers {
         pending = pending.header(name, value);
@@ -1054,8 +1059,7 @@ mod tests {
             output.total_duration_ms
         );
 
-        for idx in 0..5 {
-            let res = &output.responses[idx];
+        for (idx, res) in output.responses.iter().enumerate().take(5) {
             assert_eq!(res.key, format!("slow-{}", idx + 1));
             assert!(res.ok);
             assert_eq!(res.status, Some(200));

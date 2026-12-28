@@ -1,0 +1,37 @@
+# 2026-12-28 — v0.8.0: Stack-Trace Secret Redaction, Half-Closed Socket Probing, Cancel-Safe Framing, Raw-JSON Fast Path & Coupled TLA+ Verification
+
+- **P0-1 — Stack-Trace Secret Redaction (`src/Sidecar/SidecarTransport.php`, `src/Sidecar/PipelinedExchange.php`):**
+  - Annotated `$frame` in `SidecarTransport::exchange()`, `$slice` in `SidecarTransport::writeSliceWithEintrRetry()`, and `$frames` in `PipelinedExchange::run()` with `#[\SensitiveParameter]` so `SidecarTransportException` and `InvalidArgumentException` stack traces never leak plaintext `auth_token` values.
+  - Added Pest reflection + runtime stack-trace verification (`$e->getTrace()` and `$e->getTraceAsString()`) in `tests/Feature/V080HardeningAndRawFramingTest.php`.
+- **P0-2 — Malformed Userinfo Credential Redaction (`examples/laravel-http/rust/core/src/policy.rs`):**
+  - Fixed `redact_url_credentials()` to scan the full remainder after `://` via `rfind('@')` when `Url::parse` fails (instead of truncating at whitespace/control characters before `@`), ensuring URLs like `https://alice:pa ss@bad host/v1` and `https://alice:p\tss@bad host/v2` never leak credentials.
+  - Fixed `scrub_error_credentials()` so `"` and `>` inside userinfo (`https://alice:pa"ss@badhost/v1`, `https://alice:pa>ss@badhost/v1`) never break redaction before `@`, while preserving `@` in clean query strings.
+- **P1-1 — Half-Closed & Trailing-Bytes Persistent Socket Readiness Probe (`src/Sidecar/SidecarTransport.php`):**
+  - Added `SidecarTransport::isStreamReusable()` inside `connect(&$reused)` to inspect `stream_get_meta_data($stream)['unread_bytes'] > 0` AND execute a 0-timeout `stream_select([$stream], null, null, 0, 0)` probe with a scoped `EINTR` handler.
+  - Any `$ready !== 0` (peer FIN/RST after sidecar `idle_timeout` or unsolicited trailing bytes) disconnects and opens a fresh socket with `$reused = false`, ensuring non-idempotent POST RPCs never trip `CircuitBreakerTransport`.
+- **P1-2 — Cancel-Safe `Vec<u8>` Framing, UTF-8/Size Ordering, Zeroization & Drain-Bounded Dispatch (`rust/sidecar/src/server/connection.rs`, `protocol.rs`, `auth.rs`):**
+  - Replaced `line: String` + `read_line(&mut line)` with a volatile-zeroizing `LineBuf` (`Vec<u8>`) + `(&mut reader).take(max_remaining).read_until(b'\n', &mut line_buf.inner)`.
+  - Checked `line_buf.inner.len() > MAX_LINE_BYTES` **before** `std::str::from_utf8()`, guaranteeing `FRAME_TOO_LARGE` across multi-byte UTF-8 boundaries and `MALFORMED_JSON` on invalid in-bound UTF-8.
+  - Made `tokio::select!` with `shutdown.changed()` cancel-safe (`!line_buf.inner.ends_with(b"\n") && !reader.buffer().contains(&b'\n')`), volatile-zeroized `LineBuf` on clear/`Drop` whenever auth is enabled, added `Drop` zeroization on `RpcRequest::auth_token` and `RequestEnvelope::auth_token`, and bounded in-flight `dispatch_frame_wire_held()` against `drain_deadline` via `tokio::time::timeout_at`.
+- **P1-3 — Symlink/TOCTOU-Safe Unix Socket Lock & Fail-Closed Bind (`rust/sidecar/src/server.rs`):**
+  - Hardened `UnixSocketBindLock::acquire()` with `.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)`, `meta.file_type().is_file()`, `meta.uid() == libc::geteuid()`, and fd-level `libc::fchmod(file.as_raw_fd(), 0o600)`.
+  - Removed path-based `chmod(2)` TOCTOU in `bind_private_unix_socket()`, verifying `meta.uid() == geteuid()` and `(meta.mode() & 0o777) == 0o600` after `umask(0o177)` and failing closed (with RAII `SocketFileGuard` cleanup) otherwise.
+- **P1-4 — Scoped `EINTR` Retries, `$timeoutDirty` Ordering & Unbuffered Writes (`src/Sidecar/SidecarTransport.php`):**
+  - Wrapped blocking `fwrite()` and `fgets()` in `writeSliceWithEintrRetry()` / `readChunkWithEintrRetry()` with scoped `set_error_handler()`/`finally { restore_error_handler(); }` + `PipelinedExchange::isInterruptedSystemCall()` retry loops bounded by `$deadlineNs`.
+  - Set `$this->timeoutDirty = true` before `applyRemainingDeadlineTimeout()`, configured `@stream_set_write_buffer($stream, 0)` in `connect()`, and removed redundant per-RPC `@fflush($stream)`.
+- **P2-1 & P2-2 — Octane Sandbox Isolation, Consistent `authToken` Normalization, Trimmed `"default"` Guard & Canonicalized URLs:**
+  - Threaded `?Application $app = null` from `SidecarModuleDefinition::resolve()` into `SidecarManager::connection($name, $app)` (and `BridgeManager::sidecar()`) for Octane request sandbox isolation.
+  - Normalized/trimmed whitespace-only `authToken` consistently across `SidecarEndpointConfig`, `SidecarTransport`, and `RustBridgeServiceProvider`.
+  - Checked `trim($name) === 'default'` in `SidecarManager::register()` and `allNamedConfigs()`.
+  - Passed canonicalized `parsed_url.as_str().to_owned()` to `client::request()` in `examples/laravel-http/rust/core/src/lib.rs`, eliminating URL parser differentials.
+- **Performance Wins (`rust/sidecar`, `examples/laravel-http`):**
+  - Added opt-in `SidecarModule::handle_raw()` / `handle_raw_held()` (`serde_json::value::RawValue`, defaulting to `handle_held` for full backwards compatibility) and implemented zero-DOM `WireResponse` framing in `LaravelHttpModule` to eliminate double `serde_json::Value` copies on large HTTP batches while retaining `ReplyHold` memory budgeting.
+  - Optimized `examples/laravel-http/rust/core/src/budget.rs::json_text_len()` (and `utf8_lossy_metrics()`) with safe 8-byte SWAR printable-ASCII word scanning via `as_chunks::<8>()`.
+- **Formal Verification & Strict Quality Gate:**
+  - Added 3 focused coupled TLA+ models (`MAX_STEPS = 12`, depth 13) under `docs/formal/`:
+    - `ClientConnectionPool.tla` (`client-pool-fixed.cfg`: 441 states / 218 distinct, 0 errors; 5/5 `client-pool-buggy-*.cfg` exit 12)
+    - `UnixSocketBind.tla` (`unix-bind-fixed.cfg`: 242 states / 145 distinct, 0 errors; 4/4 `unix-bind-buggy-*.cfg` exit 12)
+    - `SidecarFramingDrain.tla` (`framing-drain-fixed.cfg`: 1,315 states / 605 distinct, 0 errors; 4/4 `framing-drain-buggy-*.cfg` exit 12)
+    - Plus existing `SidecarPipeline.tla` (`fixed.cfg`: 234,771 states / 44,341 distinct, depth 6, 0 errors; 25/25 `buggy-*.cfg` exit 12) — **41 total invariants, 38/38 buggy counterexamples exit 12**.
+  - Added `@antt` contracts for `bounded_frame_remaining_capacity` (`rust/sidecar/src/server/connection.rs`) and `remainingCoalesceBytes` / `coalescedWriteLength` (`src/Sidecar/PipelinedExchange.php`): **47 AnTT proofs** (18 contracts, 29 arithmetic guards, 0 refused, 0 errors).
+  - Passed `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, **153/153** Rust release workspace tests, release builds of all 3 artifacts (`liblaravel_rust_image_variants.so`, `laravel-rust-http-sidecar`, `laravel-rust-async-fanout-sidecar`), `php -l`, and **227/227** Pest PHP tests (2,298 assertions, 0 skipped, including native `ext-php-rs` FFI suite).

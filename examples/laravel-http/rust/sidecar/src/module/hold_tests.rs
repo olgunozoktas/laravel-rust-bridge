@@ -78,3 +78,39 @@ async fn refusals_return_no_hold() {
         assert!(hold.is_none(), "{action}");
     }
 }
+
+#[tokio::test]
+async fn v080_handle_raw_held_eliminates_value_dom_and_preserves_budget_hold() {
+    let url = body_server().await;
+    let bridge = LaravelHttpBridge::new(5_000, 1_000, "RawHoldTest/1");
+    let module = LaravelHttpModule::new(bridge.clone());
+
+    let raw_str =
+        format!(r#"{{"requests":[{{"key":"a","url":"{url}a"}},{{"key":"b","url":"{url}b"}}]}}"#);
+    let raw_payload: &serde_json::value::RawValue =
+        serde_json::from_str(&raw_str).expect("valid raw json");
+
+    let (result, hold) = module
+        .handle_raw_held("send_batch", raw_payload)
+        .expect("LaravelHttpModule opts into handle_raw_held")
+        .await;
+    let raw_out = result.expect("raw batch ok");
+    let decoded: serde_json::Value = serde_json::from_str(raw_out.get()).expect("valid json");
+    assert_eq!(decoded["responses"][0]["ok"], true);
+    assert_eq!(decoded["responses"][1]["ok"], true);
+    assert!(hold.is_some());
+    assert_eq!(bridge.response_bytes_in_use(), 2 * (76 + 2 * BODY + 2));
+
+    drop(hold);
+    assert_eq!(bridge.response_bytes_in_use(), 0);
+
+    // handle_raw releases budget immediately on return
+    let raw_single = module
+        .handle_raw("send_batch", raw_payload)
+        .await
+        .expect("handle_raw ok");
+    let decoded_single: serde_json::Value =
+        serde_json::from_str(raw_single.get()).expect("valid json");
+    assert_eq!(decoded_single["responses"][0]["ok"], true);
+    assert_eq!(bridge.response_bytes_in_use(), 0);
+}

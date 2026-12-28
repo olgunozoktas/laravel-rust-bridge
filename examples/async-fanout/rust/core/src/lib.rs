@@ -87,7 +87,7 @@ pub async fn run_simulated_io_jobs(
             ((idx as u64).wrapping_mul(2_654_435_761)) ^ delay_ms
         });
         // Periodically yield so large fanout batches do not starve peer RPCs or health checks on small runtimes.
-        if idx > 0 && idx % 1_024 == 0 {
+        if idx > 0 && idx.is_multiple_of(1_024) {
             tokio::task::yield_now().await;
         }
     }
@@ -112,7 +112,7 @@ pub async fn run_simulated_io_jobs(
         let value = joined.map_err(|error| FanoutError::TaskJoin(error.to_string()))?;
         checksum = checksum.wrapping_add(value);
         completed += 1;
-        if completed % 4_096 == 0 {
+        if completed.is_multiple_of(4_096) {
             tokio::task::yield_now().await;
         }
     }

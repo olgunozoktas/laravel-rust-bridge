@@ -54,17 +54,22 @@ final class SidecarTransport implements SidecarPipelineInterface
 
     private int $sequence = 0;
 
+    private readonly ?string $authToken;
+
     public function __construct(
         private readonly string $endpoint,
         private readonly float $connectTimeoutSeconds = 2.0,
         private readonly float $readTimeoutSeconds = 30.0,
         private readonly bool $persistent = true,
         #[\SensitiveParameter]
-        private readonly ?string $authToken = null,
+        ?string $authToken = null,
         private readonly int $maxResponseBytes = self::DEFAULT_MAX_RESPONSE_BYTES,
         private readonly int $maxBatchCalls = self::DEFAULT_MAX_BATCH_CALLS,
         private readonly int $maxBatchResponseBytes = self::DEFAULT_MAX_BATCH_RESPONSE_BYTES,
     ) {
+        $trimmedToken = $authToken !== null ? trim($authToken) : null;
+        $this->authToken = ($trimmedToken !== null && $trimmedToken !== '') ? $trimmedToken : null;
+
         PipelinedExchange::validateTimeoutSeconds($this->connectTimeoutSeconds, 'SidecarTransport connectTimeoutSeconds');
         PipelinedExchange::validateTimeoutSeconds($this->readTimeoutSeconds, 'SidecarTransport readTimeoutSeconds');
 
@@ -104,7 +109,7 @@ final class SidecarTransport implements SidecarPipelineInterface
             'connectTimeoutSeconds' => $this->connectTimeoutSeconds,
             'readTimeoutSeconds' => $this->readTimeoutSeconds,
             'persistent' => $this->persistent,
-            'authToken' => $this->authToken !== null && $this->authToken !== '' ? '[REDACTED]' : null,
+            'authToken' => $this->authToken !== null ? '[REDACTED]' : null,
             'connected' => is_resource($this->stream),
             'sequence' => $this->sequence,
             'maxResponseBytes' => $this->maxResponseBytes,
@@ -288,7 +293,7 @@ final class SidecarTransport implements SidecarPipelineInterface
             'payload' => $payload === [] ? (object) [] : $payload,
         ];
 
-        if ($this->authToken !== null && $this->authToken !== '') {
+        if ($this->authToken !== null) {
             $envelope['auth_token'] = $this->authToken;
         }
 
@@ -433,8 +438,13 @@ final class SidecarTransport implements SidecarPipelineInterface
         return $remaining > $maxChunk ? $maxChunk : $remaining;
     }
 
-    private function exchange(string $frame, string $module, string $action, ?bool &$reused = null): ?string
-    {
+    private function exchange(
+        #[\SensitiveParameter]
+        string $frame,
+        string $module,
+        string $action,
+        ?bool &$reused = null,
+    ): ?string {
         $stream = $this->connect($reused);
         // Only restore full read timeout if a previous call shortened it (0 setsockopt syscalls on common fast path).
         if ($this->timeoutDirty) {
@@ -456,8 +466,8 @@ final class SidecarTransport implements SidecarPipelineInterface
             // Bounded 64 KiB monotonic write loop: eliminates O(N^2) substr() copies and respects $deadlineNs.
             while ($writtenTotal < $totalLength) {
                 if ($writtenTotal > 0) {
-                    $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
                     $this->timeoutDirty = true;
+                    $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
                 }
 
                 $remainingBytes = $totalLength - $writtenTotal;
@@ -466,7 +476,7 @@ final class SidecarTransport implements SidecarPipelineInterface
                     ? $frame
                     : substr($frame, $writtenTotal, $sliceLen);
 
-                $chunkWritten = @fwrite($stream, $slice);
+                $chunkWritten = $this->writeSliceWithEintrRetry($stream, $slice, $deadlineNs, $module, $action);
                 if ($chunkWritten === false || $chunkWritten === 0) {
                     $meta = stream_get_meta_data($stream);
                     $this->disconnect();
@@ -486,25 +496,23 @@ final class SidecarTransport implements SidecarPipelineInterface
                 $writtenTotal += $chunkWritten;
             }
 
-            @fflush($stream);
-
             // Tighten socket timeout before the first fgets() ONLY if the write phase consumed meaningful time
             // (>= 1 ms or >= 5% of budget) or required multiple chunks; fast single-chunk writes keep the
             // already-configured full socket timeout (dropping common-path setsockopt syscalls from 6 -> 0).
             $writeElapsedNs = hrtime(true) - $startNs;
             $tightenThresholdNs = min(1_000_000, intdiv($totalBudgetNs, 20));
             if ($this->timeoutDirty || $writeElapsedNs >= $tightenThresholdNs) {
-                $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
                 $this->timeoutDirty = true;
+                $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
             }
 
             while (true) {
                 if ($chunks > 0) {
-                    $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
                     $this->timeoutDirty = true;
+                    $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
                 }
 
-                $chunk = @fgets($stream, self::READ_CHUNK_BYTES + 1);
+                $chunk = $this->readChunkWithEintrRetry($stream, self::READ_CHUNK_BYTES + 1, $deadlineNs, $module, $action);
                 if ($chunk === false) {
                     $meta = stream_get_meta_data($stream);
                     $this->disconnect();
@@ -559,6 +567,92 @@ final class SidecarTransport implements SidecarPipelineInterface
     }
 
     /**
+     * Writes one frame slice with scoped `EINTR` handling bounded by `$deadlineNs`, without clobbering
+     * `error_get_last()` or leaking `$slice` (containing `auth_token`) into exception stack traces.
+     *
+     * @param  resource  $stream
+     *
+     * @throws SidecarTransportException
+     */
+    private function writeSliceWithEintrRetry(
+        $stream,
+        #[\SensitiveParameter]
+        string $slice,
+        int $deadlineNs,
+        string $module,
+        string $action,
+    ): int|false {
+        while (true) {
+            $warning = null;
+            set_error_handler(static function (int $severity, string $message) use (&$warning): bool {
+                $warning = $message;
+
+                return true;
+            });
+            try {
+                $written = fwrite($stream, $slice);
+            } finally {
+                restore_error_handler();
+            }
+
+            if ($written !== false && $written > 0) {
+                return $written;
+            }
+
+            if (PipelinedExchange::isInterruptedSystemCall($warning)) {
+                $this->timeoutDirty = true;
+                $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
+
+                continue;
+            }
+
+            return $written;
+        }
+    }
+
+    /**
+     * Reads one chunk with scoped `EINTR` handling bounded by `$deadlineNs` without clobbering `error_get_last()`.
+     *
+     * @param  resource  $stream
+     *
+     * @throws SidecarTransportException
+     */
+    private function readChunkWithEintrRetry(
+        $stream,
+        int $maxLength,
+        int $deadlineNs,
+        string $module,
+        string $action,
+    ): string|false {
+        while (true) {
+            $warning = null;
+            set_error_handler(static function (int $severity, string $message) use (&$warning): bool {
+                $warning = $message;
+
+                return true;
+            });
+            try {
+                $chunk = fgets($stream, $maxLength);
+            } finally {
+                restore_error_handler();
+            }
+
+            if ($chunk !== false) {
+                return $chunk;
+            }
+
+            if (PipelinedExchange::isInterruptedSystemCall($warning)) {
+                $this->timeoutDirty = true;
+                $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
+
+                continue;
+            }
+
+            return false;
+        }
+    }
+
+    /**
      * Tightens `$stream`'s timeout to the remaining monotonic deadline, throwing a timeout exception if expired.
      *
      * @param  resource  $stream
@@ -578,6 +672,7 @@ final class SidecarTransport implements SidecarPipelineInterface
             );
         }
 
+        $this->timeoutDirty = true;
         $sec = intdiv($remainingNs, 1_000_000_000);
         $usec = intdiv($remainingNs % 1_000_000_000, 1_000);
         stream_set_timeout($stream, $sec, $sec === 0 ? PipelinedExchange::clampMicros($usec) : $usec);
@@ -604,8 +699,56 @@ final class SidecarTransport implements SidecarPipelineInterface
     }
 
     /**
+     * Probes an idle persistent stream for half-closed peer FIN/RST or unexpected trailing bytes before reuse.
+     *
+     * PHP's `feof()` remains `false` until a read observes EOF; on an idle NDJSON socket, either buffered
+     * `unread_bytes > 0` or readability under a 0-timeout `stream_select()` proves the socket is either
+     * half-closed (e.g., sidecar `idle_timeout` expired) or out-of-sync and must be reconnected fresh.
+     *
+     * @param  resource  $stream
+     */
+    private function isStreamReusable($stream): bool
+    {
+        if (! is_resource($stream) || feof($stream)) {
+            return false;
+        }
+
+        $meta = stream_get_meta_data($stream);
+        if (($meta['unread_bytes'] ?? 0) > 0) {
+            return false;
+        }
+
+        for ($attempt = 0; $attempt < 8; $attempt++) {
+            $read = [$stream];
+            $write = null;
+            $except = null;
+            $warning = null;
+
+            set_error_handler(static function (int $severity, string $message) use (&$warning): bool {
+                $warning = $message;
+
+                return true;
+            });
+            try {
+                $ready = stream_select($read, $write, $except, 0, 0);
+            } finally {
+                restore_error_handler();
+            }
+
+            if ($ready === false && PipelinedExchange::isInterruptedSystemCall($warning)) {
+                continue;
+            }
+
+            return $ready === 0;
+        }
+
+        return false;
+    }
+
+    /**
      * Connects or reuses an active persistent stream, setting `$reused = true` ONLY when an existing live
-     * stream from the current PID was reused (never after `feof()` or a post-fork reconnect).
+     * stream from the current PID passed the half-closed/trailing-bytes probe (never after `feof()`, FIN/RST,
+     * trailing bytes, or a post-fork reconnect).
      *
      * @return resource
      */
@@ -620,7 +763,7 @@ final class SidecarTransport implements SidecarPipelineInterface
             $this->disconnect();
         }
 
-        if (is_resource($this->stream) && ! feof($this->stream)) {
+        if (is_resource($this->stream) && $this->isStreamReusable($this->stream)) {
             $reused = true;
 
             return $this->stream;
@@ -648,6 +791,7 @@ final class SidecarTransport implements SidecarPipelineInterface
         stream_set_blocking($stream, true);
         @stream_set_chunk_size($stream, 65_536);
         @stream_set_read_buffer($stream, 65_536);
+        @stream_set_write_buffer($stream, 0);
         $this->applyFullReadTimeout($stream);
         $this->timeoutDirty = false;
 

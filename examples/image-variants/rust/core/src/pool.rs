@@ -145,15 +145,17 @@ impl VariantPool {
     }
 }
 
+type PendingVariant = (
+    usize,
+    u32,
+    mpsc::Receiver<Result<WebpVariant, ImageVariantError>>,
+);
+
 /// RAII drain guard ensuring every submitted helper task is cancelled and drained before
 /// `render_all_parallel` returns on error or panic, leaving zero orphaned `Arc<DecodedPixels>` tasks.
 struct PendingDrainGuard {
     cancel: Arc<AtomicBool>,
-    pending: Vec<(
-        usize,
-        u32,
-        mpsc::Receiver<Result<WebpVariant, ImageVariantError>>,
-    )>,
+    pending: Vec<PendingVariant>,
 }
 
 impl Drop for PendingDrainGuard {

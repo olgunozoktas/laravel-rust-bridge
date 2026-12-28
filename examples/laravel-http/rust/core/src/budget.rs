@@ -11,17 +11,65 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[inline]
+const fn has_byte(word: u64, byte: u8) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let x = word ^ (LO * (byte as u64));
+    (x.wrapping_sub(LO) & !x & HI) != 0
+}
+
+#[inline]
+const fn word_needs_json_escape_scan(word: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CTRL_MASK: u64 = 0x20 * LO;
+    // Fast-path skips any 8-byte word where every byte is printable ASCII (0x20..=0x7F)
+    // and neither `"` (0x22) nor `\` (0x5C). Any byte >= 0x80 or < 0x20 or `"`/`\`
+    // falls back to exact per-byte escape counting for that 8-byte word only.
+    (word & HI) != 0
+        || (word.wrapping_sub(CTRL_MASK) & HI) != 0
+        || has_byte(word, b'"')
+        || has_byte(word, b'\\')
+}
+
+#[inline]
+const fn json_escape_extra(byte: u8) -> usize {
+    match byte {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 1,
+        0x00..=0x1f => 5,
+        _ => 0,
+    }
+}
+
+/// Counts extra JSON escape bytes beyond `bytes.len()` using SWAR 8-byte word scanning.
+fn json_escape_extra_bytes(bytes: &[u8]) -> usize {
+    let mut extra = 0usize;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        if word_needs_json_escape_scan(word) {
+            for &byte in chunk {
+                extra = extra.saturating_add(json_escape_extra(byte));
+            }
+        }
+    }
+
+    for &byte in remainder {
+        extra = extra.saturating_add(json_escape_extra(byte));
+    }
+
+    extra
+}
+
 /// The length of `text` as a JSON string, with its two quotes, as `serde_json` writes it: `"` and `\` and the
 /// control bytes `\n`, `\r`, `\t`, `\b`, `\f` take 2 bytes; the other control bytes take 6 (`\u00XX`).
 pub(crate) fn json_text_len(text: &str) -> usize {
-    2 + text
-        .bytes()
-        .map(|byte| match byte {
-            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
-            0x00..=0x1f => 6,
-            _ => 1,
-        })
-        .sum::<usize>()
+    let bytes = text.as_bytes();
+    2usize
+        .saturating_add(bytes.len())
+        .saturating_add(json_escape_extra_bytes(bytes))
 }
 
 /// Exact lossy UTF-8 byte length and JSON-encoded string length computed in one UTF-8 pass.
@@ -43,13 +91,9 @@ pub(crate) fn utf8_lossy_metrics(bytes: &[u8]) -> Utf8LossyMetrics {
     for chunk in bytes.utf8_chunks() {
         let valid = chunk.valid();
         lossy_len = lossy_len.saturating_add(valid.len());
-        for byte in valid.bytes() {
-            json_len = json_len.saturating_add(match byte {
-                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
-                0x00..=0x1f => 6,
-                _ => 1,
-            });
-        }
+        json_len = json_len
+            .saturating_add(valid.len())
+            .saturating_add(json_escape_extra_bytes(valid.as_bytes()));
         if !chunk.invalid().is_empty() {
             let rep_len = char::REPLACEMENT_CHARACTER.len_utf8();
             lossy_len = lossy_len.saturating_add(rep_len);

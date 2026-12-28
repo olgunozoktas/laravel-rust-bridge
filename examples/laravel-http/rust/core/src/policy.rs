@@ -209,9 +209,9 @@ impl OutboundHttpPolicy {
 
 /// Removes any embedded `user:pass@` credentials from a URL before placing it in response metadata.
 ///
-/// Falls back to scanning up to whitespace/control characters with `rfind('@')` when `Url::parse`
-/// fails (for example `https://alice:p?secret@badhost/v1` or `https://alice:secret@bad host/v1`),
-/// ensuring malformed URLs with `/`, `?`, or `#` in userinfo never leak credentials.
+/// Falls back to scanning the full remainder after `://` with `rfind('@')` when `Url::parse` fails
+/// (for example `https://alice:pa ss@bad host/v1` or `https://alice:p?secret@badhost/v1`), ensuring
+/// malformed URLs with whitespace, control characters, `/`, `?`, or `#` in userinfo never leak secrets.
 #[must_use]
 pub(crate) fn redact_url_credentials(raw_url: &str) -> String {
     if let Ok(mut parsed) = Url::parse(raw_url) {
@@ -224,18 +224,14 @@ pub(crate) fn redact_url_credentials(raw_url: &str) -> String {
     }
 
     // Fallback raw stripper for unparseable URLs containing `scheme://userinfo@host...`.
-    // Scan up to whitespace/control chars (NOT `/`, `?`, `#`) so credentials containing `/`, `?`, or `#`
-    // before `@` are always redacted.
+    // Do NOT truncate at whitespace/control chars before `rfind('@')` so passwords containing
+    // spaces or control characters (e.g. `https://alice:pa ss@bad host/v1`) are always redacted.
     let Some(sep_idx) = raw_url.find("://") else {
         return raw_url.to_owned();
     };
     let auth_start = sep_idx + 3;
     let rest = &raw_url[auth_start..];
-    let token_end = rest
-        .find(|c: char| c.is_whitespace() || c.is_control())
-        .unwrap_or(rest.len());
-    let candidate = &rest[..token_end];
-    let Some(at_idx) = candidate.rfind('@') else {
+    let Some(at_idx) = rest.rfind('@') else {
         return raw_url.to_owned();
     };
 
@@ -248,9 +244,10 @@ pub(crate) fn redact_url_credentials(raw_url: &str) -> String {
 /// Scrubs any embedded `scheme://user:pass@` credentials from client error messages.
 ///
 /// First replaces exact occurrences of `raw_url` with `safe_url`, then inspects every `://` URL
-/// token up to whitespace/control characters: valid URLs without credentials are preserved verbatim
-/// (so `@` inside query parameters is never corrupted), while URLs with credentials or malformed
-/// URLs that fail `Url::parse` (such as `https://alice:p?secret@badhost/v1`) strip up to `rfind('@')`.
+/// token up to whitespace/control characters (without terminating early on `"` or `>` inside
+/// userinfo): valid URLs without credentials are preserved verbatim (so `@` inside query parameters
+/// is never corrupted), while URLs with credentials or malformed URLs that fail `Url::parse`
+/// (such as `https://alice:pa"ss@badhost/v1` or `https://alice:p?secret@badhost/v1`) strip up to `rfind('@')`.
 #[must_use]
 pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &str) -> String {
     let mut cleaned = if !raw_url.is_empty() && raw_url != safe_url {
@@ -273,7 +270,7 @@ pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &s
 
         let rest = &cleaned[auth_start..];
         let token_end_rel = rest
-            .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '>'))
+            .find(|c: char| c.is_whitespace() || c.is_control())
             .unwrap_or(rest.len());
         let token = &rest[..token_end_rel];
         let full_token = &cleaned[scheme_start..auth_start + token_end_rel];
@@ -798,5 +795,54 @@ mod tests {
             let ip: IpAddr = raw.parse().expect("valid IPv6");
             assert!(!is_blocked_ip(ip), "expected {raw} to remain allowed");
         }
+    }
+
+    #[test]
+    fn v080_redacts_whitespace_and_quote_angle_userinfo_credentials() {
+        // P0-2: Whitespace/control chars inside malformed userinfo must NOT stop scanning before `@`.
+        for (raw, expected) in [
+            ("https://alice:pa ss@bad host/v1", "https://bad host/v1"),
+            ("https://alice:p\tss@bad host/v2", "https://bad host/v2"),
+        ] {
+            let redacted = redact_url_credentials(raw);
+            assert!(!redacted.contains("alice"), "{redacted}");
+            assert!(!redacted.contains("ss@"), "{redacted}");
+            assert_eq!(redacted, expected);
+
+            let err = format!("invalid URL ({raw}): invalid host");
+            let scrubbed = scrub_error_credentials(&err, raw, &redacted);
+            assert!(!scrubbed.contains("alice"), "{scrubbed}");
+            assert!(!scrubbed.contains("ss@"), "{scrubbed}");
+            assert!(scrubbed.contains(expected), "{scrubbed}");
+        }
+
+        // P0-2: `"` and `>` inside userinfo must NOT break redaction before `@` even without raw_url.
+        for (raw, leaked, expected_host_path) in [
+            (
+                "https://alice:pa\"ss@badhost/v1",
+                "pa\"ss",
+                "https://badhost/v1",
+            ),
+            (
+                "https://alice:pa>ss@badhost/v1",
+                "pa>ss",
+                "https://badhost/v1",
+            ),
+        ] {
+            let redacted = redact_url_credentials(raw);
+            assert!(!redacted.contains(leaked), "leaked in redact: {redacted}");
+            assert!(!redacted.contains("alice:"), "leaked user: {redacted}");
+            assert_eq!(redacted, expected_host_path);
+
+            let err_msg = format!("failed requesting \"{raw}\" (timeout)");
+            let scrubbed = scrub_error_credentials(&err_msg, "", "");
+            assert!(!scrubbed.contains(leaked), "leaked in scrub: {scrubbed}");
+            assert!(!scrubbed.contains("alice:"), "leaked user: {scrubbed}");
+        }
+
+        // Clean quoted/bracketed URL with `@` in query string and NO credentials stays intact.
+        let clean_quoted =
+            "failed requesting \"https://api.example.com/users?email=bob@example.com\" timeout";
+        assert_eq!(scrub_error_credentials(clean_quoted, "", ""), clean_quoted);
     }
 }

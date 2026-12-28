@@ -12,12 +12,15 @@ pub mod server;
 
 pub use auth::{AuthGuard, constant_time_eq};
 pub use cli::{COMMON_USAGE, CommonOptions, DEFAULT_WORKER_THREADS};
-pub use module::{HeldModuleFuture, ModuleFuture, ReplyHold, SidecarModule};
+pub use module::{
+    HeldModuleFuture, HeldRawModuleFuture, ModuleFuture, RawModuleFuture, ReplyHold, SidecarModule,
+};
 pub use protocol::{ModuleRegistry, PROTOCOL_VERSION, RpcError, RpcRequest, RpcResponse};
 #[cfg(unix)]
 pub use server::serve_unix;
 pub use server::{
     DEFAULT_MAX_RESPONSE_BYTES, MAX_CONNECTIONS, MAX_LINE_BYTES, MIN_MAX_RESPONSE_BYTES,
-    ServerConfig, effective_max_connections, effective_max_response_bytes,
-    effective_write_timeout_ms, serve_tcp, serve_with_config, validate_tcp_bind_policy,
+    ServerConfig, bounded_frame_remaining_capacity, effective_max_connections,
+    effective_max_response_bytes, effective_write_timeout_ms, serve_tcp, serve_with_config,
+    validate_tcp_bind_policy,
 };

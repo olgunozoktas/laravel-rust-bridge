@@ -176,9 +176,9 @@ final class BridgeManager
     /**
      * Resolves the default sidecar transport or any named sidecar transport.
      */
-    public function sidecar(string $name = 'default'): SidecarTransportInterface
+    public function sidecar(string $name = 'default', ?Application $app = null): SidecarTransportInterface
     {
-        return $this->sidecars->connection($name);
+        return $this->sidecars->connection($name, $app);
     }
 
     /**

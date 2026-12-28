@@ -226,10 +226,7 @@ fn run_http_server(listen: &str) -> ExitCode {
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 8192];
                 // Support HTTP/1.1 keep-alive so connection-pooled clients can reuse sockets.
-                loop {
-                    let Ok(n) = socket.read(&mut buf).await else {
-                        break;
-                    };
+                while let Ok(n) = socket.read(&mut buf).await {
                     if n == 0 {
                         break;
                     }
