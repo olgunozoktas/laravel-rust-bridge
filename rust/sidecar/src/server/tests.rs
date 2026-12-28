@@ -726,3 +726,219 @@ fn v080_unix_socket_bind_lock_rejects_symlink_and_enforces_0600_via_fchmod() {
     assert_eq!(bounded_frame_remaining_capacity(512, 256), 255);
     assert_eq!(bounded_frame_remaining_capacity(512, 511), 0);
 }
+
+#[tokio::test]
+async fn v090_raw_value_with_newlines_cannot_inject_ndjson_frames_and_bounded_writer_rejects_crlf()
+{
+    use serde_json::value::RawValue;
+
+    struct PrettyRawModule;
+
+    impl crate::module::SidecarModule for PrettyRawModule {
+        fn name(&self) -> &'static str {
+            "pretty"
+        }
+        fn actions(&self) -> &'static [&'static str] {
+            &["inject"]
+        }
+        fn handle<'a>(
+            &'a self,
+            _action: &'a str,
+            _payload: serde_json::Value,
+        ) -> crate::module::ModuleFuture<'a> {
+            Box::pin(async { unreachable!("handle_raw_held should be invoked") })
+        }
+        fn handle_raw<'a>(
+            &'a self,
+            _action: &'a str,
+            _payload: &'a RawValue,
+        ) -> crate::module::RawModuleFuture<'a> {
+            // Pretty-printed JSON with raw \r\n and a nested object that resembles an injected frame.
+            let pretty =
+                "{\r\n  \"id\": \"forged\",\r\n  \"ok\": true,\n  \"result\": {\"spoofed\": 1}\n}";
+            Box::pin(async move {
+                RawValue::from_string(pretty.to_owned()).map_err(|e| crate::protocol::RpcError {
+                    code: "SERIALIZATION_ERROR".to_owned(),
+                    message: e.to_string(),
+                })
+            })
+        }
+        fn handle_raw_held<'a>(
+            &'a self,
+            action: &'a str,
+            payload: &'a RawValue,
+        ) -> Option<crate::module::HeldRawModuleFuture<'a>> {
+            Some(Box::pin(async move {
+                (self.handle_raw(action, payload).await, None)
+            }))
+        }
+    }
+
+    // 1. Direct BoundedFrameWriter check rejects any raw '\n' or '\r' inside WireResponse::Raw
+    //    and leaves write_buf cleanly truncated to its prior length.
+    for raw_with_nl in ["{\n\"a\":1}", "{\r\"a\":1}", "{\"a\":\r\n1}"] {
+        let raw = RawValue::from_string(raw_with_nl.to_owned()).expect("valid JSON with CR/LF");
+        let wire = crate::protocol::WireResponse::Raw(crate::protocol::RawRpcResponse {
+            id: "r1".to_owned(),
+            ok: true,
+            result: raw,
+        });
+        let mut buf = b"prefix".to_vec();
+        let err = super::connection::append_wire_response(&mut buf, &wire, 4096)
+            .expect_err("BoundedFrameWriter must reject raw CR/LF bytes");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(buf, b"prefix", "write_buf must be truncated on rejection");
+    }
+
+    // 2. End-to-end connection dispatch compacts pretty-printed RawValue into strictly ONE NDJSON line.
+    let registry = Arc::new(
+        ModuleRegistry::new(AuthGuard::disabled(), serde_json::json!({})).register(PrettyRawModule),
+    );
+    let (mut client, server) = tokio::io::duplex(8192);
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+    let task = tokio::spawn(handle_connection(
+        server,
+        registry,
+        Duration::from_secs(5),
+        shutdown_rx,
+    ));
+
+    client
+        .write_all(b"{\"id\":\"real-1\",\"module\":\"pretty\",\"action\":\"inject\"}\n")
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+
+    let mut wire_bytes = Vec::new();
+    client.read_to_end(&mut wire_bytes).await.unwrap();
+    task.await.unwrap().unwrap();
+
+    assert!(wire_bytes.ends_with(b"\n"), "NDJSON reply must end with LF");
+    let lines: Vec<&[u8]> = wire_bytes
+        .split(|&b| b == b'\n')
+        .filter(|slice| !slice.is_empty())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "pretty-printed RawValue must NEVER emit >1 NDJSON line: {:?}",
+        String::from_utf8_lossy(&wire_bytes)
+    );
+    assert!(
+        !lines[0].contains(&b'\r'),
+        "emitted NDJSON frame must not contain raw CR"
+    );
+    let decoded: serde_json::Value = serde_json::from_slice(lines[0]).expect("valid single JSON");
+    assert_eq!(decoded["id"], "real-1");
+    assert_eq!(decoded["ok"], true);
+    assert_eq!(decoded["result"]["result"]["spoofed"], 1);
+}
+
+#[tokio::test]
+async fn v090_zeroizing_buf_reader_and_line_buf_scrub_secrets_on_consume_and_clear() {
+    use std::pin::Pin;
+    use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+
+    let secret = b"TOP_SECRET_AUTH_TOKEN_9876543210\n";
+    let mut reader = super::connection::ZeroizingBufReader::with_capacity(128, &secret[..], true);
+
+    let filled = reader.fill_buf().await.unwrap();
+    assert_eq!(filled, &secret[..]);
+    assert!(
+        reader
+            .raw_backing_slice()
+            .windows(b"TOP_SECRET".len())
+            .any(|w| w == b"TOP_SECRET"),
+        "secret present before consume"
+    );
+
+    Pin::new(&mut reader).consume(secret.len());
+    assert!(
+        reader.raw_backing_slice().iter().all(|&b| b == 0),
+        "consumed bytes in ZeroizingBufReader backing slice must be volatile-zeroized"
+    );
+
+    // LineBuf growth and clear scrub bytes cleanly.
+    let mut line_buf = super::connection::LineBuf::with_capacity(16, true);
+    line_buf.extend_from_slice(b"SECRET_PART_1_");
+    line_buf.extend_from_slice(b"SECRET_PART_2_FORCES_GROWTH");
+    assert_eq!(
+        &line_buf.inner,
+        b"SECRET_PART_1_SECRET_PART_2_FORCES_GROWTH"
+    );
+    let old_len = line_buf.inner.len();
+    line_buf.clear();
+    assert!(line_buf.inner.is_empty());
+    // Inspect still-allocated spare capacity (safe, defined Rust) to confirm volatile zeroization.
+    let spare = &line_buf.inner.spare_capacity_mut()[..old_len];
+    for byte in spare {
+        assert_eq!(unsafe { byte.assume_init() }, 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn v090_socket_file_guard_drop_acquires_bind_lock_and_fails_closed_when_locked() {
+    let dir = socket_dir("guard-lock");
+    let sock_path = dir.join("s.sock");
+    let lock_path = socket_lock_path(&sock_path);
+
+    let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    let guard = SocketFileGuard::new(sock_path.clone()).unwrap();
+
+    // Hold the sibling `<socket>.lock` (simulating a restarting server inside bind critical section).
+    let held_lock = UnixSocketBindLock::acquire(&sock_path).unwrap();
+    drop(guard);
+    assert!(
+        sock_path.exists(),
+        "SocketFileGuard::drop must NOT unlink when another holder owns UnixSocketBindLock"
+    );
+    drop(held_lock);
+
+    // When unlocked, dropping SocketFileGuard acquires the lock, verifies (dev, ino), and unlinks.
+    let guard2 = SocketFileGuard::new(sock_path.clone()).unwrap();
+    drop(guard2);
+    assert!(
+        !sock_path.exists(),
+        "SocketFileGuard::drop must unlink its own socket when lock is free"
+    );
+    let _ = std::fs::remove_file(&lock_path);
+}
+
+#[tokio::test]
+async fn v090_invalid_request_id_closes_connection_immediately() {
+    let registry = Arc::new(ModuleRegistry::new(
+        AuthGuard::disabled(),
+        serde_json::json!({}),
+    ));
+    let (mut client, server) = tokio::io::duplex(4096);
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+    let task = tokio::spawn(handle_connection(
+        server,
+        registry,
+        Duration::from_secs(5),
+        shutdown_rx,
+    ));
+
+    let oversized_id = "x".repeat(crate::protocol::MAX_REQUEST_ID_BYTES + 1);
+    let bad_frame = format!(
+        "{{\"id\":\"{oversized_id}\",\"module\":\"system\",\"action\":\"health\"}}\n\
+         {{\"id\":\"r2\",\"module\":\"system\",\"action\":\"health\"}}\n"
+    );
+    client.write_all(bad_frame.as_bytes()).await.unwrap();
+
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    task.await.unwrap().unwrap();
+
+    let lines: Vec<&str> = reply.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "connection must close after INVALID_REQUEST_ID without processing subsequent frames: {reply}"
+    );
+    let decoded: serde_json::Value = serde_json::from_str(lines[0]).expect("valid JSON");
+    assert_eq!(decoded["id"], "");
+    assert_eq!(decoded["ok"], false);
+    assert_eq!(decoded["error"]["code"], "INVALID_REQUEST_ID");
+}

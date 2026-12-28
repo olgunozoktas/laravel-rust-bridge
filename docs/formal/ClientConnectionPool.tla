@@ -41,18 +41,24 @@ VARIABLES
     circuitState,
     \* Whether Octane WorkerStopping was dispatched
     workerStopping,
+    \* Named sidecar Octane sandbox isolation state:
+    rootNamedEndpoint,
+    sandboxATransport,
+    sandboxBObservedEndpoint,
     \* Diagnostic violation latches
     reusedDirtyOrHalfClosed,
     staleShortTimeoutObserved,
     circuitTrippedOnIdleFin,
-    eintrFailedPrematurely
+    eintrFailedPrematurely,
+    sandboxCrossTenantPoisoned
 
 vars == <<
     step, sockState, phpFeofFlag, sockTimeout, timeoutDirty,
     phase, idempotent, reused, serverExecutedCount, eintrSeen,
     deadlineRem, circuitState, workerStopping,
+    rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
     reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
-    circuitTrippedOnIdleFin, eintrFailedPrematurely
+    circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
 >>
 
 TypeOK ==
@@ -69,10 +75,14 @@ TypeOK ==
     /\ deadlineRem \in 0..3
     /\ circuitState \in {"closed", "open"}
     /\ workerStopping \in BOOLEAN
+    /\ rootNamedEndpoint \in {"none", "root", "tenantA"}
+    /\ sandboxATransport \in {"none", "tenantA_open", "closed"}
+    /\ sandboxBObservedEndpoint \in {"none", "tenantB", "tenantA"}
     /\ reusedDirtyOrHalfClosed \in BOOLEAN
     /\ staleShortTimeoutObserved \in BOOLEAN
     /\ circuitTrippedOnIdleFin \in BOOLEAN
     /\ eintrFailedPrematurely \in BOOLEAN
+    /\ sandboxCrossTenantPoisoned \in BOOLEAN
 
 Init ==
     /\ step = 0
@@ -88,10 +98,14 @@ Init ==
     /\ deadlineRem = 3
     /\ circuitState = "closed"
     /\ workerStopping = FALSE
+    /\ rootNamedEndpoint = "none"
+    /\ sandboxATransport = "none"
+    /\ sandboxBObservedEndpoint = "none"
     /\ reusedDirtyOrHalfClosed = FALSE
     /\ staleShortTimeoutObserved = FALSE
     /\ circuitTrippedOnIdleFin = FALSE
     /\ eintrFailedPrematurely = FALSE
+    /\ sandboxCrossTenantPoisoned = FALSE
 
 \* Environment: sidecar idle_timeout sends TCP FIN while PHP worker is idle between requests.
 ServerIdleTimeoutFin ==
@@ -106,8 +120,9 @@ ServerIdleTimeoutFin ==
     /\ UNCHANGED <<
         sockTimeout, timeoutDirty, phase, idempotent, reused,
         serverExecutedCount, eintrSeen, deadlineRem, circuitState,
-        workerStopping, reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
-        circuitTrippedOnIdleFin, eintrFailedPrematurely
+        workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
+        reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
+        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
         >>
 
 \* Environment: peer pushes unexpected trailing bytes onto idle socket.
@@ -121,8 +136,9 @@ ServerInjectTrailingBytes ==
     /\ UNCHANGED <<
         phpFeofFlag, sockTimeout, timeoutDirty, phase, idempotent, reused,
         serverExecutedCount, eintrSeen, deadlineRem, circuitState,
-        workerStopping, reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
-        circuitTrippedOnIdleFin, eintrFailedPrematurely
+        workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
+        reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
+        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
         >>
 
 \* Client begins an RPC (either non-idempotent POST or idempotent GET).
@@ -140,11 +156,12 @@ StartCall(isIdem) ==
     /\ deadlineRem' = 3
     /\ UNCHANGED <<
         sockState, phpFeofFlag, sockTimeout, timeoutDirty, circuitState,
-        workerStopping, reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
-        circuitTrippedOnIdleFin, eintrFailedPrematurely
+        workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
+        reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
+        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
         >>
 
-\* SidecarTransport::connect(&$reused): probe existing stream via unread_bytes + 0-timeout stream_select.
+\* SidecarTransport::connect(&$reused): probe existing stream via unread_bytes + non-blocking STREAM_PEEK.
 ConnectOrReuse ==
     /\ step < MAX_STEPS
     /\ phase = "probing"
@@ -169,8 +186,8 @@ ConnectOrReuse ==
             /\ UNCHANGED <<sockState, phpFeofFlag, sockTimeout, timeoutDirty>>
        ELSE IF sockState \in {"server_fin_unread", "trailing_bytes"}
        THEN
-            \* Fixed: unread_bytes > 0 or stream_select(0,0) !== 0 detects half-closed FIN or trailing bytes
-            \* and reconnects cleanly with reused = FALSE.
+            \* Fixed: unread_bytes > 0 or non-blocking STREAM_PEEK detects half-closed FIN/RST or trailing bytes
+            \* and reconnects cleanly with reused = FALSE (zero FD_SETSIZE limit).
             /\ sockState' = "open"
             /\ phpFeofFlag' = FALSE
             /\ sockTimeout' = "full"
@@ -188,7 +205,8 @@ ConnectOrReuse ==
             /\ UNCHANGED <<sockState, phpFeofFlag, reusedDirtyOrHalfClosed>>
     /\ UNCHANGED <<
         idempotent, serverExecutedCount, eintrSeen, deadlineRem,
-        circuitState, workerStopping, circuitTrippedOnIdleFin, eintrFailedPrematurely
+        circuitState, workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
+        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
         >>
 
 \* Multi-chunk write or EINTR tightens socket timeout to remaining deadline.
@@ -219,7 +237,10 @@ WriteChunkAndTighten ==
                 sockState, phpFeofFlag, circuitState, eintrSeen,
                 circuitTrippedOnIdleFin, eintrFailedPrematurely
                 >>
-    /\ UNCHANGED <<idempotent, reused, workerStopping, reusedDirtyOrHalfClosed, staleShortTimeoutObserved>>
+    /\ UNCHANGED <<
+        idempotent, reused, workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
+        reusedDirtyOrHalfClosed, staleShortTimeoutObserved, sandboxCrossTenantPoisoned
+        >>
 
 \* EINTR arrives during blocking fwrite() or fgets() while deadline budget remains.
 EintrInterrupt ==
@@ -247,7 +268,9 @@ EintrInterrupt ==
             /\ UNCHANGED <<sockState, phpFeofFlag, phase, circuitState, eintrFailedPrematurely>>
     /\ UNCHANGED <<
         idempotent, reused, serverExecutedCount, workerStopping,
-        reusedDirtyOrHalfClosed, staleShortTimeoutObserved, circuitTrippedOnIdleFin
+        rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
+        reusedDirtyOrHalfClosed, staleShortTimeoutObserved, circuitTrippedOnIdleFin,
+        sandboxCrossTenantPoisoned
         >>
 
 \* Mid-flight disconnect AFTER server already executed the RPC on a reused socket.
@@ -279,8 +302,9 @@ MidFlightDropAfterServerExec ==
             /\ UNCHANGED reused
     /\ UNCHANGED <<
         idempotent, serverExecutedCount, eintrSeen, deadlineRem,
-        workerStopping, reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
-        circuitTrippedOnIdleFin, eintrFailedPrematurely
+        workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
+        reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
+        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
         >>
 
 \* Normal reply received; `finally` restores full read timeout whenever timeoutDirty is TRUE.
@@ -295,11 +319,72 @@ CompleteReply ==
     /\ UNCHANGED <<
         sockState, phpFeofFlag, idempotent, reused, serverExecutedCount,
         eintrSeen, deadlineRem, circuitState, workerStopping,
+        rootNamedEndpoint, sandboxATransport, sandboxBObservedEndpoint,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
-        circuitTrippedOnIdleFin, eintrFailedPrematurely
+        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
         >>
 
-\* Octane WorkerStopping event tears down all cached persistent sockets.
+\* Octane Sandbox A overrides named sidecar `billing` to Tenant A.
+SandboxAResolveNamedSidecar ==
+    /\ step < MAX_STEPS
+    /\ phase = "idle"
+    /\ ~workerStopping
+    /\ sandboxATransport = "none"
+    /\ step' = step + 1
+    /\ IF MODEL_MODE = "buggy-octane-sandbox-poison"
+       THEN
+            \* Buggy: caches Sandbox A's transport/config into root SidecarManager::$transports/$configs!
+            /\ rootNamedEndpoint' = "tenantA"
+            /\ sandboxATransport' = "tenantA_open"
+       ELSE
+            \* Fixed: isolates Sandbox A strictly in WeakMap<Application, array>; root stays untouched!
+            /\ sandboxATransport' = "tenantA_open"
+            /\ UNCHANGED rootNamedEndpoint
+    /\ UNCHANGED <<
+        sockState, phpFeofFlag, sockTimeout, timeoutDirty, phase, idempotent, reused,
+        serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
+        sandboxBObservedEndpoint, reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
+        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
+        >>
+
+\* Octane RequestTerminated for Sandbox A disconnects its isolated transport without touching root socket.
+OctaneRequestTerminatedSandboxA ==
+    /\ step < MAX_STEPS
+    /\ phase = "idle"
+    /\ sandboxATransport = "tenantA_open"
+    /\ step' = step + 1
+    /\ sandboxATransport' = "closed"
+    /\ UNCHANGED <<
+        sockState, phpFeofFlag, sockTimeout, timeoutDirty, phase, idempotent, reused,
+        serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
+        rootNamedEndpoint, sandboxBObservedEndpoint, reusedDirtyOrHalfClosed,
+        staleShortTimeoutObserved, circuitTrippedOnIdleFin, eintrFailedPrematurely,
+        sandboxCrossTenantPoisoned
+        >>
+
+\* Octane Sandbox B resolves named sidecar `billing` (configured for Tenant B).
+SandboxBResolveNamedSidecar ==
+    /\ step < MAX_STEPS
+    /\ phase = "idle"
+    /\ ~workerStopping
+    /\ sandboxBObservedEndpoint = "none"
+    /\ step' = step + 1
+    /\ IF rootNamedEndpoint = "tenantA"
+       THEN
+            \* Poisoned root cache returns Tenant A's transport to Sandbox B!
+            /\ sandboxBObservedEndpoint' = "tenantA"
+            /\ sandboxCrossTenantPoisoned' = TRUE
+       ELSE
+            /\ sandboxBObservedEndpoint' = "tenantB"
+            /\ UNCHANGED sandboxCrossTenantPoisoned
+    /\ UNCHANGED <<
+        sockState, phpFeofFlag, sockTimeout, timeoutDirty, phase, idempotent, reused,
+        serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
+        rootNamedEndpoint, sandboxATransport, reusedDirtyOrHalfClosed,
+        staleShortTimeoutObserved, circuitTrippedOnIdleFin, eintrFailedPrematurely
+        >>
+
+\* Octane WorkerStopping event tears down all cached persistent sockets (root + sandboxes).
 OctaneWorkerStopping ==
     /\ step < MAX_STEPS
     /\ phase = "idle"
@@ -307,16 +392,18 @@ OctaneWorkerStopping ==
     /\ step' = step + 1
     /\ workerStopping' = TRUE
     /\ IF MODEL_MODE = "buggy-octane-no-disconnect"
-       THEN UNCHANGED <<sockState, phpFeofFlag, sockTimeout, timeoutDirty>>
+       THEN UNCHANGED <<sockState, phpFeofFlag, sockTimeout, timeoutDirty, sandboxATransport>>
        ELSE
             /\ sockState' = "closed"
             /\ phpFeofFlag' = FALSE
             /\ sockTimeout' = "full"
             /\ timeoutDirty' = FALSE
+            /\ sandboxATransport' = IF sandboxATransport = "tenantA_open" THEN "closed" ELSE sandboxATransport
     /\ UNCHANGED <<
         phase, idempotent, reused, serverExecutedCount, eintrSeen,
-        deadlineRem, circuitState, reusedDirtyOrHalfClosed,
-        staleShortTimeoutObserved, circuitTrippedOnIdleFin, eintrFailedPrematurely
+        deadlineRem, circuitState, rootNamedEndpoint, sandboxBObservedEndpoint,
+        reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
+        circuitTrippedOnIdleFin, eintrFailedPrematurely, sandboxCrossTenantPoisoned
         >>
 
 Done ==
@@ -333,6 +420,9 @@ Next ==
     \/ EintrInterrupt
     \/ MidFlightDropAfterServerExec
     \/ CompleteReply
+    \/ SandboxAResolveNamedSidecar
+    \/ OctaneRequestTerminatedSandboxA
+    \/ SandboxBResolveNamedSidecar
     \/ OctaneWorkerStopping
     \/ Done
 
@@ -353,7 +443,12 @@ EintrRecoveredWithinDeadline == ~eintrFailedPrematurely
 NoDuplicateNonIdempotentExecution ==
     (~idempotent) => serverExecutedCount <= 1
 
+NoCrossTenantSandboxPoisoning ==
+    /\ ~sandboxCrossTenantPoisoned
+    /\ rootNamedEndpoint /= "tenantA"
+    /\ sandboxBObservedEndpoint /= "tenantA"
+
 WorkerStoppingClosesSocket ==
-    workerStopping => sockState = "closed"
+    workerStopping => (sockState = "closed" /\ sandboxATransport /= "tenantA_open")
 
 =============================================================================

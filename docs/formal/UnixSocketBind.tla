@@ -22,7 +22,7 @@ Servers == {1, 2}
 VARIABLES
     step,
     \* Per-server lifecycle phase:
-    \* "init" | "lock_opened" | "locked" | "probed_stale" | "bound" | "serving" | "draining" | "stopped" | "failed"
+    \* "init" | "lock_opened" | "locked" | "probed_stale" | "bound" | "serving" | "draining" | "guard_statted" | "stopped" | "failed"
     pc,
     \* Which server currently holds advisory flock (0 = none, 1 or 2)
     lockHolder,
@@ -36,6 +36,8 @@ VARIABLES
     nextIno,
     \* Each server's recorded (dev, ino) for SocketFileGuard (0 when none)
     guardIno,
+    \* Result of symlink_metadata (dev, ino) check recorded in GuardStatSocket before GuardUnlinkSocket
+    guardStatMatch,
     \* Each server's active listener inode (0 when not listening)
     liveIno,
     \* Whether bound socket permissions are strictly 0600 (vs momentarily permissive needing path chmod)
@@ -47,19 +49,20 @@ VARIABLES
 
 vars == <<
     step, pc, lockHolder, lockPathKind, sockPathKind, sockPathIno,
-    nextIno, guardIno, liveIno, sockModePermissive,
+    nextIno, guardIno, guardStatMatch, liveIno, sockModePermissive,
     symlinkLockFollowed, pathChmodToctouHit, liveSocketUnlinked
 >>
 
 TypeOK ==
     /\ step \in 0..MAX_STEPS
-    /\ pc \in [Servers -> {"init", "lock_opened", "locked", "probed_stale", "bound", "serving", "draining", "stopped", "failed"}]
+    /\ pc \in [Servers -> {"init", "lock_opened", "locked", "probed_stale", "bound", "serving", "draining", "guard_statted", "stopped", "failed"}]
     /\ lockHolder \in {0, 1, 2}
     /\ lockPathKind \in {"regular", "symlink"}
     /\ sockPathKind \in {"absent", "stale_sock", "live_sock", "symlink"}
     /\ sockPathIno \in 0..6
     /\ nextIno \in 2..6
     /\ guardIno \in [Servers -> 0..6]
+    /\ guardStatMatch \in [Servers -> BOOLEAN]
     /\ liveIno \in [Servers -> 0..6]
     /\ sockModePermissive \in BOOLEAN
     /\ symlinkLockFollowed \in BOOLEAN
@@ -76,6 +79,7 @@ Init ==
     /\ sockPathIno = 1
     /\ nextIno = 2
     /\ guardIno = [s \in Servers |-> 0]
+    /\ guardStatMatch = [s \in Servers |-> FALSE]
     /\ liveIno = [s \in Servers |-> 0]
     /\ sockModePermissive = FALSE
     /\ symlinkLockFollowed = FALSE
@@ -90,7 +94,7 @@ AttackerPlantLockSymlink ==
     /\ step' = step + 1
     /\ lockPathKind' = "symlink"
     /\ UNCHANGED <<
-        pc, lockHolder, sockPathKind, sockPathIno, nextIno, guardIno,
+        pc, lockHolder, sockPathKind, sockPathIno, nextIno, guardIno, guardStatMatch,
         liveIno, sockModePermissive, symlinkLockFollowed, pathChmodToctouHit,
         liveSocketUnlinked
         >>
@@ -115,7 +119,7 @@ OpenLock(s) ==
             /\ UNCHANGED symlinkLockFollowed
     /\ UNCHANGED <<
         lockHolder, lockPathKind, sockPathKind, sockPathIno, nextIno,
-        guardIno, liveIno, sockModePermissive, pathChmodToctouHit, liveSocketUnlinked
+        guardIno, guardStatMatch, liveIno, sockModePermissive, pathChmodToctouHit, liveSocketUnlinked
         >>
 
 \* Step 2: acquire advisory flock(LOCK_EX | LOCK_NB).
@@ -137,7 +141,7 @@ AcquireFlock(s) ==
             /\ pc' = [pc EXCEPT ![s] = "failed"]
             /\ UNCHANGED lockHolder
     /\ UNCHANGED <<
-        lockPathKind, sockPathKind, sockPathIno, nextIno, guardIno,
+        lockPathKind, sockPathKind, sockPathIno, nextIno, guardIno, guardStatMatch,
         liveIno, sockModePermissive, symlinkLockFollowed, pathChmodToctouHit,
         liveSocketUnlinked
         >>
@@ -159,7 +163,7 @@ ProbeStaleSocket(s) ==
             /\ UNCHANGED <<sockPathKind, sockPathIno>>
     /\ lockHolder' = IF (sockPathKind \in {"live_sock", "symlink"} /\ lockHolder = s) THEN 0 ELSE lockHolder
     /\ UNCHANGED <<
-        lockPathKind, nextIno, guardIno, liveIno, sockModePermissive,
+        lockPathKind, nextIno, guardIno, guardStatMatch, liveIno, sockModePermissive,
         symlinkLockFollowed, pathChmodToctouHit, liveSocketUnlinked
         >>
 
@@ -189,7 +193,7 @@ UnlinkStaleAndBind(s) ==
             /\ pc' = [pc EXCEPT ![s] = "bound"]
             /\ sockModePermissive' = (MODEL_MODE = "buggy-path-chmod")
             /\ UNCHANGED liveSocketUnlinked
-    /\ UNCHANGED <<lockHolder, lockPathKind, symlinkLockFollowed, pathChmodToctouHit>>
+    /\ UNCHANGED <<lockHolder, lockPathKind, guardStatMatch, symlinkLockFollowed, pathChmodToctouHit>>
 
 \* Step 4: verify mode 0600 (fail closed vs buggy path chmod TOCTOU), then drop flock and enter serving.
 VerifyModeAndDropLock(s) ==
@@ -208,7 +212,7 @@ VerifyModeAndDropLock(s) ==
             /\ lockHolder' = IF lockHolder = s THEN 0 ELSE lockHolder
             /\ UNCHANGED <<sockModePermissive, pathChmodToctouHit>>
     /\ UNCHANGED <<
-        lockPathKind, sockPathKind, sockPathIno, nextIno, guardIno,
+        lockPathKind, sockPathKind, sockPathIno, nextIno, guardIno, guardStatMatch,
         liveIno, symlinkLockFollowed, liveSocketUnlinked
         >>
 
@@ -222,38 +226,66 @@ BeginShutdownAndDrain(s) ==
     /\ liveIno' = [liveIno EXCEPT ![s] = 0]
     /\ sockPathKind' = IF sockPathIno = guardIno[s] THEN "stale_sock" ELSE sockPathKind
     /\ UNCHANGED <<
-        lockHolder, lockPathKind, sockPathIno, nextIno, guardIno,
+        lockHolder, lockPathKind, sockPathIno, nextIno, guardIno, guardStatMatch,
         sockModePermissive, symlinkLockFollowed, pathChmodToctouHit, liveSocketUnlinked
         >>
 
-\* Step 6: drain finishes and SocketFileGuard::drop runs.
-\* Note: during drain, a restarted server 2 may ALREADY have acquired flock, unlinked the stale socket,
-\* and bound a brand new live socket at `path` with a newer inode!
-DropSocketFileGuard(s) ==
+\* Step 6a: SocketFileGuard::drop() acquires UnixSocketBindLock and runs symlink_metadata(path) (non-atomic stat step).
+\* Under `buggy-unlocked-drop`, drop() runs stat WITHOUT acquiring flock, opening a TOCTOU window before unlink!
+GuardStatSocket(s) ==
     /\ step < MAX_STEPS
     /\ pc[s] = "draining"
     /\ step' = step + 1
-    /\ pc' = [pc EXCEPT ![s] = "stopped"]
     /\ IF MODEL_MODE = "buggy-no-inode-guard"
        THEN
-            \* Buggy: unlinks path unconditionally even if another server bound a newer live inode!
-            /\ liveSocketUnlinked' = (sockPathKind = "live_sock" /\ sockPathIno /= guardIno[s])
-            /\ sockPathKind' = "absent"
-            /\ sockPathIno' = 0
-            /\ guardIno' = [guardIno EXCEPT ![s] = 0]
-       ELSE IF sockPathIno = guardIno[s] /\ guardIno[s] /= 0
+            \* Buggy: skips both lock and inode verification; unlinks unconditionally in Step 6b.
+            /\ pc' = [pc EXCEPT ![s] = "guard_statted"]
+            /\ guardStatMatch' = [guardStatMatch EXCEPT ![s] = TRUE]
+            /\ UNCHANGED <<lockHolder, guardIno>>
+       ELSE IF MODEL_MODE = "buggy-unlocked-drop"
        THEN
-            \* Fixed: unlinks ONLY when (st_dev, st_ino) still matches guardIno[s].
+            \* Buggy: checks (st_dev, st_ino) WITHOUT acquiring UnixSocketBindLock!
+            \* A restarting server 2 can replace `path` with a live socket before GuardUnlinkSocket runs!
+            /\ pc' = [pc EXCEPT ![s] = "guard_statted"]
+            /\ guardStatMatch' = [guardStatMatch EXCEPT ![s] = (sockPathIno = guardIno[s] /\ guardIno[s] /= 0)]
+            /\ UNCHANGED <<lockHolder, guardIno>>
+       ELSE IF lockHolder = 0
+       THEN
+            \* Fixed: acquires UnixSocketBindLock, then stats (st_dev, st_ino) under mutual exclusion.
+            /\ lockHolder' = s
+            /\ pc' = [pc EXCEPT ![s] = "guard_statted"]
+            /\ guardStatMatch' = [guardStatMatch EXCEPT ![s] = (sockPathIno = guardIno[s] /\ guardIno[s] /= 0)]
+            /\ UNCHANGED guardIno
+       ELSE
+            \* Fixed: another server holds UnixSocketBindLock (restarting!) -> fail closed without unlinking!
+            /\ pc' = [pc EXCEPT ![s] = "stopped"]
+            /\ guardIno' = [guardIno EXCEPT ![s] = 0]
+            /\ guardStatMatch' = [guardStatMatch EXCEPT ![s] = FALSE]
+            /\ UNCHANGED lockHolder
+    /\ UNCHANGED <<
+        lockPathKind, sockPathKind, sockPathIno, nextIno, liveIno,
+        sockModePermissive, symlinkLockFollowed, pathChmodToctouHit, liveSocketUnlinked
+        >>
+
+\* Step 6b: SocketFileGuard::drop() performs remove_file(path) (if stat matched) and releases UnixSocketBindLock.
+GuardUnlinkSocket(s) ==
+    /\ step < MAX_STEPS
+    /\ pc[s] = "guard_statted"
+    /\ step' = step + 1
+    /\ pc' = [pc EXCEPT ![s] = "stopped"]
+    /\ lockHolder' = IF lockHolder = s THEN 0 ELSE lockHolder
+    /\ guardIno' = [guardIno EXCEPT ![s] = 0]
+    /\ guardStatMatch' = [guardStatMatch EXCEPT ![s] = FALSE]
+    /\ IF guardStatMatch[s]
+       THEN
+            \* If another server swapped in a live socket between Stat and Unlink, we just unlinked a live socket!
+            /\ liveSocketUnlinked' = (liveSocketUnlinked \/ (sockPathKind = "live_sock" /\ sockPathIno /= guardIno[s]))
             /\ sockPathKind' = "absent"
             /\ sockPathIno' = 0
-            /\ guardIno' = [guardIno EXCEPT ![s] = 0]
-            /\ UNCHANGED liveSocketUnlinked
        ELSE
-            \* Path already replaced by a newer server's socket: leave it untouched!
-            /\ guardIno' = [guardIno EXCEPT ![s] = 0]
             /\ UNCHANGED <<sockPathKind, sockPathIno, liveSocketUnlinked>>
     /\ UNCHANGED <<
-        lockHolder, lockPathKind, nextIno, liveIno, sockModePermissive,
+        lockPathKind, nextIno, liveIno, sockModePermissive,
         symlinkLockFollowed, pathChmodToctouHit
         >>
 
@@ -270,7 +302,8 @@ Next ==
         \/ UnlinkStaleAndBind(s)
         \/ VerifyModeAndDropLock(s)
         \/ BeginShutdownAndDrain(s)
-        \/ DropSocketFileGuard(s)
+        \/ GuardStatSocket(s)
+        \/ GuardUnlinkSocket(s)
     \/ Done
 
 Spec == Init /\ [][Next]_vars

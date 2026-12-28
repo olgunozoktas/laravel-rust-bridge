@@ -134,6 +134,16 @@ impl WireResponse {
             Self::Raw(_) => false,
         }
     }
+
+    pub(crate) fn is_invalid_request_id(&self) -> bool {
+        match self {
+            Self::Value(resp) => resp
+                .error
+                .as_ref()
+                .is_some_and(|err| err.code == "INVALID_REQUEST_ID"),
+            Self::Raw(_) => false,
+        }
+    }
 }
 
 /// Structured error returned inside an [`RpcResponse`].
@@ -298,11 +308,29 @@ impl ModuleRegistry {
         if let Some(raw_fut) = module.handle_raw_held(action, raw_payload) {
             let (result, hold) = raw_fut.await;
             let response = match result {
-                Ok(raw_result) => WireResponse::Raw(RawRpcResponse {
-                    id,
-                    ok: true,
-                    result: raw_result,
-                }),
+                Ok(raw_result) => {
+                    if raw_result
+                        .get()
+                        .as_bytes()
+                        .iter()
+                        .any(|&b| b == b'\n' || b == b'\r')
+                    {
+                        match serde_json::from_str::<Value>(raw_result.get()) {
+                            Ok(compacted) => WireResponse::Value(RpcResponse::ok(id, compacted)),
+                            Err(_) => WireResponse::Value(RpcResponse::err(
+                                id,
+                                "SERIALIZATION_ERROR",
+                                "module raw JSON response contained unescaped CR/LF",
+                            )),
+                        }
+                    } else {
+                        WireResponse::Raw(RawRpcResponse {
+                            id,
+                            ok: true,
+                            result: raw_result,
+                        })
+                    }
+                }
                 Err(error) => WireResponse::Value(RpcResponse::err(id, error.code, error.message)),
             };
             return Ok((response, hold));

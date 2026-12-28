@@ -28,12 +28,17 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     black_box(diff) == 0
 }
 
-/// Volatile-zeroizes a uniquely owned `Vec<u8>` buffer in place so secrets do not linger in freed heap memory.
-pub(crate) fn zeroize_bytes(buf: &mut Vec<u8>) {
+/// Volatile-zeroizes a mutable byte slice in place so secrets do not linger in heap memory.
+pub(crate) fn zeroize_slice(buf: &mut [u8]) {
     for byte in buf.iter_mut() {
         unsafe { std::ptr::write_volatile(byte, 0) };
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Volatile-zeroizes a uniquely owned `Vec<u8>` buffer in place so secrets do not linger in freed heap memory.
+pub(crate) fn zeroize_bytes(buf: &mut Vec<u8>) {
+    zeroize_slice(buf.as_mut_slice());
     buf.clear();
 }
 
@@ -41,11 +46,24 @@ pub(crate) fn zeroize_bytes(buf: &mut Vec<u8>) {
 pub(crate) fn zeroize_string(secret: &mut String) {
     // SAFETY: `secret` is uniquely owned and immediately cleared after volatile zeroing.
     let bytes = unsafe { secret.as_bytes_mut() };
-    for byte in bytes.iter_mut() {
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    zeroize_slice(bytes);
     secret.clear();
+}
+
+/// Trims leading/trailing whitespace from an auth token (matching PHP's `trim()`), volatile-zeroizing
+/// the original allocation whenever a trimmed copy is created or the token is blank.
+pub(crate) fn normalize_auth_token(mut token: String) -> Option<String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        zeroize_string(&mut token);
+        return None;
+    }
+    if trimmed.len() == token.len() {
+        return Some(token);
+    }
+    let normalized = trimmed.to_owned();
+    zeroize_string(&mut token);
+    Some(normalized)
 }
 
 /// Optional shared-secret verifier configured from an environment variable.
@@ -93,35 +111,35 @@ impl AuthGuard {
         }
     }
 
-    /// Creates an enabled [`AuthGuard`] for `token`, rejecting empty or whitespace-only tokens.
+    /// Creates an enabled [`AuthGuard`] for `token`, trimming leading/trailing whitespace to match
+    /// PHP's `trim()` and rejecting empty or whitespace-only tokens.
     ///
     /// # Errors
     ///
     /// Returns an error if `token` is empty or contains only whitespace (zeroizing the input first).
-    pub fn try_with_token(mut token: String) -> Result<Self, &'static str> {
-        if token.trim().is_empty() {
-            zeroize_string(&mut token);
+    pub fn try_with_token(token: String) -> Result<Self, &'static str> {
+        let Some(normalized) = normalize_auth_token(token) else {
             return Err("sidecar auth token cannot be empty or whitespace-only");
-        }
+        };
         Ok(Self {
-            expected: Some(token),
+            expected: Some(normalized),
             reject_all: false,
         })
     }
 
-    /// Creates an enabled [`AuthGuard`]. If `token` is empty or whitespace-only, the input is
-    /// zeroized and the resulting guard fails closed (rejecting every request).
+    /// Creates an enabled [`AuthGuard`], trimming leading/trailing whitespace to match PHP's `trim()`.
+    /// If `token` is empty or whitespace-only, the input is zeroized and the resulting guard fails
+    /// closed (rejecting every request).
     #[must_use]
-    pub fn with_token(mut token: String) -> Self {
-        if token.trim().is_empty() {
-            zeroize_string(&mut token);
+    pub fn with_token(token: String) -> Self {
+        let Some(normalized) = normalize_auth_token(token) else {
             return Self {
                 expected: None,
                 reject_all: true,
             };
-        }
+        };
         Self {
-            expected: Some(token),
+            expected: Some(normalized),
             reject_all: false,
         }
     }
@@ -193,5 +211,17 @@ mod tests {
         let valid = AuthGuard::try_with_token("real-secret".to_owned()).expect("valid token");
         assert!(valid.is_enabled());
         assert!(valid.verify(Some("real-secret")));
+    }
+
+    #[test]
+    fn v090_trims_leading_and_trailing_whitespace_on_auth_token() {
+        let from_try =
+            AuthGuard::try_with_token("  \tsecret-token\r\n ".to_owned()).expect("trimmed token");
+        assert!(from_try.verify(Some("secret-token")));
+        assert!(!from_try.verify(Some("  \tsecret-token\r\n ")));
+
+        let from_with = AuthGuard::with_token("\n secret-token \t".to_owned());
+        assert!(from_with.verify(Some("secret-token")));
+        assert!(!from_with.verify(Some("\n secret-token \t")));
     }
 }

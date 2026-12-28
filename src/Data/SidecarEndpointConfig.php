@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Olgun\RustBridge\Data;
 
 use InvalidArgumentException;
+use JsonSerializable;
 use Olgun\RustBridge\Sidecar\PipelinedExchange;
 use Olgun\RustBridge\Sidecar\SidecarTransport;
 
@@ -12,7 +13,7 @@ use Olgun\RustBridge\Sidecar\SidecarTransport;
  * Connection and resilience settings for a named Rust sidecar daemon speaking
  * the Laravel Rust Bridge NDJSON RPC Protocol v1.
  */
-final readonly class SidecarEndpointConfig
+final readonly class SidecarEndpointConfig implements JsonSerializable
 {
     public ?string $authToken;
 
@@ -63,8 +64,10 @@ final readonly class SidecarEndpointConfig
     /**
      * @param  array<string, mixed>  $config
      */
-    public static function fromArray(array $config): self
-    {
+    public static function fromArray(
+        #[\SensitiveParameter]
+        array $config,
+    ): self {
         $rawToken = $config['auth_token'] ?? null;
         $authToken = is_string($rawToken) && trim($rawToken) !== '' ? trim($rawToken) : null;
         $breaker = is_array($config['circuit_breaker'] ?? null) ? $config['circuit_breaker'] : [];
@@ -87,6 +90,16 @@ final readonly class SidecarEndpointConfig
     public function hasAuthToken(): bool
     {
         return $this->authToken !== null;
+    }
+
+    /**
+     * Redacts the shared auth token during JSON serialization.
+     *
+     * @return array<string, mixed>
+     */
+    public function jsonSerialize(): array
+    {
+        return $this->__debugInfo();
     }
 
     /**

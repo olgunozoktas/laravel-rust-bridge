@@ -461,6 +461,13 @@ final class SidecarTransport implements SidecarPipelineInterface
         $writtenTotal = 0;
         $line = '';
         $chunks = 0;
+        $ioWarning = null;
+
+        set_error_handler(static function (int $severity, string $message) use (&$ioWarning): bool {
+            $ioWarning = $message;
+
+            return true;
+        });
 
         try {
             // Bounded 64 KiB monotonic write loop: eliminates O(N^2) substr() copies and respects $deadlineNs.
@@ -476,7 +483,7 @@ final class SidecarTransport implements SidecarPipelineInterface
                     ? $frame
                     : substr($frame, $writtenTotal, $sliceLen);
 
-                $chunkWritten = $this->writeSliceWithEintrRetry($stream, $slice, $deadlineNs, $module, $action);
+                $chunkWritten = $this->writeSliceWithEintrRetry($stream, $slice, $deadlineNs, $module, $action, $ioWarning);
                 if ($chunkWritten === false || $chunkWritten === 0) {
                     $meta = stream_get_meta_data($stream);
                     $this->disconnect();
@@ -512,7 +519,7 @@ final class SidecarTransport implements SidecarPipelineInterface
                     $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
                 }
 
-                $chunk = $this->readChunkWithEintrRetry($stream, self::READ_CHUNK_BYTES + 1, $deadlineNs, $module, $action);
+                $chunk = $this->readChunkWithEintrRetry($stream, self::READ_CHUNK_BYTES + 1, $deadlineNs, $module, $action, $ioWarning);
                 if ($chunk === false) {
                     $meta = stream_get_meta_data($stream);
                     $this->disconnect();
@@ -559,6 +566,7 @@ final class SidecarTransport implements SidecarPipelineInterface
                 }
             }
         } finally {
+            restore_error_handler();
             if ($this->timeoutDirty && is_resource($this->stream) && $this->stream === $stream) {
                 $this->applyFullReadTimeout($stream);
                 $this->timeoutDirty = false;
@@ -581,25 +589,17 @@ final class SidecarTransport implements SidecarPipelineInterface
         int $deadlineNs,
         string $module,
         string $action,
+        ?string &$ioWarning,
     ): int|false {
         while (true) {
-            $warning = null;
-            set_error_handler(static function (int $severity, string $message) use (&$warning): bool {
-                $warning = $message;
-
-                return true;
-            });
-            try {
-                $written = fwrite($stream, $slice);
-            } finally {
-                restore_error_handler();
-            }
+            $ioWarning = null;
+            $written = fwrite($stream, $slice);
 
             if ($written !== false && $written > 0) {
                 return $written;
             }
 
-            if (PipelinedExchange::isInterruptedSystemCall($warning)) {
+            if (PipelinedExchange::isInterruptedSystemCall($ioWarning)) {
                 $this->timeoutDirty = true;
                 $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
 
@@ -623,25 +623,17 @@ final class SidecarTransport implements SidecarPipelineInterface
         int $deadlineNs,
         string $module,
         string $action,
+        ?string &$ioWarning,
     ): string|false {
         while (true) {
-            $warning = null;
-            set_error_handler(static function (int $severity, string $message) use (&$warning): bool {
-                $warning = $message;
-
-                return true;
-            });
-            try {
-                $chunk = fgets($stream, $maxLength);
-            } finally {
-                restore_error_handler();
-            }
+            $ioWarning = null;
+            $chunk = fgets($stream, $maxLength);
 
             if ($chunk !== false) {
                 return $chunk;
             }
 
-            if (PipelinedExchange::isInterruptedSystemCall($warning)) {
+            if (PipelinedExchange::isInterruptedSystemCall($ioWarning)) {
                 $this->timeoutDirty = true;
                 $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
 
@@ -699,11 +691,13 @@ final class SidecarTransport implements SidecarPipelineInterface
     }
 
     /**
-     * Probes an idle persistent stream for half-closed peer FIN/RST or unexpected trailing bytes before reuse.
+     * Probes an idle persistent stream for half-closed peer FIN/RST or unexpected trailing bytes before reuse
+     * using non-blocking `stream_socket_recvfrom(..., STREAM_PEEK)` (avoiding `stream_select()`'s
+     * `FD_SETSIZE = 1024` descriptor limit and per-probe error handler churn).
      *
-     * PHP's `feof()` remains `false` until a read observes EOF; on an idle NDJSON socket, either buffered
-     * `unread_bytes > 0` or readability under a 0-timeout `stream_select()` proves the socket is either
-     * half-closed (e.g., sidecar `idle_timeout` expired) or out-of-sync and must be reconnected fresh.
+     * On a healthy idle socket, non-blocking `STREAM_PEEK` returns `false` (`EAGAIN`) while `feof()` stays `false`.
+     * A peer FIN returns `''`, unexpected trailing bytes return a non-empty string, and a peer RST sets `feof()`
+     * to `true` — all causing a clean reconnect.
      *
      * @param  resource  $stream
      */
@@ -718,31 +712,19 @@ final class SidecarTransport implements SidecarPipelineInterface
             return false;
         }
 
-        for ($attempt = 0; $attempt < 8; $attempt++) {
-            $read = [$stream];
-            $write = null;
-            $except = null;
-            $warning = null;
-
-            set_error_handler(static function (int $severity, string $message) use (&$warning): bool {
-                $warning = $message;
-
-                return true;
-            });
-            try {
-                $ready = stream_select($read, $write, $except, 0, 0);
-            } finally {
-                restore_error_handler();
-            }
-
-            if ($ready === false && PipelinedExchange::isInterruptedSystemCall($warning)) {
-                continue;
-            }
-
-            return $ready === 0;
+        if (! stream_set_blocking($stream, false)) {
+            return false;
         }
 
-        return false;
+        try {
+            $peek = @stream_socket_recvfrom($stream, 1, STREAM_PEEK);
+
+            return $peek === false && ! feof($stream);
+        } finally {
+            if (is_resource($stream)) {
+                stream_set_blocking($stream, true);
+            }
+        }
     }
 
     /**

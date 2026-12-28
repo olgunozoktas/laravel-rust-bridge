@@ -24,11 +24,10 @@ const fn word_needs_json_escape_scan(word: u64) -> bool {
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
     const CTRL_MASK: u64 = 0x20 * LO;
-    // Fast-path skips any 8-byte word where every byte is printable ASCII (0x20..=0x7F)
-    // and neither `"` (0x22) nor `\` (0x5C). Any byte >= 0x80 or < 0x20 or `"`/`\`
-    // falls back to exact per-byte escape counting for that 8-byte word only.
-    (word & HI) != 0
-        || (word.wrapping_sub(CTRL_MASK) & HI) != 0
+    // Fast-path skips any 8-byte word whose bytes are all >= 0x20 (including non-ASCII UTF-8
+    // bytes 0x80..=0xFF) and neither `"` (0x22) nor `\` (0x5C). Only control bytes (< 0x20),
+    // `"`, or `\` trigger exact per-byte escape counting for that 8-byte word.
+    (word.wrapping_sub(CTRL_MASK) & !word & HI) != 0
         || has_byte(word, b'"')
         || has_byte(word, b'\\')
 }
