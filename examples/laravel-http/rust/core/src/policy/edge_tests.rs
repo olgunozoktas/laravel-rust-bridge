@@ -166,11 +166,17 @@ fn ipv4_range_edges_are_blocked_or_allowed_exactly() {
 fn ipv6_special_ranges_are_blocked_and_public_addresses_allowed() {
     for raw in [
         "::",
+        "100::1",
         "ff02::1",
         "febf::1",
         "fdff::1",
         "::ffff:10.0.0.1",
         "::ffff:192.168.0.1",
+        "2001:1::1",
+        "2001:2::1",
+        "2001:10::1",
+        "2001:20::1",
+        "3fff::1",
     ] {
         assert!(blocked(raw), "expected {raw} to be blocked");
     }
@@ -178,8 +184,9 @@ fn ipv6_special_ranges_are_blocked_and_public_addresses_allowed() {
     for raw in [
         "::ffff:8.8.8.8",
         "fe00::1",
-        "2001:1::1",
+        "2001:200::1",
         "2a00:1450:4001::200e",
+        "3fff:1000::1",
     ] {
         assert!(!blocked(raw), "expected {raw} to be allowed");
     }

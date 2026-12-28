@@ -24,8 +24,10 @@ pub use crate::budget::ResponseHold;
 use crate::budget::{ByteBudget, Reservation};
 pub use crate::dns::{SafeDnsResolver, SsrfBlockedDnsError};
 pub use crate::policy::{
-    DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_MAX_RESPONSE_BODY_BYTES,
-    DEFAULT_MAX_TOTAL_RESPONSE_BYTES, OutboundHttpPolicy, is_blocked_ip, is_valid_host_pattern,
+    DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_BATCH_TIMEOUT_MS, DEFAULT_MAX_REQUEST_BODY_BYTES,
+    DEFAULT_MAX_RESPONSE_BODY_BYTES, DEFAULT_MAX_RESPONSE_HEADERS_BYTES,
+    DEFAULT_MAX_TOTAL_RESPONSE_BYTES, OutboundHttpPolicy, clamp_batch_deadline_ms, is_blocked_ip,
+    is_valid_host_pattern,
 };
 
 /// Default maximum concurrency when callers omit `max_concurrency`.
@@ -256,7 +258,7 @@ impl LaravelHttpBridge {
             if item.url.trim().is_empty() {
                 return Err(HttpBridgeError::EmptyUrl { key: item.key });
             }
-            if let Err(reason) = OutboundHttpPolicy::validate_headers(&item.headers) {
+            if let Err(reason) = self.policy.validate_headers_for_policy(&item.headers) {
                 return Err(HttpBridgeError::InvalidHeaders {
                     key: item.key,
                     reason,
@@ -287,6 +289,8 @@ impl LaravelHttpBridge {
         let budget = Arc::clone(&self.response_budget);
         let default_timeout = self.default_timeout;
         let batch_started = Instant::now();
+        let batch_deadline_at =
+            batch_started + Duration::from_millis(policy.max_batch_timeout_ms.max(1));
         let (responses, reservations): (Vec<_>, Vec<Option<Reservation>>) = self
             .app
             .scope(async move || {
@@ -297,6 +301,7 @@ impl LaravelHttpBridge {
                             method,
                             Arc::clone(&policy),
                             default_timeout,
+                            batch_deadline_at,
                             budget.reservation(),
                         )
                     })
@@ -327,9 +332,18 @@ async fn execute_single(
     method: Method,
     policy: Arc<OutboundHttpPolicy>,
     default_timeout: Duration,
+    batch_deadline_at: Instant,
     mut reservation: Reservation,
 ) -> (HttpBatchItemResponse, Option<Reservation>) {
-    let response = read_single(item, method, &policy, default_timeout, &mut reservation).await;
+    let response = read_single(
+        item,
+        method,
+        &policy,
+        default_timeout,
+        batch_deadline_at,
+        &mut reservation,
+    )
+    .await;
     let keep = response.ok.then_some(reservation);
     (response, keep)
 }
@@ -339,19 +353,46 @@ async fn read_single(
     method: Method,
     policy: &OutboundHttpPolicy,
     default_timeout: Duration,
+    batch_deadline_at: Instant,
     reservation: &mut Reservation,
 ) -> HttpBatchItemResponse {
     let started = Instant::now();
-    // In a streamed send the client's timeout limits each wait for a chunk; this deadline limits the whole request,
-    // so a server that sends one byte at a time cannot hold the request open.
-    let deadline = item.timeout_ms.map_or(default_timeout, |ms| {
-        Duration::from_millis(policy::clamp_timeout_ms(
-            ms.max(1),
-            policy::MAX_ITEM_TIMEOUT_MS,
-        ))
-    });
     let raw_url = item.url;
     let safe_requested_url = policy::redact_url_credentials(&raw_url);
+
+    // Clamp the per-item deadline against remaining overall batch deadline budget so queued items
+    // cannot extend a batch past `policy.max_batch_timeout_ms`.
+    let batch_remaining = batch_deadline_at.saturating_duration_since(started);
+    if batch_remaining.is_zero() {
+        return HttpBatchItemResponse {
+            key: item.key,
+            ok: false,
+            status: None,
+            url: safe_requested_url,
+            headers: BTreeMap::new(),
+            body: None,
+            error_kind: Some("timeout".to_owned()),
+            error_message: Some(format!(
+                "batch deadline of {} ms exceeded before request started",
+                policy.max_batch_timeout_ms
+            )),
+            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+        };
+    }
+
+    // In a streamed send the client's timeout limits each wait for a chunk; this deadline limits the whole request,
+    // so a server that sends one byte at a time cannot hold the request open.
+    let default_ms = u64::try_from(default_timeout.as_millis())
+        .unwrap_or(policy::MAX_ITEM_TIMEOUT_MS)
+        .max(1);
+    let item_ms = item.timeout_ms.map_or(default_ms, |ms| {
+        policy::clamp_timeout_ms(ms.max(1), policy::MAX_ITEM_TIMEOUT_MS)
+    });
+    let batch_rem_ms = u64::try_from(batch_remaining.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let clamped_ms = policy::clamp_batch_deadline_ms(item_ms, batch_rem_ms);
+    let deadline = Duration::from_millis(clamped_ms).min(batch_remaining);
 
     if let Err(reason) = policy.validate_url_preflight(&raw_url) {
         let scrubbed_reason =
@@ -439,6 +480,25 @@ async fn read_single(
             let status = response.status().as_u16();
             let safe_response_url = policy::redact_url_credentials(response.url());
 
+            // Enforce per-response header byte limit BEFORE cloning/streaming body.
+            let raw_header_bytes = budget::headers_raw_bytes(response.headers());
+            if raw_header_bytes > policy.max_response_headers_bytes {
+                return HttpBatchItemResponse {
+                    key: item.key,
+                    ok: false,
+                    status: Some(status),
+                    url: safe_response_url,
+                    headers: BTreeMap::new(),
+                    body: None,
+                    error_kind: Some("response_headers_too_large".to_owned()),
+                    error_message: Some(format!(
+                        "response headers ({raw_header_bytes} bytes) exceed configured limit ({} bytes)",
+                        policy.max_response_headers_bytes
+                    )),
+                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+
             // Budget response header bytes BEFORE cloning/streaming body; extract BTreeMap only after body validation.
             let header_budget = budget::headers_budget_bytes(response.headers());
             if !reservation.grow(header_budget) {
@@ -464,6 +524,22 @@ async fn read_single(
             let mut chunks = response.chunks();
             loop {
                 let remaining = deadline.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return HttpBatchItemResponse {
+                        key: item.key,
+                        ok: false,
+                        status: Some(status),
+                        url: safe_response_url,
+                        headers: BTreeMap::new(),
+                        body: None,
+                        error_kind: Some("timeout".to_owned()),
+                        error_message: Some(format!(
+                            "response body not complete within {} ms",
+                            deadline.as_millis()
+                        )),
+                        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    };
+                }
                 let chunk = match tokio::time::timeout(remaining, chunks.next()).await {
                     Ok(Some(chunk)) => chunk,
                     Ok(None) => break,
@@ -505,7 +581,7 @@ async fn read_single(
                         };
                     }
                 };
-                if body.len() + chunk.len() > limit {
+                if body.len().saturating_add(chunk.len()) > limit {
                     return HttpBatchItemResponse {
                         key: item.key,
                         ok: false,
@@ -740,6 +816,87 @@ mod tests {
             "took {:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn v060_enforces_response_header_cap_batch_deadline_and_host_guard() {
+        // 1. Oversized response headers rejected before streaming body.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let big_header = "a".repeat(2048);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nX-Big: {big_header}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let big_hdr_url = format!("http://{addr}/");
+        let policy = OutboundHttpPolicy {
+            max_response_headers_bytes: 512,
+            ..OutboundHttpPolicy::default()
+        };
+        let bridge = LaravelHttpBridge::with_policy(5_000, 1_000, "test", policy);
+        let out = bridge
+            .send_batch(one_get(&big_hdr_url, None), None)
+            .await
+            .expect("batch");
+        assert!(!out.responses[0].ok);
+        assert_eq!(
+            out.responses[0].error_kind.as_deref(),
+            Some("response_headers_too_large")
+        );
+
+        // 2. Overall batch deadline caps sequential queued items.
+        let slow_url = spawn_body_server(10, 1, Duration::from_millis(40)).await;
+        let deadline_policy = OutboundHttpPolicy {
+            max_batch_timeout_ms: 250,
+            ..OutboundHttpPolicy::default()
+        };
+        let bridge_dl = LaravelHttpBridge::with_policy(5_000, 1_000, "test", deadline_policy);
+        let items: Vec<HttpBatchItem> = (0..3)
+            .map(|i| HttpBatchItem {
+                key: format!("k{i}"),
+                method: "GET".to_owned(),
+                url: slow_url.clone(),
+                headers: BTreeMap::new(),
+                body: None,
+                content_type: None,
+                timeout_ms: Some(2_000),
+            })
+            .collect();
+        let started = Instant::now();
+        let out_dl = bridge_dl
+            .send_batch(items, Some(1))
+            .await
+            .expect("batch deadline");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "batch exceeded deadline: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(out_dl.responses[2].error_kind.as_deref(), Some("timeout"));
+
+        // 3. Host header override rejected when allowed_hosts is set.
+        let allow_policy = OutboundHttpPolicy {
+            allowed_hosts: vec!["127.0.0.1".to_owned()],
+            ..OutboundHttpPolicy::default()
+        };
+        let bridge_allow = LaravelHttpBridge::with_policy(5_000, 1_000, "test", allow_policy);
+        let mut bad_item = one_get(&big_hdr_url, None).pop().expect("item");
+        bad_item
+            .headers
+            .insert("Host".to_owned(), "internal.evil".to_owned());
+        let err = bridge_allow
+            .send_batch(vec![bad_item], None)
+            .await
+            .expect_err("Host override must be rejected");
+        assert!(matches!(err, HttpBridgeError::InvalidHeaders { .. }));
     }
 
     async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {

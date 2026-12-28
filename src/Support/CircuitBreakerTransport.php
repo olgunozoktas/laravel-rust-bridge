@@ -34,7 +34,11 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
         private readonly int $failureThreshold = 5,
         private readonly float $cooldownSeconds = 10.0,
         private readonly ?Closure $clock = null,
-    ) {}
+    ) {
+        if (! is_finite($this->cooldownSeconds)) {
+            throw new InvalidArgumentException('CircuitBreakerTransport cooldownSeconds must be a finite float.');
+        }
+    }
 
     public function call(string $module, string $action, array $payload = [], bool $idempotent = false): array
     {
@@ -216,7 +220,12 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
     private function now(): float
     {
         if ($this->clock !== null) {
-            return (float) ($this->clock)();
+            $value = (float) ($this->clock)();
+            if (! is_finite($value)) {
+                throw new InvalidArgumentException('CircuitBreakerTransport clock must return a finite float.');
+            }
+
+            return $value;
         }
 
         return hrtime(true) / 1_000_000_000;

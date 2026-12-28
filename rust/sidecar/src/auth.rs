@@ -4,23 +4,51 @@ use std::fmt;
 use std::hint::black_box;
 
 /// Compares two byte slices in constant time with respect to `left.len()` (the expected secret),
-/// avoiding early-exit branches and preventing shorter/empty `right` inputs from leaking `left.len()`.
+/// using branchless conditional indexing and masking so shorter/empty `right` inputs neither
+/// branch inside the loop nor leak `left.len()`.
 #[must_use]
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     let mut diff: usize = left.len() ^ right.len();
+    let right_len = right.len();
+    let fallback = [0u8; 1];
+    let (buf, max_idx, active_mask): (&[u8], usize, u8) = if right_len == 0 {
+        (&fallback, 0, 0)
+    } else {
+        (right, right_len - 1, 0xff)
+    };
+
     for (i, &a) in left.iter().enumerate() {
-        let b = right.get(i).copied().unwrap_or(0);
-        diff |= usize::from(a ^ b);
+        let in_bounds = usize::from(i < right_len);
+        let idx = if i < right_len { i } else { max_idx };
+        let mask = 0u8.wrapping_sub(in_bounds as u8) & active_mask;
+        let b = black_box(buf[idx]) & mask;
+        diff |= usize::from(black_box(a) ^ b);
     }
+
     black_box(diff) == 0
 }
 
 /// Optional shared-secret verifier configured from an environment variable.
 ///
-/// Implements a custom [`fmt::Debug`] so the raw secret can never appear in logs or panic output.
+/// Implements a custom [`fmt::Debug`] so the raw secret can never appear in logs or panic output,
+/// and volatile-zeroizes the backing secret bytes on [`Drop`].
 #[derive(Clone, Default)]
 pub struct AuthGuard {
     expected: Option<String>,
+}
+
+impl Drop for AuthGuard {
+    fn drop(&mut self) {
+        if let Some(mut secret) = self.expected.take() {
+            // SAFETY: `secret` is uniquely owned and immediately dropped after volatile zeroing.
+            let bytes = unsafe { secret.as_bytes_mut() };
+            for byte in bytes.iter_mut() {
+                unsafe { std::ptr::write_volatile(byte, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            secret.clear();
+        }
+    }
 }
 
 impl fmt::Debug for AuthGuard {

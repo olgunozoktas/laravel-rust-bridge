@@ -7,6 +7,7 @@
 //! `std::panic::catch_unwind` and fall back cleanly to inline execution if thread spawn fails.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -18,6 +19,9 @@ use crate::{
 /// Fixed helper worker count per process (2 helpers + calling thread = 3 concurrent variants).
 const HELPER_WORKERS: usize = 2;
 
+/// Bounded queue depth for the persistent helper pool (`HELPER_WORKERS * 2`).
+const QUEUE_CAPACITY: usize = HELPER_WORKERS * 2;
+
 /// Process-scoped pool keyed by POSIX PID so `fork()` never reuses a dead parent pool.
 static POOL_STATE: Mutex<Option<(u32, Arc<VariantPool>)>> = Mutex::new(None);
 
@@ -27,11 +31,17 @@ struct VariantTask {
     quality: u8,
     effort: u8,
     limits: ImageLimits,
+    cancel: Arc<AtomicBool>,
     reply: mpsc::SyncSender<Result<WebpVariant, ImageVariantError>>,
 }
 
+enum SubmitError {
+    Full,
+    Disconnected,
+}
+
 struct VariantPool {
-    sender: mpsc::Sender<VariantTask>,
+    sender: mpsc::SyncSender<VariantTask>,
     #[cfg(test)]
     worker_count: usize,
 }
@@ -66,8 +76,19 @@ impl VariantPool {
         }
     }
 
+    fn evict_if_same(dead: &Arc<Self>) {
+        let mut guard = POOL_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, current)) = guard.as_ref()
+            && Arc::ptr_eq(current, dead)
+        {
+            *guard = None;
+        }
+    }
+
     fn try_new() -> Option<Self> {
-        let (sender, receiver) = mpsc::channel::<VariantTask>();
+        let (sender, receiver) = mpsc::sync_channel::<VariantTask>(QUEUE_CAPACITY);
         let shared_rx = Arc::new(Mutex::new(receiver));
         let mut spawned = 0usize;
 
@@ -102,24 +123,47 @@ impl VariantPool {
         quality: u8,
         effort: u8,
         limits: ImageLimits,
-    ) -> Result<mpsc::Receiver<Result<WebpVariant, ImageVariantError>>, ImageVariantError> {
+        cancel: Arc<AtomicBool>,
+    ) -> Result<mpsc::Receiver<Result<WebpVariant, ImageVariantError>>, SubmitError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.sender
-            .send(VariantTask {
+            .try_send(VariantTask {
                 source,
                 target_width,
                 quality,
                 effort,
                 limits,
+                cancel,
                 reply: reply_tx,
             })
-            .map_err(|_| ImageVariantError::Encode {
-                width: target_width,
-                height: 0,
-                reason: "variant worker pool shut down unexpectedly".to_owned(),
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => SubmitError::Full,
+                mpsc::TrySendError::Disconnected(_) => SubmitError::Disconnected,
             })?;
 
         Ok(reply_rx)
+    }
+}
+
+/// RAII drain guard ensuring every submitted helper task is cancelled and drained before
+/// `render_all_parallel` returns on error or panic, leaving zero orphaned `Arc<DecodedPixels>` tasks.
+struct PendingDrainGuard {
+    cancel: Arc<AtomicBool>,
+    pending: Vec<(
+        usize,
+        u32,
+        mpsc::Receiver<Result<WebpVariant, ImageVariantError>>,
+    )>,
+}
+
+impl Drop for PendingDrainGuard {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() {
+            self.cancel.store(true, Ordering::Release);
+            for (_, _, rx) in self.pending.drain(..) {
+                let _ = rx.recv();
+            }
+        }
     }
 }
 
@@ -137,6 +181,15 @@ fn worker_loop(rx: &Arc<Mutex<mpsc::Receiver<VariantTask>>>) {
         };
 
         let target_width = task.target_width;
+        if task.cancel.load(Ordering::Acquire) {
+            let _ = task.reply.send(Err(ImageVariantError::Encode {
+                width: target_width,
+                height: 0,
+                reason: "variant task cancelled after sibling error".to_owned(),
+            }));
+            continue;
+        }
+
         let outcome = run_task_isolated(target_width, || {
             render_variant(
                 &task.source,
@@ -168,7 +221,7 @@ where
 
 /// Validates every requested width against source dimensions and limits, then renders all variants
 /// using the fork-safe helper pool + calling thread (or inline if thread spawn is unavailable),
-/// preserving input order.
+/// preserving input order and draining all helper tasks before returning on any error.
 pub(crate) fn render_all_parallel(
     source: Arc<DecodedPixels>,
     widths: &[u32],
@@ -204,16 +257,33 @@ pub(crate) fn render_all_parallel(
         .map_or(0, |(idx, _)| idx);
 
     let mut ordered: Vec<Option<WebpVariant>> = vec![None; widths.len()];
-    let mut pending = Vec::with_capacity(widths.len() - 1);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut drain_guard = PendingDrainGuard {
+        cancel: Arc::clone(&cancel),
+        pending: Vec::with_capacity(widths.len() - 1),
+    };
 
     for (idx, &target_width) in widths.iter().enumerate() {
         if idx == largest_idx {
             continue;
         }
-        match pool.submit(Arc::clone(&source), target_width, quality, effort, limits) {
-            Ok(rx) => pending.push((idx, target_width, rx)),
-            Err(_) => {
-                // Pool channel unavailable: render this variant inline instead of failing unnecessarily.
+        match pool.submit(
+            Arc::clone(&source),
+            target_width,
+            quality,
+            effort,
+            limits,
+            Arc::clone(&cancel),
+        ) {
+            Ok(rx) => drain_guard.pending.push((idx, target_width, rx)),
+            Err(SubmitError::Full) => {
+                // Bounded queue full: backpressure gracefully to inline execution on calling thread.
+                ordered[idx] =
+                    Some(render_variant(&source, target_width, quality, effort, limits)?.0);
+            }
+            Err(SubmitError::Disconnected) => {
+                // Evict dead pool from POOL_STATE so subsequent calls spawn fresh workers, and finish inline.
+                VariantPool::evict_if_same(&pool);
                 ordered[idx] =
                     Some(render_variant(&source, target_width, quality, effort, limits)?.0);
             }
@@ -221,16 +291,37 @@ pub(crate) fn render_all_parallel(
     }
 
     // Run the largest target width directly on the calling thread while helpers process smaller ones.
+    // If this returns Err, `drain_guard` cancels and drains all pending helper tasks before returning.
     let largest = render_variant(&source, widths[largest_idx], quality, effort, limits)?.0;
     ordered[largest_idx] = Some(largest);
 
-    for (idx, target_width, rx) in pending {
-        let variant = rx.recv().map_err(|_| ImageVariantError::Encode {
-            width: target_width,
-            height: 0,
-            reason: "variant worker dropped reply channel".to_owned(),
-        })??;
-        ordered[idx] = Some(variant);
+    let mut first_error: Option<ImageVariantError> = None;
+    for (idx, target_width, rx) in drain_guard.pending.drain(..) {
+        match rx.recv() {
+            Ok(Ok(variant)) => {
+                ordered[idx] = Some(variant);
+            }
+            Ok(Err(error)) => {
+                cancel.store(true, Ordering::Release);
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            Err(_) => {
+                cancel.store(true, Ordering::Release);
+                if first_error.is_none() {
+                    first_error = Some(ImageVariantError::Encode {
+                        width: target_width,
+                        height: 0,
+                        reason: "variant worker dropped reply channel".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(error) = first_error {
+        return Err(error);
     }
 
     Ok(ordered

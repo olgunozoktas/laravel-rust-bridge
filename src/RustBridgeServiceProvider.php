@@ -8,6 +8,7 @@ use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Support\ServiceProvider;
 use Olgun\RustBridge\Console\RustBridgeStatusCommand;
+use Olgun\RustBridge\Contracts\SidecarPipelineInterface;
 use Olgun\RustBridge\Contracts\SidecarTransportInterface;
 use Olgun\RustBridge\Native\NativeExtensionRegistry;
 use Olgun\RustBridge\Sidecar\SidecarManager;
@@ -41,6 +42,7 @@ final class RustBridgeServiceProvider extends ServiceProvider
                 persistent: (bool) $config->get('rust_bridge.sidecar.persistent', true),
                 authToken: $authToken,
                 maxResponseBytes: (int) $config->get('rust_bridge.sidecar.max_response_bytes', SidecarTransport::DEFAULT_MAX_RESPONSE_BYTES),
+                maxBatchCalls: (int) $config->get('rust_bridge.sidecar.max_batch_calls', SidecarTransport::DEFAULT_MAX_BATCH_CALLS),
             );
         });
 
@@ -55,7 +57,7 @@ final class RustBridgeServiceProvider extends ServiceProvider
             );
         });
 
-        $this->app->bind(SidecarTransportInterface::class, function (Application $app): SidecarTransportInterface {
+        $resolveActiveTransport = function (Application $app): SidecarPipelineInterface {
             /** @var ConfigRepository $config */
             $config = $app->make('config');
 
@@ -64,7 +66,10 @@ final class RustBridgeServiceProvider extends ServiceProvider
             }
 
             return $app->make(SidecarTransport::class);
-        });
+        };
+
+        $this->app->bind(SidecarTransportInterface::class, $resolveActiveTransport);
+        $this->app->bind(SidecarPipelineInterface::class, $resolveActiveTransport);
 
         $this->app->singleton(BridgeManager::class, function (Application $app): BridgeManager {
             return new BridgeManager(
@@ -90,23 +95,42 @@ final class RustBridgeServiceProvider extends ServiceProvider
         if ($this->app->bound('events')) {
             $events = $this->app->make('events');
 
-            // String-named Octane lifecycle hooks avoid a hard dependency on laravel/octane.
-            $events->listen('Laravel\Octane\Events\RequestTerminated', function (): void {
-                if ($this->app->resolved(BridgeManager::class)) {
-                    $this->app->make(BridgeManager::class)->flushResolvedModules();
+            $flushResolved = function (mixed $event = null): void {
+                $containers = [$this->app];
+                if (is_object($event) && isset($event->sandbox) && $event->sandbox instanceof Application && $event->sandbox !== $this->app) {
+                    $containers[] = $event->sandbox;
                 }
-            });
 
-            $events->listen('Laravel\Octane\Events\WorkerStopping', function (): void {
+                foreach ($containers as $container) {
+                    if ($container->resolved(BridgeManager::class)) {
+                        $container->make(BridgeManager::class)->flushResolvedModules();
+                    }
+                }
+            };
+
+            // String-named Octane lifecycle hooks avoid a hard dependency on laravel/octane.
+            $events->listen('Laravel\Octane\Events\RequestTerminated', $flushResolved);
+            $events->listen('Laravel\Octane\Events\TaskTerminated', $flushResolved);
+            $events->listen('Laravel\Octane\Events\TickTerminated', $flushResolved);
+
+            $events->listen('Laravel\Octane\Events\WorkerStopping', function (mixed $event = null) use ($flushResolved): void {
                 if ($this->app->resolved(SidecarManager::class)) {
                     $this->app->make(SidecarManager::class)->disconnectAll();
-                } elseif ($this->app->resolved(SidecarTransport::class)) {
-                    $this->app->make(SidecarTransport::class)->disconnect();
+                } else {
+                    $defaultConcrete = null;
+                    if ($this->app->resolved(SidecarTransport::class)) {
+                        $defaultConcrete = $this->app->make(SidecarTransport::class);
+                        $defaultConcrete->disconnect();
+                    }
+                    if ($this->app->resolved(SidecarTransportInterface::class)) {
+                        $custom = $this->app->make(SidecarTransportInterface::class);
+                        if ($custom !== $defaultConcrete) {
+                            $custom->disconnect();
+                        }
+                    }
                 }
 
-                if ($this->app->resolved(BridgeManager::class)) {
-                    $this->app->make(BridgeManager::class)->flushResolvedModules();
-                }
+                $flushResolved($event);
             });
         }
     }

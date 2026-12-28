@@ -9,7 +9,9 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 
-use super::MAX_LINE_BYTES;
+#[cfg(test)]
+use super::DEFAULT_MAX_RESPONSE_BYTES;
+use super::{GRACEFUL_DRAIN_TIMEOUT, MAX_LINE_BYTES};
 use crate::protocol::{ModuleRegistry, RpcResponse};
 
 /// Initial read/write buffer capacity per persistent client connection (64 KiB).
@@ -28,11 +30,78 @@ pub(super) const MAX_CONSECUTIVE_BLANK_LINES: u8 = 16;
 /// Short hard deadline for an unauthenticated connection to complete its first valid authenticated RPC.
 pub(super) const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Clamps a connection's write timeout against remaining pre-auth or shutdown-drain budget
+/// (formally verified by AnTT).
+///
+/// @antt requires: idle_ms >= 1 && cap_ms >= 1
+/// @antt ensures: result >= 1 && result <= idle_ms && result <= cap_ms
+#[must_use]
+pub const fn effective_write_timeout_ms(idle_ms: u64, cap_ms: u64) -> u64 {
+    if cap_ms < idle_ms { cap_ms } else { idle_ms }
+}
+
+fn compute_write_timeout(
+    idle_timeout: Duration,
+    authenticated: bool,
+    pre_auth_deadline: tokio::time::Instant,
+    drain_deadline: Option<tokio::time::Instant>,
+) -> Option<Duration> {
+    let now = tokio::time::Instant::now();
+    let idle_ms = u64::try_from(idle_timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let mut cap_ms = idle_ms;
+    let mut exact_cap = idle_timeout;
+
+    if !authenticated {
+        let rem = pre_auth_deadline.saturating_duration_since(now);
+        if rem.is_zero() {
+            return None;
+        }
+        let rem_ms = u64::try_from(rem.as_millis()).unwrap_or(u64::MAX).max(1);
+        cap_ms = effective_write_timeout_ms(cap_ms, rem_ms);
+        exact_cap = exact_cap.min(rem);
+    }
+
+    if let Some(deadline) = drain_deadline {
+        let rem = deadline.saturating_duration_since(now);
+        if rem.is_zero() {
+            return None;
+        }
+        let rem_ms = u64::try_from(rem.as_millis()).unwrap_or(u64::MAX).max(1);
+        cap_ms = effective_write_timeout_ms(cap_ms, rem_ms);
+        exact_cap = exact_cap.min(rem);
+    }
+
+    Some(Duration::from_millis(cap_ms).min(exact_cap))
+}
+
+#[cfg(test)]
 pub(super) async fn handle_connection<S>(
     stream: S,
     registry: Arc<ModuleRegistry>,
     idle_timeout: Duration,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_connection_with_limit(
+        stream,
+        registry,
+        idle_timeout,
+        shutdown,
+        DEFAULT_MAX_RESPONSE_BYTES,
+    )
+    .await
+}
+
+pub(super) async fn handle_connection_with_limit<S>(
+    stream: S,
+    registry: Arc<ModuleRegistry>,
+    idle_timeout: Duration,
     mut shutdown: watch::Receiver<bool>,
+    max_response_bytes: usize,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -47,26 +116,44 @@ where
     let mut consecutive_blank_lines: u8 = 0;
     let mut authenticated = !registry.is_auth_enabled();
     let pre_auth_deadline = tokio::time::Instant::now() + PRE_AUTH_TIMEOUT.min(idle_timeout);
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+    let max_response_bytes = max_response_bytes.max(128);
 
     loop {
-        if *shutdown.borrow() && reader.buffer().is_empty() && line.is_empty() {
-            let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
-            pending_holds.clear();
-            break;
+        if *shutdown.borrow() {
+            let dl = *drain_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + GRACEFUL_DRAIN_TIMEOUT);
+            // Only finish already-complete buffered frames on shutdown; abort idle sockets and incomplete partial lines.
+            if !reader.buffer().contains(&b'\n') {
+                if let Some(wt) =
+                    compute_write_timeout(idle_timeout, authenticated, pre_auth_deadline, Some(dl))
+                {
+                    let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                }
+                pending_holds.clear();
+                break;
+            }
         }
 
-        let read_timeout = if authenticated {
+        let mut read_timeout = if authenticated {
             idle_timeout
         } else {
             let remaining =
                 pre_auth_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
                 pending_holds.clear();
                 break;
             }
             remaining
         };
+        if let Some(dl) = drain_deadline {
+            let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                pending_holds.clear();
+                break;
+            }
+            read_timeout = read_timeout.min(rem);
+        }
 
         // Strictly cap frame allocation to MAX_LINE_BYTES + 1 before reading from the socket.
         let max_remaining = (MAX_LINE_BYTES + 1).saturating_sub(line.len()) as u64;
@@ -80,10 +167,23 @@ where
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => {
-                    if *shutdown.borrow() && reader.buffer().is_empty() && line.is_empty() {
-                        let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
-                        pending_holds.clear();
-                        break;
+                    if *shutdown.borrow() {
+                        let dl = *drain_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + GRACEFUL_DRAIN_TIMEOUT
+                        });
+                        // Abort idle connections and incomplete partial lines immediately on shutdown.
+                        if !reader.buffer().contains(&b'\n') {
+                            if let Some(wt) = compute_write_timeout(
+                                idle_timeout,
+                                authenticated,
+                                pre_auth_deadline,
+                                Some(dl),
+                            ) {
+                                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                            }
+                            pending_holds.clear();
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -97,19 +197,40 @@ where
         let read = match read_result {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(error)) => {
-                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
+                if let Some(wt) = compute_write_timeout(
+                    idle_timeout,
+                    authenticated,
+                    pre_auth_deadline,
+                    drain_deadline,
+                ) {
+                    let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                }
                 pending_holds.clear();
                 return Err(error);
             }
             Err(_) => {
-                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
+                if let Some(wt) = compute_write_timeout(
+                    idle_timeout,
+                    authenticated,
+                    pre_auth_deadline,
+                    drain_deadline,
+                ) {
+                    let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                }
                 pending_holds.clear();
                 break;
             }
         };
 
         if read == 0 {
-            let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
+            if let Some(wt) = compute_write_timeout(
+                idle_timeout,
+                authenticated,
+                pre_auth_deadline,
+                drain_deadline,
+            ) {
+                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+            }
             pending_holds.clear();
             break;
         }
@@ -120,8 +241,15 @@ where
                 "FRAME_TOO_LARGE",
                 format!("request exceeds {MAX_LINE_BYTES} byte limit"),
             );
-            let _ = append_response(&mut write_buf, &response);
-            let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
+            let _ = append_response(&mut write_buf, &response, max_response_bytes);
+            if let Some(wt) = compute_write_timeout(
+                idle_timeout,
+                authenticated,
+                pre_auth_deadline,
+                drain_deadline,
+            ) {
+                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+            }
             pending_holds.clear();
             break;
         }
@@ -131,12 +259,28 @@ where
             line.clear();
             consecutive_blank_lines = consecutive_blank_lines.saturating_add(1);
             if consecutive_blank_lines >= MAX_CONSECUTIVE_BLANK_LINES {
-                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
+                if let Some(wt) = compute_write_timeout(
+                    idle_timeout,
+                    authenticated,
+                    pre_auth_deadline,
+                    drain_deadline,
+                ) {
+                    let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                }
                 pending_holds.clear();
                 break;
             }
             if !write_buf.is_empty() && reader.buffer().is_empty() {
-                flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await?;
+                let Some(wt) = compute_write_timeout(
+                    idle_timeout,
+                    authenticated,
+                    pre_auth_deadline,
+                    drain_deadline,
+                ) else {
+                    pending_holds.clear();
+                    break;
+                };
+                flush_write_buf(reader.get_mut(), &mut write_buf, wt).await?;
                 pending_holds.clear();
             }
             continue;
@@ -153,20 +297,32 @@ where
                     "MALFORMED_JSON",
                     format!("invalid JSON request: {error}"),
                 );
-                let _ = append_response(&mut write_buf, &response);
-                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
+                let _ = append_response(&mut write_buf, &response, max_response_bytes);
+                if let Some(wt) = compute_write_timeout(
+                    idle_timeout,
+                    authenticated,
+                    pre_auth_deadline,
+                    drain_deadline,
+                ) {
+                    let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                }
                 pending_holds.clear();
                 break;
             }
         };
         line.clear();
 
+        if *shutdown.borrow() {
+            drain_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + GRACEFUL_DRAIN_TIMEOUT);
+        }
+
         let is_unauthorized = response
             .error
             .as_ref()
             .is_some_and(|err| err.code == "UNAUTHORIZED");
 
-        append_response(&mut write_buf, &response)?;
+        append_response(&mut write_buf, &response, max_response_bytes)?;
         drop(response);
         if let Some(h) = hold {
             pending_holds.push(h);
@@ -177,7 +333,16 @@ where
             || reader.buffer().is_empty()
             || write_buf.len() >= CONNECTION_BUFFER_BYTES;
         if flush_now {
-            flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await?;
+            let Some(wt) = compute_write_timeout(
+                idle_timeout,
+                authenticated,
+                pre_auth_deadline,
+                drain_deadline,
+            ) else {
+                pending_holds.clear();
+                break;
+            };
+            flush_write_buf(reader.get_mut(), &mut write_buf, wt).await?;
             pending_holds.clear();
         }
 
@@ -204,11 +369,65 @@ where
     Ok(())
 }
 
-fn append_response(write_buf: &mut Vec<u8>, response: &RpcResponse) -> io::Result<()> {
-    serde_json::to_writer(&mut *write_buf, response)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    write_buf.push(b'\n');
-    Ok(())
+struct BoundedFrameWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    start_len: usize,
+    max_frame_bytes: usize,
+}
+
+impl io::Write for BoundedFrameWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let written = self.buf.len().saturating_sub(self.start_len);
+        // Reserve 1 byte for the trailing '\n' delimiter.
+        if written.saturating_add(data.len()).saturating_add(1) > self.max_frame_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "serialized response exceeds max_response_bytes",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn append_response(
+    write_buf: &mut Vec<u8>,
+    response: &RpcResponse,
+    max_response_bytes: usize,
+) -> io::Result<()> {
+    let start_len = write_buf.len();
+    let mut writer = BoundedFrameWriter {
+        buf: write_buf,
+        start_len,
+        max_frame_bytes: max_response_bytes,
+    };
+
+    match serde_json::to_writer(&mut writer, response) {
+        Ok(()) => {
+            write_buf.push(b'\n');
+            Ok(())
+        }
+        Err(error) => {
+            write_buf.truncate(start_len);
+            if error.io_error_kind() == Some(io::ErrorKind::WriteZero) {
+                let fallback = RpcResponse::err(
+                    response.id.clone(),
+                    "RESPONSE_TOO_LARGE",
+                    format!("response exceeds {max_response_bytes} byte limit"),
+                );
+                serde_json::to_writer(&mut *write_buf, &fallback)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                write_buf.push(b'\n');
+                Ok(())
+            } else {
+                Err(io::Error::new(io::ErrorKind::InvalidData, error))
+            }
+        }
+    }
 }
 
 async fn flush_write_buf<W>(

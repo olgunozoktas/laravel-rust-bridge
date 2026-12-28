@@ -124,3 +124,55 @@ fn render_all_inline_produces_matching_variants() {
     assert_eq!((variants[0].width, variants[0].height), (48, 24));
     assert_eq!((variants[1].width, variants[1].height), (24, 12));
 }
+
+#[test]
+fn v060_bounded_channel_handles_burst_above_capacity_and_drains_on_drop() {
+    // 10 distinct widths exceed QUEUE_CAPACITY (4), exercising TrySendError::Full inline fallback.
+    let widths = [16, 20, 24, 28, 32, 36, 40, 44, 48, 52];
+    let source = rgb_source(64, 32);
+    let variants = render_all_parallel(Arc::clone(&source), &widths, 80, 0, ImageLimits::default())
+        .expect("burst above queue capacity should succeed");
+    assert_eq!(variants.len(), widths.len());
+    for (variant, &expected_w) in variants.iter().zip(widths.iter()) {
+        assert_eq!(variant.width, expected_w);
+    }
+    // Zero orphaned worker references to DecodedPixels after return.
+    assert_eq!(Arc::strong_count(&source), 1);
+
+    // PendingDrainGuard cancels and drains submitted tasks on drop so strong_count returns to 1.
+    let pool = VariantPool::for_current_process().expect("pool");
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = PendingDrainGuard {
+            cancel: Arc::clone(&cancel),
+            pending: Vec::new(),
+        };
+        if let Ok(rx) = pool.submit(
+            Arc::clone(&source),
+            32,
+            80,
+            0,
+            ImageLimits::default(),
+            Arc::clone(&cancel),
+        ) {
+            guard.pending.push((0, 32, rx));
+        }
+        // Dropping guard without consuming pending must set cancel=true and drain rx.
+    }
+    assert!(cancel.load(Ordering::Acquire));
+    assert_eq!(Arc::strong_count(&source), 1);
+
+    // clamp_dimension_limit and to_codec_limits enforce MAX_DIMENSION ceiling even when struct fields exceed it.
+    assert_eq!(
+        crate::clamp_dimension_limit(99_999, MAX_DIMENSION),
+        MAX_DIMENSION
+    );
+    let oversized_limits = ImageLimits {
+        max_source_width: 50_000,
+        max_source_height: 50_000,
+        ..ImageLimits::default()
+    };
+    let codec = oversized_limits.to_codec_limits();
+    assert_eq!(codec.max_image_width, Some(MAX_DIMENSION));
+    assert_eq!(codec.max_image_height, Some(MAX_DIMENSION));
+}

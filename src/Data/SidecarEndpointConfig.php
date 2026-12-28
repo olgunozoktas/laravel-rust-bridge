@@ -24,9 +24,22 @@ final readonly class SidecarEndpointConfig
         public int $circuitBreakerFailureThreshold = 5,
         public float $circuitBreakerCooldownSeconds = 10.0,
         public int $maxResponseBytes = SidecarTransport::DEFAULT_MAX_RESPONSE_BYTES,
+        public int $maxBatchCalls = SidecarTransport::DEFAULT_MAX_BATCH_CALLS,
     ) {
         if (trim($this->endpoint) === '') {
             throw new InvalidArgumentException('Sidecar endpoint cannot be empty.');
+        }
+
+        if (! is_finite($this->connectTimeoutSeconds)) {
+            throw new InvalidArgumentException('Sidecar connectTimeoutSeconds must be a finite float.');
+        }
+
+        if (! is_finite($this->readTimeoutSeconds)) {
+            throw new InvalidArgumentException('Sidecar readTimeoutSeconds must be a finite float.');
+        }
+
+        if (! is_finite($this->circuitBreakerCooldownSeconds)) {
+            throw new InvalidArgumentException('Sidecar circuitBreakerCooldownSeconds must be a finite float.');
         }
     }
 
@@ -49,6 +62,7 @@ final readonly class SidecarEndpointConfig
             circuitBreakerFailureThreshold: (int) ($breaker['failure_threshold'] ?? ($config['circuit_breaker_failure_threshold'] ?? 5)),
             circuitBreakerCooldownSeconds: (float) ($breaker['cooldown_seconds'] ?? ($config['circuit_breaker_cooldown_seconds'] ?? 10.0)),
             maxResponseBytes: (int) ($config['max_response_bytes'] ?? SidecarTransport::DEFAULT_MAX_RESPONSE_BYTES),
+            maxBatchCalls: (int) ($config['max_batch_calls'] ?? SidecarTransport::DEFAULT_MAX_BATCH_CALLS),
         );
     }
 
@@ -74,6 +88,7 @@ final readonly class SidecarEndpointConfig
             'circuitBreakerFailureThreshold' => $this->circuitBreakerFailureThreshold,
             'circuitBreakerCooldownSeconds' => $this->circuitBreakerCooldownSeconds,
             'maxResponseBytes' => $this->maxResponseBytes,
+            'maxBatchCalls' => $this->maxBatchCalls,
         ];
     }
 }

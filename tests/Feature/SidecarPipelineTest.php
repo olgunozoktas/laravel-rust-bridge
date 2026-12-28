@@ -54,7 +54,7 @@ it('pipeline: works against the real Rust sidecar', function (): void {
 
     $sidecar = ProcessHelper::startAndWaitReady([$binary, '--listen', 'tcp://127.0.0.1:0']);
     try {
-        $transport = new SidecarTransport(endpoint: $sidecar->readyEndpoint);
+        $transport = new SidecarTransport(endpoint: $sidecar->readyEndpoint, maxBatchCalls: 1000);
         $calls = array_fill(0, 1000, new SidecarCall('system', 'health'));
         $calls[500] = new SidecarCall('missing', 'action');
 

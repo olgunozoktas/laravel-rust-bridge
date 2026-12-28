@@ -47,9 +47,8 @@ final class GdImageVariantGenerator implements ImageVariantGenerator
         $sourceWidth = imagesx($source);
         $sourceHeight = imagesy($source);
 
-        if ($sourceWidth <= 0 || $sourceHeight <= 0) {
-            throw new InvalidImageInputException('Decoded image has invalid dimensions.');
-        }
+        // Re-check decoded dimensions post-decode in case header metadata disagreed with GD's decoded bitmap.
+        $this->validator->validateDecodedDimensions($sourceWidth, $sourceHeight);
 
         $targetHeights = [];
         foreach ($widths as $targetWidth) {

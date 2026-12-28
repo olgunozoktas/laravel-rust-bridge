@@ -18,13 +18,49 @@ final readonly class ImageInputValidator
 
     public const DEFAULT_MAX_VARIANTS = 16;
 
+    public int $maxInputBytes;
+
+    public int $maxSourceWidth;
+
+    public int $maxSourceHeight;
+
+    public int $maxSourcePixels;
+
+    public int $maxVariants;
+
     public function __construct(
-        public int $maxInputBytes = self::DEFAULT_MAX_INPUT_BYTES,
-        public int $maxSourceWidth = ImageVariantGenerator::MAX_DIMENSION,
-        public int $maxSourceHeight = ImageVariantGenerator::MAX_DIMENSION,
-        public int $maxSourcePixels = self::DEFAULT_MAX_SOURCE_PIXELS,
-        public int $maxVariants = self::DEFAULT_MAX_VARIANTS,
-    ) {}
+        int $maxInputBytes = self::DEFAULT_MAX_INPUT_BYTES,
+        int $maxSourceWidth = ImageVariantGenerator::MAX_DIMENSION,
+        int $maxSourceHeight = ImageVariantGenerator::MAX_DIMENSION,
+        int $maxSourcePixels = self::DEFAULT_MAX_SOURCE_PIXELS,
+        int $maxVariants = self::DEFAULT_MAX_VARIANTS,
+    ) {
+        if ($maxInputBytes <= 0) {
+            throw new InvalidImageInputException('maxInputBytes must be a positive integer.');
+        }
+
+        if ($maxSourceWidth <= 0) {
+            throw new InvalidImageInputException('maxSourceWidth must be a positive integer.');
+        }
+
+        if ($maxSourceHeight <= 0) {
+            throw new InvalidImageInputException('maxSourceHeight must be a positive integer.');
+        }
+
+        if ($maxSourcePixels <= 0) {
+            throw new InvalidImageInputException('maxSourcePixels must be a positive integer.');
+        }
+
+        if ($maxVariants <= 0) {
+            throw new InvalidImageInputException('maxVariants must be a positive integer.');
+        }
+
+        $this->maxInputBytes = $maxInputBytes;
+        $this->maxSourceWidth = min($maxSourceWidth, ImageVariantGenerator::MAX_DIMENSION);
+        $this->maxSourceHeight = min($maxSourceHeight, ImageVariantGenerator::MAX_DIMENSION);
+        $this->maxSourcePixels = $maxSourcePixels;
+        $this->maxVariants = $maxVariants;
+    }
 
     /**
      * Validates input payload size, target widths, WebP quality, and compression effort.
@@ -105,8 +141,20 @@ final readonly class ImageInputValidator
         $width = (int) $info[0];
         $height = (int) $info[1];
 
+        $this->validateDecodedDimensions($width, $height, 'Decoded image header reports invalid dimensions.');
+
+        return [$width, $height];
+    }
+
+    /**
+     * Validates source dimensions (both pre-decode from header and post-decode from `imagesx()`/`imagesy()`).
+     *
+     * @throws InvalidImageInputException
+     */
+    public function validateDecodedDimensions(int $width, int $height, string $invalidMessage = 'Decoded image has invalid dimensions.'): void
+    {
         if ($width <= 0 || $height <= 0) {
-            throw new InvalidImageInputException('Decoded image header reports invalid dimensions.');
+            throw new InvalidImageInputException($invalidMessage);
         }
 
         if ($width > $this->maxSourceWidth || $height > $this->maxSourceHeight) {
@@ -127,8 +175,6 @@ final readonly class ImageInputValidator
                 $this->maxSourcePixels,
             ));
         }
-
-        return [$width, $height];
     }
 
     /**

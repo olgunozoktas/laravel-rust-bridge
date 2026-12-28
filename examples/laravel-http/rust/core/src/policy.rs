@@ -5,10 +5,14 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use laravel::http::header::{HeaderName, HeaderValue};
 use url::Url;
 
 /// Default maximum response body accepted per request (8 MiB).
 pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Default maximum response headers footprint accepted per request (64 KiB).
+pub const DEFAULT_MAX_RESPONSE_HEADERS_BYTES: usize = 64 * 1024;
 
 /// Default maximum request body accepted per request (4 MiB).
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -18,6 +22,9 @@ pub const DEFAULT_MAX_BATCH_SIZE: usize = 1024;
 
 /// Default maximum of response body bytes held at the same time by all batches of one bridge (256 MiB).
 pub const DEFAULT_MAX_TOTAL_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Default maximum total wall-clock timeout across an entire `send_batch` call (5 minutes).
+pub const DEFAULT_MAX_BATCH_TIMEOUT_MS: u64 = 300_000;
 
 /// Security policy applied to every outgoing request dispatched by [`crate::LaravelHttpBridge`].
 #[derive(Debug, Clone)]
@@ -33,9 +40,13 @@ pub struct OutboundHttpPolicy {
     pub max_request_body_bytes: usize,
     /// Maximum response body size kept per request before rejecting with `response_too_large`.
     pub max_response_body_bytes: usize,
+    /// Maximum response header bytes permitted per request before rejecting with `response_headers_too_large`.
+    pub max_response_headers_bytes: usize,
     /// Maximum response body bytes held at the same time by all running batches of one bridge (all its clones and
     /// all connections). A body that does not fit fails with `response_budget_exceeded`.
     pub max_total_response_bytes: usize,
+    /// Maximum total wall-clock deadline for one `send_batch` call in milliseconds.
+    pub max_batch_timeout_ms: u64,
 }
 
 impl Default for OutboundHttpPolicy {
@@ -46,7 +57,9 @@ impl Default for OutboundHttpPolicy {
             max_batch_size: DEFAULT_MAX_BATCH_SIZE,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
             max_response_body_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
+            max_response_headers_bytes: DEFAULT_MAX_RESPONSE_HEADERS_BYTES,
             max_total_response_bytes: DEFAULT_MAX_TOTAL_RESPONSE_BYTES,
+            max_batch_timeout_ms: DEFAULT_MAX_BATCH_TIMEOUT_MS,
         }
     }
 }
@@ -63,6 +76,19 @@ pub const fn clamp_timeout_ms(ms: u64, max_ms: u64) -> u64 {
     if ms > max_ms { max_ms } else { ms }
 }
 
+/// Clamps an item's effective deadline against remaining batch deadline budget (formally verified by AnTT).
+///
+/// @antt requires: item_ms >= 1 && batch_remaining_ms >= 1
+/// @antt ensures: result >= 1 && result <= item_ms && result <= batch_remaining_ms
+#[must_use]
+pub const fn clamp_batch_deadline_ms(item_ms: u64, batch_remaining_ms: u64) -> u64 {
+    if item_ms > batch_remaining_ms {
+        batch_remaining_ms
+    } else {
+        item_ms
+    }
+}
+
 impl OutboundHttpPolicy {
     /// Strict production preset blocking loopback, private, and link-local/metadata networks.
     #[must_use]
@@ -73,17 +99,22 @@ impl OutboundHttpPolicy {
         }
     }
 
-    /// Validates a single header value (such as `content_type`) for CR/LF/NUL injection.
+    /// Validates a single header value (such as `content_type`) for CR/LF/NUL injection and HTTP header syntax.
     pub(crate) fn validate_header_value(name: &str, value: &str) -> Result<(), String> {
         if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
             return Err(format!(
                 "header `{name}` contains invalid control characters"
             ));
         }
+        if HeaderValue::from_str(value).is_err() {
+            return Err(format!(
+                "header `{name}` contains invalid HTTP header value characters"
+            ));
+        }
         Ok(())
     }
 
-    /// Validates headers for CR/LF/NUL injection before sending.
+    /// Validates header names and values for CR/LF/NUL injection and strict `HeaderName`/`HeaderValue` syntax.
     pub(crate) fn validate_headers(headers: &BTreeMap<String, String>) -> Result<(), String> {
         for (name, value) in headers {
             if name.trim().is_empty() || name.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
@@ -91,7 +122,27 @@ impl OutboundHttpPolicy {
                     "header `{name}` contains invalid control characters"
                 ));
             }
+            if HeaderName::from_bytes(name.as_bytes()).is_err() {
+                return Err(format!("header `{name}` is not a valid HTTP header name"));
+            }
             Self::validate_header_value(name, value)?;
+        }
+        Ok(())
+    }
+
+    /// Validates headers against syntax rules and blocks `Host` header override when `allowed_hosts` is configured.
+    pub(crate) fn validate_headers_for_policy(
+        &self,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        Self::validate_headers(headers)?;
+        if !self.allowed_hosts.is_empty()
+            && headers.keys().any(|name| name.eq_ignore_ascii_case("host"))
+        {
+            return Err(
+                "overriding the `Host` header is not permitted when `allowed_hosts` is configured"
+                    .to_owned(),
+            );
         }
         Ok(())
     }
@@ -137,25 +188,44 @@ impl OutboundHttpPolicy {
 }
 
 /// Removes any embedded `user:pass@` credentials from a URL before placing it in response metadata.
+///
+/// Falls back to a raw `://...@` authority stripper when `Url::parse` fails (for example
+/// `https://alice:secret@bad host/v1`), ensuring credentials never leak on malformed URLs.
 #[must_use]
 pub(crate) fn redact_url_credentials(raw_url: &str) -> String {
-    let Ok(mut parsed) = Url::parse(raw_url) else {
+    if let Ok(mut parsed) = Url::parse(raw_url) {
+        if parsed.username().is_empty() && parsed.password().is_none() {
+            return raw_url.to_owned();
+        }
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.to_string();
+    }
+
+    // Fallback raw stripper for unparseable URLs containing `scheme://userinfo@host...`.
+    let Some(sep_idx) = raw_url.find("://") else {
+        return raw_url.to_owned();
+    };
+    let auth_start = sep_idx + 3;
+    let rest = &raw_url[auth_start..];
+    let auth_end_rel = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end_rel];
+    let Some(at_idx) = authority.rfind('@') else {
         return raw_url.to_owned();
     };
 
-    if parsed.username().is_empty() && parsed.password().is_none() {
-        return raw_url.to_owned();
-    }
-
-    let _ = parsed.set_username("");
-    let _ = parsed.set_password(None);
-    parsed.to_string()
+    let mut out = String::with_capacity(raw_url.len().saturating_sub(at_idx + 1));
+    out.push_str(&raw_url[..auth_start]);
+    out.push_str(&authority[at_idx + 1..]);
+    out.push_str(&rest[auth_end_rel..]);
+    out
 }
 
 /// Scrubs any embedded `scheme://user:pass@` credentials from client error messages.
 ///
 /// First replaces exact occurrences of `raw_url` with `safe_url`, then strips any remaining
 /// `scheme://userinfo@host` patterns that `reqwest` or `url` may format into error strings.
+/// RFC 3986 `sub-delims` such as `)` or `'` inside `userinfo` do not terminate authority scanning.
 #[must_use]
 pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &str) -> String {
     let mut cleaned = if !raw_url.is_empty() && raw_url != safe_url {
@@ -172,13 +242,9 @@ pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &s
         out.push_str(&cleaned[cursor..auth_start]);
 
         let rest = &cleaned[auth_start..];
+        // Do NOT stop at RFC 3986 sub-delims (`)`, `'`) or `]`, which may appear inside userinfo or IPv6 literals.
         let auth_end_rel = rest
-            .find(|c: char| {
-                matches!(
-                    c,
-                    '/' | '?' | '#' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ')' | ']' | '>'
-                )
-            })
+            .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\t' | '\r' | '\n' | '"' | '>'))
             .unwrap_or(rest.len());
         let authority = &rest[..auth_end_rel];
 
@@ -234,7 +300,7 @@ fn host_matches_allowlist(host: &str, patterns: &[String]) -> bool {
 }
 
 /// Returns `true` for loopback, private, link-local (AWS/GCP/Azure metadata), CGNAT, multicast,
-/// unspecified, or IPv4-mapped private IPv6 addresses.
+/// unspecified, special-purpose RFC ranges, or IPv4-mapped private IPv6 addresses.
 #[must_use]
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
@@ -257,6 +323,8 @@ fn is_blocked_v4(ip: Ipv4Addr) -> bool {
         || (a == 100 && (64..=127).contains(&b))
         // IETF Protocol Assignments (192.0.0.0/24)
         || (a == 192 && b == 0 && c == 0)
+        // Deprecated 6to4 Relay Anycast (192.88.99.0/24, RFC 7526)
+        || (a == 192 && b == 88 && c == 99)
         // Benchmarking (198.18.0.0/15)
         || (a == 198 && (b == 18 || b == 19))
         // Reserved for future use / Class E (240.0.0.0/4)
@@ -276,6 +344,8 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
+        // Discard-Only Address Block (100::/64, RFC 6666)
+        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
         // Unique Local Addresses (fc00::/7)
         || (segments[0] & 0xfe00) == 0xfc00
         // Link-local unicast (fe80::/10)
@@ -285,10 +355,16 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         // Local-use NAT64 translation prefix (64:ff9b:1::/48, RFC 8215):
         // embedding position is operator-defined, so block unconditionally.
         || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001)
-        // Teredo (2001::/32): the tunnel can reach an IPv4 address that this policy never checks
-        || (segments[0] == 0x2001 && segments[1] == 0x0000)
-        // Documentation (2001:db8::/32)
+        // IETF Protocol Assignments (2001::/23, RFC 2928), which encompasses:
+        //   - Teredo (2001::/32, RFC 4380)
+        //   - Benchmarking (2001:2::/48, RFC 5180)
+        //   - Deprecated ORCHID (2001:10::/28, RFC 4843)
+        //   - ORCHIDv2 (2001:20::/28, RFC 7343)
+        || (segments[0] == 0x2001 && (segments[1] & 0xfe00) == 0x0000)
+        // Documentation (2001:db8::/32, RFC 3849)
         || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        // Documentation (3fff::/20, RFC 9637)
+        || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0x0000)
 }
 
 /// Returns the IPv4 address that an IPv6 translation or tunnel prefix carries, so that the IPv4 rules also apply to
@@ -530,5 +606,78 @@ mod tests {
         assert!(!is_valid_host_pattern("."));
         assert!(!is_valid_host_pattern("*."));
         assert!(!is_valid_host_pattern("*"));
+    }
+
+    #[test]
+    fn v060_redacts_unparseable_url_credentials_and_subdelim_error_urls() {
+        // Unparseable URL containing a space in the host must still have credentials stripped.
+        let unparseable = "https://alice:topsecret@bad host/v1?ok=1";
+        let redacted = redact_url_credentials(unparseable);
+        assert!(!redacted.contains("topsecret"), "{redacted}");
+        assert!(!redacted.contains("alice:"), "{redacted}");
+        assert_eq!(redacted, "https://bad host/v1?ok=1");
+
+        // Password containing `@` and `)` in an unparseable URL must also be stripped completely.
+        let nested_at = "https://alice:p@ss)word@bad host/v2#frag";
+        let redacted2 = redact_url_credentials(nested_at);
+        assert!(!redacted2.contains("alice"), "{redacted2}");
+        assert!(!redacted2.contains("word"), "{redacted2}");
+        assert_eq!(redacted2, "https://bad host/v2#frag");
+
+        // RFC 3986 sub-delims like `)` and `'` inside userinfo must not abort authority scanning before `@`.
+        let err_paren = "error sending request for url (https://alice:my)pw@api.example.com/v1): connection refused";
+        let scrubbed_paren = scrub_error_credentials(err_paren, "", "");
+        assert!(!scrubbed_paren.contains("my)pw"), "{scrubbed_paren}");
+        assert!(!scrubbed_paren.contains("alice:"), "{scrubbed_paren}");
+        assert!(
+            scrubbed_paren.contains("https://api.example.com/v1"),
+            "{scrubbed_paren}"
+        );
+
+        let err_quote = "failed requesting 'https://bob:sec'ret@api.example.com/v2'";
+        let scrubbed_quote = scrub_error_credentials(err_quote, "", "");
+        assert!(!scrubbed_quote.contains("sec'ret"), "{scrubbed_quote}");
+        assert!(
+            scrubbed_quote.contains("https://api.example.com/v2"),
+            "{scrubbed_quote}"
+        );
+    }
+
+    #[test]
+    fn v060_blocks_rfc_special_ips_and_host_override_with_allowlist() {
+        for raw in [
+            "192.88.99.1", // RFC 7526 Deprecated 6to4 Relay Anycast
+            "100::1",      // RFC 6666 Discard-Only
+            "2001:1::1",   // RFC 2928 IETF Protocol Assignments
+            "2001:2::1",   // RFC 5180 Benchmarking
+            "2001:10::1",  // RFC 4843 Deprecated ORCHID
+            "2001:20::1",  // RFC 7343 ORCHIDv2
+            "3fff::1",     // RFC 9637 Documentation
+            "3fff:fff::1", // RFC 9637 upper bound
+        ] {
+            let ip: IpAddr = raw.parse().expect("valid IP");
+            assert!(is_blocked_ip(ip), "expected {raw} to be blocked");
+        }
+
+        // Strict HeaderName / HeaderValue validation
+        let bad_name = BTreeMap::from([("bad header name".to_owned(), "ok".to_owned())]);
+        assert!(OutboundHttpPolicy::validate_headers(&bad_name).is_err());
+
+        let bad_val = BTreeMap::from([("x-test".to_owned(), "bad\x7fvalue".to_owned())]);
+        assert!(OutboundHttpPolicy::validate_headers(&bad_val).is_err());
+
+        // Host override blocked when allowed_hosts is configured, allowed when empty
+        let host_hdr = BTreeMap::from([("Host".to_owned(), "evil.internal".to_owned())]);
+        let open_policy = OutboundHttpPolicy::default();
+        assert!(open_policy.validate_headers_for_policy(&host_hdr).is_ok());
+
+        let allowlisted = OutboundHttpPolicy {
+            allowed_hosts: vec!["api.example.com".to_owned()],
+            ..OutboundHttpPolicy::default()
+        };
+        assert!(allowlisted.validate_headers_for_policy(&host_hdr).is_err());
+
+        assert_eq!(clamp_batch_deadline_ms(5_000, 1_200), 1_200);
+        assert_eq!(clamp_batch_deadline_ms(500, 1_200), 500);
     }
 }
