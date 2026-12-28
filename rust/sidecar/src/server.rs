@@ -16,10 +16,12 @@ use crate::protocol::ModuleRegistry;
 
 mod connection;
 
-pub use connection::effective_write_timeout_ms;
 use connection::handle_connection_with_limit;
 #[cfg(test)]
 use connection::{MAX_CONSECUTIVE_BLANK_LINES, handle_connection};
+pub use connection::{
+    MIN_MAX_RESPONSE_BYTES, effective_max_response_bytes, effective_write_timeout_ms,
+};
 
 /// Process-wide lock serializing `libc::umask(0o177)` around `UnixListener::bind`.
 #[cfg(unix)]
@@ -31,6 +33,9 @@ pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// Default maximum serialized NDJSON response frame length emitted by the server (16 MiB).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum permitted concurrent client connections (bounds `tokio::sync::Semaphore::new` cleanly).
+pub const MAX_CONNECTIONS: usize = 65_535;
+
 /// Pause after a failed `accept()` (for example `EMFILE`: too many open files) before the next try, so the
 /// listener keeps running without a busy loop.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
@@ -38,13 +43,26 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 /// Maximum time waited on shutdown for in-flight RPC connections to finish before returning.
 pub(super) const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Guarantees the connection semaphore always has at least 1 permit (formally verified by AnTT).
+/// Maximum time waited while probing an existing Unix domain socket for a live listener.
+#[cfg(unix)]
+const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Guarantees the connection semaphore always has between `1` and `65_535` ([`MAX_CONNECTIONS`])
+/// permits (formally verified by AnTT), preventing `tokio::sync::Semaphore::new()` panics.
 ///
-/// @antt ensures: result >= 1 && result >= requested
+/// @antt ensures: result >= 1 && result <= 65535
 #[must_use]
 pub const fn effective_max_connections(requested: usize) -> usize {
-    if requested < 1 { 1 } else { requested }
+    if requested < 1 {
+        1
+    } else if requested > 65_535 {
+        65_535
+    } else {
+        requested
+    }
 }
+
+const _: () = assert!(MAX_CONNECTIONS == 65_535);
 
 /// Runtime listener and resilience settings for [`serve_with_config`].
 #[derive(Debug, Clone)]
@@ -290,7 +308,8 @@ async fn serve_tcp_with_policy(
 
     // One signal listener for the whole accept loop: a new listener on each loop pass costs a registration on every
     // accept, and a signal that arrives between two passes is lost.
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, shutdown_rx) =
+        tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
@@ -329,18 +348,74 @@ async fn serve_tcp_with_policy(
         }
     }
 
-    let _ = shutdown_tx.send(true);
+    let drain_deadline = tokio::time::Instant::now() + GRACEFUL_DRAIN_TIMEOUT;
+    let _ = shutdown_tx.send(Some(drain_deadline));
     drop(listener);
-    drain_active_connections(&permits, max_permits).await;
+    drain_active_connections(&permits, max_permits, drain_deadline).await;
 
     Ok(())
 }
 
-async fn drain_active_connections(permits: &Semaphore, max_permits: u32) {
+async fn drain_active_connections(
+    permits: &Semaphore,
+    max_permits: u32,
+    drain_deadline: tokio::time::Instant,
+) {
     if max_permits == 0 {
         return;
     }
-    let _ = tokio::time::timeout(GRACEFUL_DRAIN_TIMEOUT, permits.acquire_many(max_permits)).await;
+    let _ = tokio::time::timeout_at(drain_deadline, permits.acquire_many(max_permits)).await;
+}
+
+#[cfg(unix)]
+fn socket_lock_path(path: &std::path::Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Advisory `flock(LOCK_EX | LOCK_NB)` RAII guard on a sibling `<socket>.lock` file serializing
+/// stale-socket probing, unlinking, and binding across concurrent restarts.
+#[cfg(unix)]
+struct UnixSocketBindLock {
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl UnixSocketBindLock {
+    fn acquire(socket_path: &std::path::Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let lock_path = socket_lock_path(socket_path);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)?;
+
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "another process holds the socket bind lock: {}",
+                        lock_path.display()
+                    ),
+                ));
+            }
+            return Err(err);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -430,10 +505,10 @@ impl Drop for SocketFileGuard {
 }
 
 /// Makes `path` free for a new listener. A socket file that no process listens on (left by a crash or
-/// `SIGKILL`) is stale and is removed only after re-verifying its `(st_dev, st_ino)` has not changed
-/// during the liveness probe (mitigating concurrent-restart TOCTOU races).
+/// `SIGKILL`) is probed asynchronously with a short timeout and removed only after re-verifying its
+/// `(st_dev, st_ino)` under the sibling `<socket>.lock` advisory lock.
 #[cfg(unix)]
-fn clear_stale_socket(path: &std::path::Path) -> io::Result<()> {
+async fn clear_stale_socket(path: &std::path::Path) -> io::Result<()> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     let metadata = match std::fs::symlink_metadata(path) {
@@ -450,12 +525,12 @@ fn clear_stale_socket(path: &std::path::Path) -> io::Result<()> {
     let orig_dev = metadata.dev();
     let orig_ino = metadata.ino();
 
-    match std::os::unix::net::UnixStream::connect(path) {
-        Ok(_) => Err(io::Error::new(
+    match tokio::time::timeout(SOCKET_PROBE_TIMEOUT, tokio::net::UnixStream::connect(path)).await {
+        Ok(Ok(_)) | Err(_) => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             format!("another process listens on socket: {}", path.display()),
         )),
-        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+        Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
             // Re-verify the exact socket inode before unlinking so a concurrent restart's fresh socket is never deleted.
             let latest = match std::fs::symlink_metadata(path) {
                 Ok(latest) => latest,
@@ -480,8 +555,8 @@ fn clear_stale_socket(path: &std::path::Path) -> io::Result<()> {
                 Err(err) => Err(err),
             }
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(Err(error)) => Err(error),
     }
 }
 
@@ -519,13 +594,17 @@ async fn serve_unix_with_limit(
     max_response_bytes: usize,
 ) -> io::Result<()> {
     let max_permits = u32::try_from(permits.available_permits()).unwrap_or(u32::MAX);
-    clear_stale_socket(&path)?;
-    let (listener, _socket_file) = bind_private_unix_socket(&path)?;
+    let (listener, _socket_file) = {
+        let _bind_lock = UnixSocketBindLock::acquire(&path)?;
+        clear_stale_socket(&path).await?;
+        bind_private_unix_socket(&path)?
+    };
 
     println!("READY unix://{}", path.display());
     io::stdout().flush()?;
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, shutdown_rx) =
+        tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
@@ -563,9 +642,10 @@ async fn serve_unix_with_limit(
         }
     }
 
-    let _ = shutdown_tx.send(true);
+    let drain_deadline = tokio::time::Instant::now() + GRACEFUL_DRAIN_TIMEOUT;
+    let _ = shutdown_tx.send(Some(drain_deadline));
     drop(listener);
-    drain_active_connections(&permits, max_permits).await;
+    drain_active_connections(&permits, max_permits, drain_deadline).await;
     Ok(())
 }
 

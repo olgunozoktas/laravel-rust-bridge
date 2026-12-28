@@ -12,6 +12,8 @@ use Olgun\RustBridge\Data\SidecarCall;
 use Olgun\RustBridge\Data\SidecarReply;
 use Olgun\RustBridge\Exceptions\SidecarTransportException;
 
+use Olgun\RustBridge\Sidecar\PipelinedExchange;
+
 /**
  * Decorator protecting PHP-FPM / Horizon workers from repeated connection timeouts when the
  * sidecar is down. Opens after consecutive transport failures and probes recovery after cooldown.
@@ -35,9 +37,7 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
         private readonly float $cooldownSeconds = 10.0,
         private readonly ?Closure $clock = null,
     ) {
-        if (! is_finite($this->cooldownSeconds)) {
-            throw new InvalidArgumentException('CircuitBreakerTransport cooldownSeconds must be a finite float.');
-        }
+        PipelinedExchange::validateTimeoutSeconds($this->cooldownSeconds, 'CircuitBreakerTransport cooldownSeconds');
     }
 
     public function call(string $module, string $action, array $payload = [], bool $idempotent = false): array
@@ -52,11 +52,12 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
             return $result;
         } catch (SidecarTransportException $exception) {
             // Only trip the circuit on transport/availability failures, never on RPC errors or local validation errors.
-            // Only close a half-open circuit when the sidecar actually responded (never on local pre-send invalidRequest).
+            // Any error proving the live sidecar responded resets both HALF-OPEN and CLOSED consecutive failure counts;
+            // local pre-send invalidRequest errors never reset circuit state.
             if ($exception->isTransportFailure()) {
                 $this->inner->disconnect();
                 $this->recordFailure($this->now(), $isProbe);
-            } elseif ($isProbe && $exception->provesSidecarReachable()) {
+            } elseif ($exception->provesSidecarReachable()) {
                 $this->reset();
             }
 
@@ -117,7 +118,7 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
             if ($exception->isTransportFailure()) {
                 $this->inner->disconnect();
                 $this->recordFailure($this->now(), $isProbe);
-            } elseif ($isProbe && $exception->provesSidecarReachable()) {
+            } elseif ($exception->provesSidecarReachable()) {
                 $this->reset();
             }
 

@@ -13,7 +13,7 @@ use std::thread;
 
 use crate::{
     DecodedPixels, ImageLimits, ImageVariantError, WebpVariant, render_variant,
-    validate_target_variant,
+    render_variant_with_mt, validate_target_variant,
 };
 
 /// Fixed helper worker count per process (2 helpers + calling thread = 3 concurrent variants).
@@ -191,12 +191,13 @@ fn worker_loop(rx: &Arc<Mutex<mpsc::Receiver<VariantTask>>>) {
         }
 
         let outcome = run_task_isolated(target_width, || {
-            render_variant(
+            render_variant_with_mt(
                 &task.source,
                 target_width,
                 task.quality,
                 task.effort,
                 task.limits,
+                false,
             )
             .map(|(variant, _)| variant)
         });

@@ -1,0 +1,42 @@
+# 2026-12-28 — v0.7.0: Zero-Trust Red-Team Hardening, Syscall/SIMD Perf & Coupled TLA+ Proofs
+
+- **P0-1 — Shutdown Channel Drop Busy-Spin Fix (`rust/sidecar/src/server/connection.rs`):**
+  - Handled `Err(_)` from `shutdown.changed()` (and `shutdown.has_changed().is_err()`) identically to a broadcast shutdown signal (flushing `write_buf` under `drain_deadline`, clearing `pending_holds`, and breaking cleanly), eliminating an infinite 100% CPU spin if `watch::Sender` is dropped.
+- **P0-2 — Bounded `--max-connections` & Semaphore Safety (`rust/sidecar/src/cli.rs`, `server.rs`):**
+  - Defined `pub const MAX_CONNECTIONS: usize = 65_535;`, rejected out-of-range `--max-connections` on CLI, and clamped via AnTT-verified `effective_max_connections()` (`1..=65_535`), eliminating `tokio::sync::Semaphore::new()` panics.
+- **P0-3 — Malformed URL Credential Redaction (`examples/laravel-http/rust/core/src/policy.rs`):**
+  - Updated `redact_url_credentials()` and `scrub_error_credentials()` so whenever `Url::parse()` fails, scanning continues up to whitespace/control characters using `rfind('@')`, ensuring malformed URLs with `/`, `?`, or `#` in userinfo (`https://alice:p?secret@badhost/v1`) never leak credentials while valid URLs with `@` in query strings stay intact.
+- **P0-4 — Per-Connection `UNAUTHORIZED` Tracking (`src/Sidecar/SidecarTransport.php`):**
+  - Promoted `private int $consecutiveUnauthorized = 0;` to per-connection state (reset on `disconnect()` and on any non-`UNAUTHORIZED` reply); disconnects immediately upon reaching `MAX_CONSECUTIVE_UNAUTHORIZED` (`3`) so server-closed sockets are never cached and remaining pipelined batch calls are classified as `abortedInBatch`.
+- **P0-5 — Finite Positive Timeout/Cooldown/Limit Bounds (`SidecarTransport.php`, `PipelinedExchange.php`, `CircuitBreakerTransport.php`, `SidecarEndpointConfig.php`):**
+  - Rejected `<= 0.0`, non-finite, and `> 86_400.0` timeouts/cooldowns (backed by AnTT-verified `PipelinedExchange::timeoutBudgetNs()`), preventing `int` overflow `TypeError`s and `INF` circuit-breaker locks; rejected `maxBatchCalls < 1` and `maxResponseBytes`/`maxBatchResponseBytes < 512`.
+- **P0-6 — Batch Deadline Clamping & CLI Timeout Validation (`examples/laravel-http/rust/core/src/lib.rs`, `policy.rs`, `sidecar/src/main.rs`):**
+  - Added AnTT-verified `clamp_max_batch_timeout_ms` (`1..=86_400_000`) + `Instant::checked_add` for `batch_deadline_at` and validated CLI `--timeout-ms`/`--connect-timeout-ms` to `1..=MAX_ITEM_TIMEOUT_MS` (`300_000`).
+- **P1-7 — Scoped `set_error_handler()` & Locale-Safe `EINTR` Detection (`src/Sidecar/PipelinedExchange.php`):**
+  - Wrapped `stream_select()` in a scoped `set_error_handler()` (restored in `finally`) without clobbering `error_get_last()`, detecting `EINTR` via `[4]`, `EINTR`, or `'Interrupted system call'`.
+- **P1-8 — `MIN_MAX_RESPONSE_BYTES = 512`, `BoundedFrameWriter` Fallback & `--max-frame-response-bytes` (`rust/sidecar`, `examples/*/rust/sidecar`):**
+  - Raised minimum frame response floor to `512` via AnTT-verified `effective_max_response_bytes()`, routed `RESPONSE_TOO_LARGE` fallback (plus minimal empty-id safety fallback) through `BoundedFrameWriter`, and added `--max-frame-response-bytes` to `CommonOptions`.
+- **P1-9 — Secret Move Semantics, `CommonOptions` Zeroizing `Drop` & Blank Token Rejection (`rust/sidecar/src/cli.rs`, `auth.rs`):**
+  - Added `CommonOptions::take_auth_guard(&mut self) -> AuthGuard` + volatile-zeroizing `Drop` on `CommonOptions`, added `AuthGuard::try_with_token()`, and rejected empty/whitespace-only tokens fail-closed.
+- **P1-10 — Shared Global Shutdown Drain Deadline (`rust/sidecar/src/server.rs`, `connection.rs`):**
+  - Replaced `watch::channel(false)` with `watch::channel::<Option<tokio::time::Instant>>(None)` broadcasting `Some(Instant::now() + GRACEFUL_DRAIN_TIMEOUT)` once on shutdown so post-RPC flushes share one global drain deadline.
+- **P1-11 — Unix Socket Advisory `flock()` & Async Liveness Probe (`rust/sidecar/src/server.rs`):**
+  - Guarded stale-socket probing + unlinking + binding with `flock(LOCK_EX | LOCK_NB)` on a sibling `<socket>.lock` file and probed liveness asynchronously via `tokio::net::UnixStream::connect` with a `250 ms` timeout.
+- **P1-12 — Accurate Reused-Socket Reporting (`src/Sidecar/SidecarTransport.php`):**
+  - Updated `connect(?bool &$reused = null)` to report `true` only when an existing live stream from the same PID was reused, eliminating false double-retry after `feof()` or `fork()` reconnects.
+- **P1-13 — Shutdown `isShared()` Guard, Dot-Name Sidecars & Sandbox Container Threading (`RustBridgeServiceProvider.php`, `SidecarManager.php`, `BridgeManager.php`):**
+  - Guarded shutdown resolution with `$app->isShared($abstract)` and included `SidecarPipelineInterface::class`; indexed `$config->get('rust_bridge.sidecars', [])[$name]` directly in `SidecarManager::resolveConfig()` so dot-containing sidecar names resolve cleanly; threaded `?Application $app = null` through `BridgeManager::module()`.
+- **P1-14 — PHP GD Buffer Safety & Strict Width Types (`GdImageVariantGenerator.php`, `ImageInputValidator.php`):**
+  - Wrapped `ob_start()`/`ob_get_clean()` in `try/finally`, checked `imagepalettetotruecolor() === false`, and asserted `is_int($width)` in `ImageInputValidator::validateParameters()`.
+- **P1-15 — Typed SSRF DNS Classification, New IPv6 Ranges & Fail-Fast `--allowed-hosts` (`examples/laravel-http`):**
+  - Relied exclusively on `err.is::<SsrfBlockedDnsError>()` (blocking URL-spoofed `SSRF_DNS_BLOCKED:` strings); added RFC 9602 (`5f00::/16`), RFC 9780 (`100:0:0:1::/64`), and `fe00::/9` to `is_blocked_v6()`; failed fast on any invalid host pattern in `--allowed-hosts`.
+- **P2-16..19 — Batch Response Cap, Resizer Buffer Reset, Unified Breaker Reset & Page Size Cache:**
+  - Added configurable `maxBatchResponseBytes` (default `64 MiB`) + inner `fread()` `$deadlineNs` check in `PipelinedExchange`; reset `THREAD_RESIZER` buffers via RAII `ResizerResetGuard` when `needed_bytes > MAX_RETAINED_SCRATCH_BYTES`, used `try_reserve` on `encode_webp_yuv` output, and clamped `max_source_pixels <= MAX_DIMENSION^2` via AnTT-verified `clamp_source_pixels_limit`; unified `CircuitBreakerTransport` CLOSED-state reset on `provesSidecarReachable()` across `call()` and `callMany()`; cached Linux `sysconf(_SC_PAGESIZE)` in `OnceLock<u64>` in `examples/async-fanout`.
+- **P3-20..22 — Hot-Path Syscall, SIMD UTF-8 & Threading Optimizations:**
+  - Tracked `$timeoutDirty` in `SidecarTransport::exchange()`, cutting common-path `setsockopt` syscalls from **6 → 0** while preserving full write+read deadline safety.
+  - Fused 3 UTF-8 scans into 1 SIMD pass (`String::from_utf8` fast path + single-pass `utf8_lossy_metrics`) in `examples/laravel-http/rust/core`.
+  - Disabled nested `libwebp` `config.thread_level = 1` inside `VariantPool` helper worker threads.
+- **Formal Verification & Test Coverage:**
+  - Upgraded `docs/formal/SidecarPipeline.tla` to 25 coupled non-tautological safety invariants (`fixed.cfg`: 234,771 states generated, 44,341 distinct states, depth 6, 0 errors; all 25 `buggy-*.cfg` counterexamples exit 12).
+  - Verified 35 AnTT Polyglot proofs (15 contracts, 20 overflow guards, 0 refused, 0 errors).
+  - Verified 146/146 Rust release workspace tests and 216/216 Pest PHP tests (1,797 assertions; 6 skipped without native `.so`).

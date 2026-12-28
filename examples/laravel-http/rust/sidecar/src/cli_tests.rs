@@ -134,11 +134,45 @@ fn max_total_response_bytes_zero_bad_or_missing_is_refused() {
 
 #[test]
 fn allowed_hosts_with_zero_valid_patterns_fails_closed() {
-    for raw in ["", " , , ", "*., .", "*"] {
+    for raw in ["", " , , "] {
         assert_eq!(
             parse_args(strings(&["--allowed-hosts", raw]), &no_env),
             Err("--allowed-hosts must contain at least one valid host pattern".to_owned()),
             "expected fail-closed rejection for --allowed-hosts={raw:?}"
         );
+    }
+
+    // P1-15: Any invalid pattern in --allowed-hosts must fail fast (never silently dropped).
+    for (raw, bad_entry) in [
+        ("*., .", "*."),
+        ("*", "*"),
+        ("api.example.com, *.", "*."),
+        ("api.example.com, bad*host", "bad*host"),
+        ("https://api.example.com", "https://api.example.com"),
+    ] {
+        assert_eq!(
+            parse_args(strings(&["--allowed-hosts", raw]), &no_env),
+            Err(format!(
+                "invalid host pattern in --allowed-hosts: `{bad_entry}`"
+            )),
+            "expected fail-fast rejection for --allowed-hosts={raw:?}"
+        );
+    }
+}
+
+#[test]
+fn v070_validates_timeout_ms_and_connect_timeout_ms_ranges() {
+    let too_high = (bridge_laravel_http::MAX_ITEM_TIMEOUT_MS + 1).to_string();
+    for flag in ["--timeout-ms", "--connect-timeout-ms"] {
+        for bad in ["0", too_high.as_str()] {
+            let err = parse_args(strings(&[flag, bad]), &no_env).unwrap_err();
+            assert!(
+                err.contains("expected 1 to"),
+                "expected range error for {flag} {bad}, got: {err}"
+            );
+        }
+        let max_ok = bridge_laravel_http::MAX_ITEM_TIMEOUT_MS.to_string();
+        assert!(parse_args(strings(&[flag, "1"]), &no_env).is_ok());
+        assert!(parse_args(strings(&[flag, &max_ok]), &no_env).is_ok());
     }
 }

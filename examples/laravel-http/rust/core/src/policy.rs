@@ -67,6 +67,26 @@ impl Default for OutboundHttpPolicy {
 /// Maximum per-item HTTP timeout accepted from callers (5 minutes), preventing unbounded socket pinning.
 pub const MAX_ITEM_TIMEOUT_MS: u64 = 300_000;
 
+/// Maximum wall-clock timeout accepted for an entire `send_batch` call (24 hours), preventing
+/// `Instant + Duration` overflow panics when callers pass extreme values such as `u64::MAX`.
+pub const MAX_BATCH_TIMEOUT_MS: u64 = 86_400_000;
+
+/// Clamps `max_batch_timeout_ms` to `[1, 86_400_000]` (formally verified by AnTT).
+///
+/// @antt ensures: result >= 1 && result <= 86400000
+#[must_use]
+pub const fn clamp_max_batch_timeout_ms(ms: u64) -> u64 {
+    if ms < 1 {
+        1
+    } else if ms > 86_400_000 {
+        86_400_000
+    } else {
+        ms
+    }
+}
+
+const _: () = assert!(MAX_BATCH_TIMEOUT_MS == 86_400_000);
+
 /// Clamps a positive per-item timeout in milliseconds to `max_ms` (formally verified by AnTT).
 ///
 /// @antt requires: ms >= 1 && max_ms >= 1
@@ -189,8 +209,9 @@ impl OutboundHttpPolicy {
 
 /// Removes any embedded `user:pass@` credentials from a URL before placing it in response metadata.
 ///
-/// Falls back to a raw `://...@` authority stripper when `Url::parse` fails (for example
-/// `https://alice:secret@bad host/v1`), ensuring credentials never leak on malformed URLs.
+/// Falls back to scanning up to whitespace/control characters with `rfind('@')` when `Url::parse`
+/// fails (for example `https://alice:p?secret@badhost/v1` or `https://alice:secret@bad host/v1`),
+/// ensuring malformed URLs with `/`, `?`, or `#` in userinfo never leak credentials.
 #[must_use]
 pub(crate) fn redact_url_credentials(raw_url: &str) -> String {
     if let Ok(mut parsed) = Url::parse(raw_url) {
@@ -203,29 +224,33 @@ pub(crate) fn redact_url_credentials(raw_url: &str) -> String {
     }
 
     // Fallback raw stripper for unparseable URLs containing `scheme://userinfo@host...`.
+    // Scan up to whitespace/control chars (NOT `/`, `?`, `#`) so credentials containing `/`, `?`, or `#`
+    // before `@` are always redacted.
     let Some(sep_idx) = raw_url.find("://") else {
         return raw_url.to_owned();
     };
     let auth_start = sep_idx + 3;
     let rest = &raw_url[auth_start..];
-    let auth_end_rel = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..auth_end_rel];
-    let Some(at_idx) = authority.rfind('@') else {
+    let token_end = rest
+        .find(|c: char| c.is_whitespace() || c.is_control())
+        .unwrap_or(rest.len());
+    let candidate = &rest[..token_end];
+    let Some(at_idx) = candidate.rfind('@') else {
         return raw_url.to_owned();
     };
 
     let mut out = String::with_capacity(raw_url.len().saturating_sub(at_idx + 1));
     out.push_str(&raw_url[..auth_start]);
-    out.push_str(&authority[at_idx + 1..]);
-    out.push_str(&rest[auth_end_rel..]);
+    out.push_str(&rest[at_idx + 1..]);
     out
 }
 
 /// Scrubs any embedded `scheme://user:pass@` credentials from client error messages.
 ///
-/// First replaces exact occurrences of `raw_url` with `safe_url`, then strips any remaining
-/// `scheme://userinfo@host` patterns that `reqwest` or `url` may format into error strings.
-/// RFC 3986 `sub-delims` such as `)` or `'` inside `userinfo` do not terminate authority scanning.
+/// First replaces exact occurrences of `raw_url` with `safe_url`, then inspects every `://` URL
+/// token up to whitespace/control characters: valid URLs without credentials are preserved verbatim
+/// (so `@` inside query parameters is never corrupted), while URLs with credentials or malformed
+/// URLs that fail `Url::parse` (such as `https://alice:p?secret@badhost/v1`) strip up to `rfind('@')`.
 #[must_use]
 pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &str) -> String {
     let mut cleaned = if !raw_url.is_empty() && raw_url != safe_url {
@@ -241,20 +266,39 @@ pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &s
         let auth_start = sep_idx + 3;
         out.push_str(&cleaned[cursor..auth_start]);
 
-        let rest = &cleaned[auth_start..];
-        // Do NOT stop at RFC 3986 sub-delims (`)`, `'`) or `]`, which may appear inside userinfo or IPv6 literals.
-        let auth_end_rel = rest
-            .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\t' | '\r' | '\n' | '"' | '>'))
-            .unwrap_or(rest.len());
-        let authority = &rest[..auth_end_rel];
+        // Recover scheme prefix immediately before `://` so Url::parse can classify valid vs malformed URLs.
+        let scheme_start = cleaned[cursor..sep_idx]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(cursor, |idx| cursor + idx + 1);
 
-        if let Some(at_idx) = authority.rfind('@') {
-            out.push_str(&authority[at_idx + 1..]);
+        let rest = &cleaned[auth_start..];
+        let token_end_rel = rest
+            .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '>'))
+            .unwrap_or(rest.len());
+        let token = &rest[..token_end_rel];
+        let full_token = &cleaned[scheme_start..auth_start + token_end_rel];
+
+        if let Ok(parsed) = Url::parse(full_token) {
+            if parsed.username().is_empty() && parsed.password().is_none() {
+                out.push_str(token);
+            } else {
+                let auth_end_rel = token.find(['/', '?', '#']).unwrap_or(token.len());
+                let authority = &token[..auth_end_rel];
+                if let Some(at_idx) = authority.rfind('@') {
+                    out.push_str(&authority[at_idx + 1..]);
+                    out.push_str(&token[auth_end_rel..]);
+                } else {
+                    out.push_str(token);
+                }
+            }
+        } else if let Some(at_idx) = token.rfind('@') {
+            // Malformed URL: fail closed and strip everything up to the last `@` before whitespace/control chars.
+            out.push_str(&token[at_idx + 1..]);
         } else {
-            out.push_str(authority);
+            out.push_str(token);
         }
 
-        cursor = auth_start + auth_end_rel;
+        cursor = auth_start + token_end_rel;
     }
 
     if cursor == 0 {
@@ -273,11 +317,15 @@ pub fn is_valid_host_pattern(pattern: &str) -> bool {
     if p.is_empty() {
         return false;
     }
-    if let Some(suffix) = p.strip_prefix("*.") {
-        !suffix.is_empty() && !suffix.contains('*')
-    } else {
-        !p.contains('*')
+    let host_part = p.strip_prefix("*.").unwrap_or(&p);
+    if host_part.is_empty() || host_part.contains('*') {
+        return false;
     }
+    !host_part.bytes().any(|b| {
+        b.is_ascii_whitespace()
+            || b.is_ascii_control()
+            || matches!(b, b'/' | b'?' | b'#' | b'@' | b':')
+    })
 }
 
 fn host_matches_allowlist(host: &str, patterns: &[String]) -> bool {
@@ -346,8 +394,14 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         || ip.is_multicast()
         // Discard-Only Address Block (100::/64, RFC 6666)
         || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
+        // Dummy IPv6 Prefix for Translators (100:0:0:1::/64, RFC 9780)
+        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0x0001)
+        // Segment Routing (SRv6) SIDs (5f00::/16, RFC 9602)
+        || segments[0] == 0x5f00
         // Unique Local Addresses (fc00::/7)
         || (segments[0] & 0xfe00) == 0xfc00
+        // Reserved IETF block (fe00::/9)
+        || (segments[0] & 0xff80) == 0xfe00
         // Link-local unicast (fe80::/10)
         || (segments[0] & 0xffc0) == 0xfe80
         // Deprecated site-local (fec0::/10)
@@ -679,5 +733,70 @@ mod tests {
 
         assert_eq!(clamp_batch_deadline_ms(5_000, 1_200), 1_200);
         assert_eq!(clamp_batch_deadline_ms(500, 1_200), 500);
+    }
+
+    #[test]
+    fn v070_redacts_malformed_userinfo_with_slash_question_hash_and_blocks_new_ipv6_ranges() {
+        // P0-3: Malformed URLs with `/`, `?`, or `#` inside userinfo before `@` must NEVER leak credentials.
+        for (raw, leaked, expected) in [
+            (
+                "https://alice:p?secret@badhost/v1",
+                "p?secret",
+                "https://badhost/v1",
+            ),
+            (
+                "https://alice:p/secret@badhost/v1",
+                "p/secret",
+                "https://badhost/v1",
+            ),
+            (
+                "https://alice:p#secret@badhost/v1",
+                "p#secret",
+                "https://badhost/v1",
+            ),
+            (
+                "https://alice:p?sec/ret#1@bad host/v2",
+                "sec/ret",
+                "https://bad host/v2",
+            ),
+        ] {
+            let redacted = redact_url_credentials(raw);
+            assert!(!redacted.contains(leaked), "leaked in redact: {redacted}");
+            assert!(!redacted.contains("alice:"), "leaked user: {redacted}");
+            assert_eq!(redacted, expected);
+
+            let err_msg = format!("invalid URL ({raw}): invalid port");
+            let scrubbed = scrub_error_credentials(&err_msg, "", "");
+            assert!(!scrubbed.contains(leaked), "leaked in scrub: {scrubbed}");
+            assert!(!scrubbed.contains("alice:"), "leaked user: {scrubbed}");
+        }
+
+        // Valid URL with `@` in query string and NO credentials must NOT be corrupted.
+        let clean_query =
+            "failed requesting https://api.example.com/users?email=bob@example.com timeout";
+        assert_eq!(scrub_error_credentials(clean_query, "", ""), clean_query);
+
+        // P0-6: clamp_max_batch_timeout_ms bounds
+        assert_eq!(clamp_max_batch_timeout_ms(0), 1);
+        assert_eq!(clamp_max_batch_timeout_ms(5_000), 5_000);
+        assert_eq!(clamp_max_batch_timeout_ms(u64::MAX), MAX_BATCH_TIMEOUT_MS);
+
+        // P1-15: RFC 9602 (5f00::/16), RFC 9780 (100:0:0:1::/64), and reserved fe00::/9
+        for raw in [
+            "5f00::1",
+            "5f00:abcd::1",
+            "100:0:0:1::1",
+            "100:0:0:1:ffff::1",
+            "fe00::1",
+            "fe7f:ffff::1",
+        ] {
+            let ip: IpAddr = raw.parse().expect("valid IPv6");
+            assert!(is_blocked_ip(ip), "expected {raw} to be blocked");
+        }
+        // Adjacent non-blocked public ranges stay allowed
+        for raw in ["5f01::1", "100:0:0:2::1", "2606:4700:4700::1111"] {
+            let ip: IpAddr = raw.parse().expect("valid IPv6");
+            assert!(!is_blocked_ip(ip), "expected {raw} to remain allowed");
+        }
     }
 }

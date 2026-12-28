@@ -8,8 +8,8 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use bridge_image_variants::{
-    DEFAULT_EFFORT, ImageLimits, ImageVariantError, MAX_DIMENSION, clamp_dimension_limit,
-    generate_webp_variants_with_limits,
+    DEFAULT_EFFORT, ImageLimits, ImageVariantError, MAX_DIMENSION, MAX_SOURCE_PIXELS_LIMIT,
+    clamp_dimension_limit, clamp_source_pixels_limit, generate_webp_variants_with_limits,
 };
 use ext_php_rs::binary::Binary;
 use ext_php_rs::binary_slice::BinarySlice;
@@ -152,7 +152,8 @@ fn parse_limits(table: Option<&ZendHashTable>) -> PhpResult<ImageLimits> {
         limits.max_source_height = clamp_dimension_limit(requested, MAX_DIMENSION);
     }
     if let Some(value) = extract_positive_limit(table, "max_source_pixels")? {
-        limits.max_source_pixels = u64::try_from(value).unwrap_or(u64::MAX);
+        let requested = u64::try_from(value).unwrap_or(MAX_SOURCE_PIXELS_LIMIT);
+        limits.max_source_pixels = clamp_source_pixels_limit(requested);
     }
     if let Some(value) = extract_positive_limit(table, "max_variants")? {
         limits.max_variants = usize::try_from(value).unwrap_or(usize::MAX);

@@ -26,7 +26,8 @@ pub use crate::dns::{SafeDnsResolver, SsrfBlockedDnsError};
 pub use crate::policy::{
     DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_BATCH_TIMEOUT_MS, DEFAULT_MAX_REQUEST_BODY_BYTES,
     DEFAULT_MAX_RESPONSE_BODY_BYTES, DEFAULT_MAX_RESPONSE_HEADERS_BYTES,
-    DEFAULT_MAX_TOTAL_RESPONSE_BYTES, OutboundHttpPolicy, clamp_batch_deadline_ms, is_blocked_ip,
+    DEFAULT_MAX_TOTAL_RESPONSE_BYTES, MAX_BATCH_TIMEOUT_MS, MAX_ITEM_TIMEOUT_MS,
+    OutboundHttpPolicy, clamp_batch_deadline_ms, clamp_max_batch_timeout_ms, is_blocked_ip,
     is_valid_host_pattern,
 };
 
@@ -289,8 +290,10 @@ impl LaravelHttpBridge {
         let budget = Arc::clone(&self.response_budget);
         let default_timeout = self.default_timeout;
         let batch_started = Instant::now();
-        let batch_deadline_at =
-            batch_started + Duration::from_millis(policy.max_batch_timeout_ms.max(1));
+        let batch_timeout_ms = policy::clamp_max_batch_timeout_ms(policy.max_batch_timeout_ms);
+        let batch_deadline_at = batch_started
+            .checked_add(Duration::from_millis(batch_timeout_ms))
+            .unwrap_or(batch_started);
         let (responses, reservations): (Vec<_>, Vec<Option<Reservation>>) = self
             .app
             .scope(async move || {
@@ -615,48 +618,73 @@ async fn read_single(
                 body.extend_from_slice(&chunk);
             }
 
-            // Compute exact UTF-8 / lossy byte length and JSON copy size BEFORE allocating a lossy String,
-            // preventing a 3x unchecked allocation spike on non-UTF-8 binary responses.
-            let raw_len = body.len();
-            let lossy_len = budget::utf8_lossy_len(&body);
-            if lossy_len > limit {
-                return HttpBatchItemResponse {
-                    key: item.key,
-                    ok: false,
-                    status: Some(status),
-                    url: safe_response_url,
-                    headers: BTreeMap::new(),
-                    body: None,
-                    error_kind: Some("response_too_large".to_owned()),
-                    error_message: Some(format!(
-                        "UTF-8 decoded response body ({lossy_len} bytes) exceeds configured limit ({limit} bytes)"
-                    )),
-                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                };
-            }
+            // Fast path: 99%+ of HTTP responses are valid UTF-8. `String::from_utf8` runs one SIMD
+            // UTF-8 validation pass and reuses `body`'s allocation with zero copy (`body.len() <= limit`
+            // is already enforced by the streaming chunk loop). Only non-UTF-8 binary responses fall
+            // back to single-pass `utf8_lossy_metrics` before allocating a lossy `String`.
+            let body = match String::from_utf8(body) {
+                Ok(valid_utf8) => {
+                    let valid_len = valid_utf8.len();
+                    let reply_copies = valid_len.saturating_add(budget::json_text_len(&valid_utf8));
+                    if !reservation.grow(reply_copies.saturating_sub(valid_len)) {
+                        return HttpBatchItemResponse {
+                            key: item.key,
+                            ok: false,
+                            status: Some(status),
+                            url: safe_response_url,
+                            headers: BTreeMap::new(),
+                            body: None,
+                            error_kind: Some("response_budget_exceeded".to_owned()),
+                            error_message: Some(format!(
+                                "the reply copies of this body do not fit in the sidecar's limit of {} response bytes; the body was dropped",
+                                policy.max_total_response_bytes
+                            )),
+                            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        };
+                    }
+                    valid_utf8
+                }
+                Err(utf8_err) => {
+                    let raw_bytes = utf8_err.into_bytes();
+                    let raw_len = raw_bytes.len();
+                    let metrics = budget::utf8_lossy_metrics(&raw_bytes);
+                    if metrics.lossy_len > limit {
+                        return HttpBatchItemResponse {
+                            key: item.key,
+                            ok: false,
+                            status: Some(status),
+                            url: safe_response_url,
+                            headers: BTreeMap::new(),
+                            body: None,
+                            error_kind: Some("response_too_large".to_owned()),
+                            error_message: Some(format!(
+                                "UTF-8 decoded response body ({} bytes) exceeds configured limit ({limit} bytes)",
+                                metrics.lossy_len
+                            )),
+                            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        };
+                    }
 
-            // Reserve expansion delta plus both reply copies (JSON Value + JSON frame text) BEFORE converting.
-            let reply_copies = lossy_len.saturating_add(budget::utf8_lossy_json_text_len(&body));
-            if !reservation.grow(reply_copies.saturating_sub(raw_len)) {
-                return HttpBatchItemResponse {
-                    key: item.key,
-                    ok: false,
-                    status: Some(status),
-                    url: safe_response_url,
-                    headers: BTreeMap::new(),
-                    body: None,
-                    error_kind: Some("response_budget_exceeded".to_owned()),
-                    error_message: Some(format!(
-                        "the reply copies of this body do not fit in the sidecar's limit of {} response bytes; the body was dropped",
-                        policy.max_total_response_bytes
-                    )),
-                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                };
-            }
-
-            // Valid UTF-8 reuses the read buffer; only invalid sequences make a bounded lossy copy.
-            let body = String::from_utf8(body)
-                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+                    let reply_copies = metrics.lossy_len.saturating_add(metrics.json_text_len);
+                    if !reservation.grow(reply_copies.saturating_sub(raw_len)) {
+                        return HttpBatchItemResponse {
+                            key: item.key,
+                            ok: false,
+                            status: Some(status),
+                            url: safe_response_url,
+                            headers: BTreeMap::new(),
+                            body: None,
+                            error_kind: Some("response_budget_exceeded".to_owned()),
+                            error_message: Some(format!(
+                                "the reply copies of this body do not fit in the sidecar's limit of {} response bytes; the body was dropped",
+                                policy.max_total_response_bytes
+                            )),
+                            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        };
+                    }
+                    String::from_utf8_lossy(&raw_bytes).into_owned()
+                }
+            };
 
             // Extract response headers into owned strings only after body validation and budgeting succeed.
             let mut headers = BTreeMap::new();

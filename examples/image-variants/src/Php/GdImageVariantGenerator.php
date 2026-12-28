@@ -38,8 +38,8 @@ final class GdImageVariantGenerator implements ImageVariantGenerator
             throw new InvalidImageInputException('Failed to decode input image bytes with PHP GD.');
         }
 
-        if (! imageistruecolor($source)) {
-            imagepalettetotruecolor($source);
+        if (! imageistruecolor($source) && ! imagepalettetotruecolor($source)) {
+            throw new RustBridgeException('PHP GD failed to convert palette image to truecolor.');
         }
         imagealphablending($source, true);
         imagesavealpha($source, true);
@@ -135,9 +135,19 @@ final class GdImageVariantGenerator implements ImageVariantGenerator
 
     private function encodeWebp(GdImage $image, int $quality, int $width, int $height): string
     {
+        $levelBefore = ob_get_level();
         ob_start();
-        $ok = imagewebp($image, null, $quality);
-        $bytes = ob_get_clean();
+        $ok = false;
+        $bytes = false;
+
+        try {
+            $ok = imagewebp($image, null, $quality);
+            $bytes = ob_get_clean();
+        } finally {
+            while (ob_get_level() > $levelBefore) {
+                ob_end_clean();
+            }
+        }
 
         if (! $ok || ! is_string($bytes) || strlen($bytes) < 12 || substr($bytes, 0, 4) !== 'RIFF' || substr($bytes, 8, 4) !== 'WEBP') {
             throw new RustBridgeException(

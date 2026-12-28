@@ -16,11 +16,17 @@ final class SidecarTransport implements SidecarPipelineInterface
     /** Default cap on one response line (16 MiB), so a faulty or hostile peer cannot exhaust PHP memory. */
     public const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 
+    /** Minimum allowed cap on one response line (512 bytes, matching Rust MIN_MAX_RESPONSE_BYTES). */
+    public const MIN_MAX_RESPONSE_BYTES = 512;
+
     /** Maximum outgoing NDJSON request frame size (4 MiB, matching the Rust sidecar MAX_LINE_BYTES). */
     public const MAX_REQUEST_FRAME_BYTES = 4 * 1024 * 1024;
 
     /** Default maximum number of calls allowed in a single pipelined callMany() batch. */
     public const DEFAULT_MAX_BATCH_CALLS = 256;
+
+    /** Default aggregate response byte cap across a single pipelined callMany() batch (64 MiB). */
+    public const DEFAULT_MAX_BATCH_RESPONSE_BYTES = PipelinedExchange::DEFAULT_MAX_BATCH_RESPONSE_BYTES;
 
     /** Bytes read per `fgets()` call while a response line is collected. */
     private const READ_CHUNK_BYTES = 65_536;
@@ -40,6 +46,12 @@ final class SidecarTransport implements SidecarPipelineInterface
     /** OS PID that opened `$this->stream`, preventing inherited persistent sockets across POSIX `fork()`. */
     private ?int $streamOwnerPid = null;
 
+    /** Per-connection count of consecutive UNAUTHORIZED replies (mirrors Rust server connection state). */
+    private int $consecutiveUnauthorized = 0;
+
+    /** True only when a prior multi-chunk or slow-write exchange shortened the socket's read/write timeout. */
+    private bool $timeoutDirty = false;
+
     private int $sequence = 0;
 
     public function __construct(
@@ -51,13 +63,27 @@ final class SidecarTransport implements SidecarPipelineInterface
         private readonly ?string $authToken = null,
         private readonly int $maxResponseBytes = self::DEFAULT_MAX_RESPONSE_BYTES,
         private readonly int $maxBatchCalls = self::DEFAULT_MAX_BATCH_CALLS,
+        private readonly int $maxBatchResponseBytes = self::DEFAULT_MAX_BATCH_RESPONSE_BYTES,
     ) {
-        if (! is_finite($this->connectTimeoutSeconds)) {
-            throw new InvalidArgumentException('SidecarTransport connectTimeoutSeconds must be a finite float.');
+        PipelinedExchange::validateTimeoutSeconds($this->connectTimeoutSeconds, 'SidecarTransport connectTimeoutSeconds');
+        PipelinedExchange::validateTimeoutSeconds($this->readTimeoutSeconds, 'SidecarTransport readTimeoutSeconds');
+
+        if ($this->maxResponseBytes < self::MIN_MAX_RESPONSE_BYTES) {
+            throw new InvalidArgumentException(sprintf(
+                'SidecarTransport maxResponseBytes must be >= %d.',
+                self::MIN_MAX_RESPONSE_BYTES,
+            ));
         }
 
-        if (! is_finite($this->readTimeoutSeconds)) {
-            throw new InvalidArgumentException('SidecarTransport readTimeoutSeconds must be a finite float.');
+        if ($this->maxBatchCalls < 1) {
+            throw new InvalidArgumentException('SidecarTransport maxBatchCalls must be >= 1.');
+        }
+
+        if ($this->maxBatchResponseBytes < self::MIN_MAX_RESPONSE_BYTES) {
+            throw new InvalidArgumentException(sprintf(
+                'SidecarTransport maxBatchResponseBytes must be >= %d.',
+                self::MIN_MAX_RESPONSE_BYTES,
+            ));
         }
     }
 
@@ -81,6 +107,9 @@ final class SidecarTransport implements SidecarPipelineInterface
             'authToken' => $this->authToken !== null && $this->authToken !== '' ? '[REDACTED]' : null,
             'connected' => is_resource($this->stream),
             'sequence' => $this->sequence,
+            'maxResponseBytes' => $this->maxResponseBytes,
+            'maxBatchCalls' => $this->maxBatchCalls,
+            'maxBatchResponseBytes' => $this->maxBatchResponseBytes,
         ];
     }
 
@@ -101,14 +130,16 @@ final class SidecarTransport implements SidecarPipelineInterface
         $requestId = 'r'.(++$this->sequence);
         $frame = $this->encodeFrame($requestId, $module, $action, $payload);
 
-        $reusedConnection = $this->stream !== null && $this->streamOwnerPid === getmypid();
-        $rawLine = $this->exchange($frame, $module, $action);
+        $reusedConnection = false;
+        $rawLine = $this->exchange($frame, $module, $action, $reusedConnection);
 
         // Only retry a dropped reused persistent socket when the caller marks the call idempotent.
-        // Retrying a write after a mid-flight disconnect can execute the mutation twice.
+        // Retrying a write after a mid-flight disconnect can execute the mutation twice; a fresh socket
+        // (including one reopened after feof() or fork()) is never retried.
         if ($rawLine === null && $reusedConnection && $idempotent) {
             $this->disconnect();
-            $rawLine = $this->exchange($frame, $module, $action);
+            $retryReused = false;
+            $rawLine = $this->exchange($frame, $module, $action, $retryReused);
         }
 
         if ($rawLine === null) {
@@ -165,19 +196,32 @@ final class SidecarTransport implements SidecarPipelineInterface
             $frames[] = $this->encodeFrame($requestId, $call->module, $call->action, $call->payload);
         }
 
-        $reusedConnection = $this->stream !== null && $this->streamOwnerPid === getmypid();
-        $exchange = PipelinedExchange::run($this->connect(), $frames, $this->maxResponseBytes, $this->readTimeoutSeconds);
+        $reusedConnection = false;
+        $stream = $this->connect($reusedConnection);
+        $exchange = PipelinedExchange::run(
+            $stream,
+            $frames,
+            $this->maxResponseBytes,
+            $this->readTimeoutSeconds,
+            $this->maxBatchResponseBytes,
+        );
 
-        // Same rule as call(): repeat the batch only for idempotent calls, and only when a reused socket was already
-        // closed (no reply came back at all).
+        // Same rule as call(): repeat the batch only for idempotent calls, and only when a live reused socket
+        // was closed before any reply came back (never retry a fresh socket opened after feof() or fork()).
         if ($exchange['lines'] === [] && $exchange['stop'] === 'closed' && $reusedConnection && $idempotent) {
             $this->disconnect();
-            $exchange = PipelinedExchange::run($this->connect(), $frames, $this->maxResponseBytes, $this->readTimeoutSeconds);
+            $retryReused = false;
+            $exchange = PipelinedExchange::run(
+                $this->connect($retryReused),
+                $frames,
+                $this->maxResponseBytes,
+                $this->readTimeoutSeconds,
+                $this->maxBatchResponseBytes,
+            );
         }
 
         $replies = [];
         $unanswered = null;
-        $consecutiveUnauthorized = 0;
 
         foreach ($calls as $index => $call) {
             if ($unanswered !== null) {
@@ -188,47 +232,33 @@ final class SidecarTransport implements SidecarPipelineInterface
 
             $line = $exchange['lines'][$index] ?? null;
             if ($line === null) {
-                if ($exchange['stop'] === 'closed' && $consecutiveUnauthorized >= self::MAX_CONSECUTIVE_UNAUTHORIZED) {
-                    $aborted = PipelinedExchange::abortedInBatchFailure(
-                        $this->endpoint,
-                        'No reply: an earlier call of this pipelined batch triggered consecutive UNAUTHORIZED rejections and closed the connection.',
-                    );
-                    $replies[] = SidecarReply::failure($aborted);
-                    $unanswered = $aborted;
-                } else {
-                    $replies[] = SidecarReply::failure(PipelinedExchange::stopFailure(
-                        $exchange['stop'],
-                        $this->endpoint,
-                        $this->readTimeoutSeconds,
-                        $this->maxResponseBytes,
-                        $call,
-                    ));
-                    $unanswered = PipelinedExchange::unansweredFailure($this->endpoint);
-                }
+                $replies[] = SidecarReply::failure(PipelinedExchange::stopFailure(
+                    $exchange['stop'],
+                    $this->endpoint,
+                    $this->readTimeoutSeconds,
+                    $this->maxResponseBytes,
+                    $call,
+                    $this->maxBatchResponseBytes,
+                ));
+                $unanswered = PipelinedExchange::unansweredFailure($this->endpoint);
 
                 continue;
             }
 
             try {
                 $replies[] = SidecarReply::success($this->decodeReply($line, $requestIds[$index], $call->module, $call->action));
-                $consecutiveUnauthorized = 0;
             } catch (SidecarTransportException $exception) {
                 $replies[] = SidecarReply::failure($exception);
 
                 if (! $exception->isTransportFailure()) {
-                    if (($exception->context()['error_code'] ?? null) === 'UNAUTHORIZED') {
-                        $consecutiveUnauthorized++;
-                    } else {
-                        $consecutiveUnauthorized = 0;
-                    }
-
-                    // decodeReply() closed the socket on a caller-induced request rejection (MALFORMED_JSON,
-                    // FRAME_TOO_LARGE, INVALID_REQUEST_ID): downstream items are aborted without tripping the circuit.
+                    // decodeReply() disconnected the socket on a caller-induced request rejection (MALFORMED_JSON,
+                    // FRAME_TOO_LARGE, INVALID_REQUEST_ID) OR on reaching MAX_CONSECUTIVE_UNAUTHORIZED across
+                    // this connection: downstream batch items are aborted without tripping the circuit breaker.
                     if (! is_resource($this->stream)) {
-                        $unanswered = PipelinedExchange::abortedInBatchFailure(
-                            $this->endpoint,
-                            'No reply: an earlier call of this pipelined batch was rejected by the sidecar and closed the connection.',
-                        );
+                        $reason = ($exception->context()['error_code'] ?? null) === 'UNAUTHORIZED'
+                            ? 'No reply: an earlier call of this pipelined batch triggered consecutive UNAUTHORIZED rejections and closed the connection.'
+                            : 'No reply: an earlier call of this pipelined batch was rejected by the sidecar and closed the connection.';
+                        $unanswered = PipelinedExchange::abortedInBatchFailure($this->endpoint, $reason);
                     }
                 } elseif (! is_resource($this->stream)) {
                     // decodeReply() closed the socket on a genuine protocol error: later lines are untrustworthy.
@@ -329,6 +359,17 @@ final class SidecarTransport implements SidecarPipelineInterface
         }
 
         if (($decoded['ok'] ?? false) !== true) {
+            if ($errorCode === 'UNAUTHORIZED') {
+                $this->consecutiveUnauthorized++;
+                if ($this->consecutiveUnauthorized >= self::MAX_CONSECUTIVE_UNAUTHORIZED) {
+                    // The Rust sidecar closes the connection immediately after the 3rd consecutive UNAUTHORIZED;
+                    // drop our cached stream now so subsequent calls never reuse a server-closed socket.
+                    $this->disconnect();
+                }
+            } else {
+                $this->consecutiveUnauthorized = 0;
+            }
+
             throw SidecarTransportException::rpcError(
                 module: $module,
                 action: $action,
@@ -341,6 +382,8 @@ final class SidecarTransport implements SidecarPipelineInterface
         if (! is_array($result)) {
             throw $this->protocolFailure('Missing or invalid `result` object in sidecar response.');
         }
+
+        $this->consecutiveUnauthorized = 0;
 
         return $result;
     }
@@ -364,6 +407,8 @@ final class SidecarTransport implements SidecarPipelineInterface
 
         $this->stream = null;
         $this->streamOwnerPid = null;
+        $this->consecutiveUnauthorized = 0;
+        $this->timeoutDirty = false;
     }
 
     /**
@@ -388,29 +433,31 @@ final class SidecarTransport implements SidecarPipelineInterface
         return $remaining > $maxChunk ? $maxChunk : $remaining;
     }
 
-    private function exchange(string $frame, string $module, string $action): ?string
+    private function exchange(string $frame, string $module, string $action, ?bool &$reused = null): ?string
     {
-        $stream = $this->connect();
-        // Always restore the full configured read timeout before each exchange so a persistent socket
-        // never inherits a shortened millisecond timeout left over from a prior multi-chunk call.
-        $this->applyFullReadTimeout($stream);
+        $stream = $this->connect($reused);
+        // Only restore full read timeout if a previous call shortened it (0 setsockopt syscalls on common fast path).
+        if ($this->timeoutDirty) {
+            $this->applyFullReadTimeout($stream);
+            $this->timeoutDirty = false;
+        }
 
         $limit = self::effectiveMaxResponseBytes(max(0, $this->maxResponseBytes));
-        $totalBudgetNs = max(1_000_000, (int) round(max(0.001, $this->readTimeoutSeconds) * 1_000_000_000));
-        $deadlineNs = hrtime(true) + $totalBudgetNs;
+        $totalBudgetNs = PipelinedExchange::computeTimeoutBudgetNs($this->readTimeoutSeconds);
+        $startNs = hrtime(true);
+        $deadlineNs = $startNs + $totalBudgetNs;
 
         $totalLength = strlen($frame);
         $writtenTotal = 0;
         $line = '';
         $chunks = 0;
-        $timeoutShortened = false;
 
         try {
             // Bounded 64 KiB monotonic write loop: eliminates O(N^2) substr() copies and respects $deadlineNs.
             while ($writtenTotal < $totalLength) {
                 if ($writtenTotal > 0) {
                     $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
-                    $timeoutShortened = true;
+                    $this->timeoutDirty = true;
                 }
 
                 $remainingBytes = $totalLength - $writtenTotal;
@@ -441,11 +488,21 @@ final class SidecarTransport implements SidecarPipelineInterface
 
             @fflush($stream);
 
-            // Tighten socket timeout to remaining monotonic budget before the first fgets() AND every subsequent chunk,
-            // so a slow write phase cannot let the read phase exceed $readTimeoutSeconds.
-            while (true) {
+            // Tighten socket timeout before the first fgets() ONLY if the write phase consumed meaningful time
+            // (>= 1 ms or >= 5% of budget) or required multiple chunks; fast single-chunk writes keep the
+            // already-configured full socket timeout (dropping common-path setsockopt syscalls from 6 -> 0).
+            $writeElapsedNs = hrtime(true) - $startNs;
+            $tightenThresholdNs = min(1_000_000, intdiv($totalBudgetNs, 20));
+            if ($this->timeoutDirty || $writeElapsedNs >= $tightenThresholdNs) {
                 $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
-                $timeoutShortened = true;
+                $this->timeoutDirty = true;
+            }
+
+            while (true) {
+                if ($chunks > 0) {
+                    $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
+                    $this->timeoutDirty = true;
+                }
 
                 $chunk = @fgets($stream, self::READ_CHUNK_BYTES + 1);
                 if ($chunk === false) {
@@ -494,8 +551,9 @@ final class SidecarTransport implements SidecarPipelineInterface
                 }
             }
         } finally {
-            if ($timeoutShortened && is_resource($this->stream) && $this->stream === $stream) {
+            if ($this->timeoutDirty && is_resource($this->stream) && $this->stream === $stream) {
                 $this->applyFullReadTimeout($stream);
+                $this->timeoutDirty = false;
             }
         }
     }
@@ -546,10 +604,14 @@ final class SidecarTransport implements SidecarPipelineInterface
     }
 
     /**
+     * Connects or reuses an active persistent stream, setting `$reused = true` ONLY when an existing live
+     * stream from the current PID was reused (never after `feof()` or a post-fork reconnect).
+     *
      * @return resource
      */
-    private function connect()
+    private function connect(?bool &$reused = null)
     {
+        $reused = false;
         $currentPid = getmypid();
         $ownerPid = $currentPid !== false ? $currentPid : null;
 
@@ -559,6 +621,8 @@ final class SidecarTransport implements SidecarPipelineInterface
         }
 
         if (is_resource($this->stream) && ! feof($this->stream)) {
+            $reused = true;
+
             return $this->stream;
         }
 
@@ -585,6 +649,7 @@ final class SidecarTransport implements SidecarPipelineInterface
         @stream_set_chunk_size($stream, 65_536);
         @stream_set_read_buffer($stream, 65_536);
         $this->applyFullReadTimeout($stream);
+        $this->timeoutDirty = false;
 
         $this->stream = $stream;
         $this->streamOwnerPid = $ownerPid;

@@ -43,6 +43,7 @@ final class RustBridgeServiceProvider extends ServiceProvider
                 authToken: $authToken,
                 maxResponseBytes: (int) $config->get('rust_bridge.sidecar.max_response_bytes', SidecarTransport::DEFAULT_MAX_RESPONSE_BYTES),
                 maxBatchCalls: (int) $config->get('rust_bridge.sidecar.max_batch_calls', SidecarTransport::DEFAULT_MAX_BATCH_CALLS),
+                maxBatchResponseBytes: (int) $config->get('rust_bridge.sidecar.max_batch_response_bytes', SidecarTransport::DEFAULT_MAX_BATCH_RESPONSE_BYTES),
             );
         });
 
@@ -94,15 +95,18 @@ final class RustBridgeServiceProvider extends ServiceProvider
 
         if ($this->app->bound('events')) {
             $events = $this->app->make('events');
+            $isResolvedShared = static fn (Application $container, string $abstract): bool => $container->resolved($abstract)
+                && method_exists($container, 'isShared')
+                && $container->isShared($abstract);
 
-            $flushResolved = function (mixed $event = null): void {
+            $flushResolved = function (mixed $event = null) use ($isResolvedShared): void {
                 $containers = [$this->app];
                 if (is_object($event) && isset($event->sandbox) && $event->sandbox instanceof Application && $event->sandbox !== $this->app) {
                     $containers[] = $event->sandbox;
                 }
 
                 foreach ($containers as $container) {
-                    if ($container->resolved(BridgeManager::class)) {
+                    if ($isResolvedShared($container, BridgeManager::class)) {
                         $container->make(BridgeManager::class)->flushResolvedModules();
                     }
                 }
@@ -113,19 +117,24 @@ final class RustBridgeServiceProvider extends ServiceProvider
             $events->listen('Laravel\Octane\Events\TaskTerminated', $flushResolved);
             $events->listen('Laravel\Octane\Events\TickTerminated', $flushResolved);
 
-            $events->listen('Laravel\Octane\Events\WorkerStopping', function (mixed $event = null) use ($flushResolved): void {
-                if ($this->app->resolved(SidecarManager::class)) {
+            $events->listen('Laravel\Octane\Events\WorkerStopping', function (mixed $event = null) use ($flushResolved, $isResolvedShared): void {
+                if ($isResolvedShared($this->app, SidecarManager::class)) {
                     $this->app->make(SidecarManager::class)->disconnectAll();
                 } else {
-                    $defaultConcrete = null;
-                    if ($this->app->resolved(SidecarTransport::class)) {
-                        $defaultConcrete = $this->app->make(SidecarTransport::class);
-                        $defaultConcrete->disconnect();
-                    }
-                    if ($this->app->resolved(SidecarTransportInterface::class)) {
-                        $custom = $this->app->make(SidecarTransportInterface::class);
-                        if ($custom !== $defaultConcrete) {
-                            $custom->disconnect();
+                    $disconnected = [];
+                    foreach ([
+                        SidecarTransport::class,
+                        CircuitBreakerTransport::class,
+                        SidecarTransportInterface::class,
+                        SidecarPipelineInterface::class,
+                    ] as $abstract) {
+                        if (! $isResolvedShared($this->app, $abstract)) {
+                            continue;
+                        }
+                        $instance = $this->app->make($abstract);
+                        if ($instance instanceof SidecarTransportInterface && ! in_array($instance, $disconnected, true)) {
+                            $instance->disconnect();
+                            $disconnected[] = $instance;
                         }
                     }
                 }

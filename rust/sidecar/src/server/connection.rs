@@ -30,6 +30,20 @@ pub(super) const MAX_CONSECUTIVE_BLANK_LINES: u8 = 16;
 /// Short hard deadline for an unauthenticated connection to complete its first valid authenticated RPC.
 pub(super) const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Minimum allowed maximum serialized NDJSON response frame size (512 bytes), ensuring error
+/// fallback frames always fit inside the wire budget.
+pub const MIN_MAX_RESPONSE_BYTES: usize = 512;
+
+/// Floors `max_response_bytes` to at least [`MIN_MAX_RESPONSE_BYTES`] (`512`, formally verified by AnTT).
+///
+/// @antt ensures: result >= 512 && result >= requested
+#[must_use]
+pub const fn effective_max_response_bytes(requested: usize) -> usize {
+    if requested < 512 { 512 } else { requested }
+}
+
+const _: () = assert!(MIN_MAX_RESPONSE_BYTES == 512);
+
 /// Clamps a connection's write timeout against remaining pre-auth or shutdown-drain budget
 /// (formally verified by AnTT).
 ///
@@ -76,12 +90,32 @@ fn compute_write_timeout(
     Some(Duration::from_millis(cap_ms).min(exact_cap))
 }
 
+/// Synchronizes a connection's local `drain_deadline` with the server's broadcast shutdown deadline,
+/// treating a dropped `watch::Sender` identically to shutdown so a connection never busy-spins.
+fn sync_shutdown_deadline(
+    shutdown: &watch::Receiver<Option<tokio::time::Instant>>,
+    shutdown_closed: &mut bool,
+    drain_deadline: &mut Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    if let Some(global_deadline) = *shutdown.borrow() {
+        *drain_deadline = Some(global_deadline);
+    } else if shutdown.has_changed().is_err() {
+        *shutdown_closed = true;
+    }
+
+    if *shutdown_closed && drain_deadline.is_none() {
+        *drain_deadline = Some(tokio::time::Instant::now() + GRACEFUL_DRAIN_TIMEOUT);
+    }
+
+    *drain_deadline
+}
+
 #[cfg(test)]
 pub(super) async fn handle_connection<S>(
     stream: S,
     registry: Arc<ModuleRegistry>,
     idle_timeout: Duration,
-    shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<Option<tokio::time::Instant>>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -100,7 +134,7 @@ pub(super) async fn handle_connection_with_limit<S>(
     stream: S,
     registry: Arc<ModuleRegistry>,
     idle_timeout: Duration,
-    mut shutdown: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<Option<tokio::time::Instant>>,
     max_response_bytes: usize,
 ) -> io::Result<()>
 where
@@ -117,12 +151,13 @@ where
     let mut authenticated = !registry.is_auth_enabled();
     let pre_auth_deadline = tokio::time::Instant::now() + PRE_AUTH_TIMEOUT.min(idle_timeout);
     let mut drain_deadline: Option<tokio::time::Instant> = None;
-    let max_response_bytes = max_response_bytes.max(128);
+    let mut shutdown_closed = false;
+    let max_response_bytes = effective_max_response_bytes(max_response_bytes);
 
     loop {
-        if *shutdown.borrow() {
-            let dl = *drain_deadline
-                .get_or_insert_with(|| tokio::time::Instant::now() + GRACEFUL_DRAIN_TIMEOUT);
+        if let Some(dl) =
+            sync_shutdown_deadline(&shutdown, &mut shutdown_closed, &mut drain_deadline)
+        {
             // Only finish already-complete buffered frames on shutdown; abort idle sockets and incomplete partial lines.
             if !reader.buffer().contains(&b'\n') {
                 if let Some(wt) =
@@ -157,7 +192,7 @@ where
 
         // Strictly cap frame allocation to MAX_LINE_BYTES + 1 before reading from the socket.
         let max_remaining = (MAX_LINE_BYTES + 1).saturating_sub(line.len()) as u64;
-        let read_result = if *shutdown.borrow() {
+        let read_result = if drain_deadline.is_some() {
             tokio::time::timeout(read_timeout, async {
                 let mut bounded = (&mut reader).take(max_remaining);
                 bounded.read_line(&mut line).await
@@ -166,11 +201,16 @@ where
         } else {
             tokio::select! {
                 biased;
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        let dl = *drain_deadline.get_or_insert_with(|| {
-                            tokio::time::Instant::now() + GRACEFUL_DRAIN_TIMEOUT
-                        });
+                changed = shutdown.changed() => {
+                    if changed.is_err() {
+                        // Treat dropped watch::Sender identically to shutdown so we never spin at 100% CPU.
+                        shutdown_closed = true;
+                    }
+                    if let Some(dl) = sync_shutdown_deadline(
+                        &shutdown,
+                        &mut shutdown_closed,
+                        &mut drain_deadline,
+                    ) {
                         // Abort idle connections and incomplete partial lines immediately on shutdown.
                         if !reader.buffer().contains(&b'\n') {
                             if let Some(wt) = compute_write_timeout(
@@ -312,10 +352,9 @@ where
         };
         line.clear();
 
-        if *shutdown.borrow() {
-            drain_deadline
-                .get_or_insert_with(|| tokio::time::Instant::now() + GRACEFUL_DRAIN_TIMEOUT);
-        }
+        // Capture the server's single shared global drain deadline if shutdown occurred during RPC execution.
+        let shutting_down =
+            sync_shutdown_deadline(&shutdown, &mut shutdown_closed, &mut drain_deadline).is_some();
 
         let is_unauthorized = response
             .error
@@ -329,7 +368,7 @@ where
         }
 
         let flush_now = is_unauthorized
-            || *shutdown.borrow()
+            || shutting_down
             || reader.buffer().is_empty()
             || write_buf.len() >= CONNECTION_BUFFER_BYTES;
         if flush_now {
@@ -399,6 +438,7 @@ fn append_response(
     response: &RpcResponse,
     max_response_bytes: usize,
 ) -> io::Result<()> {
+    let max_response_bytes = effective_max_response_bytes(max_response_bytes);
     let start_len = write_buf.len();
     let mut writer = BoundedFrameWriter {
         buf: write_buf,
@@ -419,8 +459,23 @@ fn append_response(
                     "RESPONSE_TOO_LARGE",
                     format!("response exceeds {max_response_bytes} byte limit"),
                 );
-                serde_json::to_writer(&mut *write_buf, &fallback)
-                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                let mut fallback_writer = BoundedFrameWriter {
+                    buf: write_buf,
+                    start_len,
+                    max_frame_bytes: max_response_bytes,
+                };
+                if serde_json::to_writer(&mut fallback_writer, &fallback).is_err() {
+                    write_buf.truncate(start_len);
+                    let minimal =
+                        RpcResponse::err(String::new(), "RESPONSE_TOO_LARGE", "response too large");
+                    let mut minimal_writer = BoundedFrameWriter {
+                        buf: write_buf,
+                        start_len,
+                        max_frame_bytes: max_response_bytes,
+                    };
+                    serde_json::to_writer(&mut minimal_writer, &minimal)
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                }
                 write_buf.push(b'\n');
                 Ok(())
             } else {

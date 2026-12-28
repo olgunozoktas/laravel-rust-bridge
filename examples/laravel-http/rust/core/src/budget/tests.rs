@@ -70,3 +70,20 @@ fn json_text_len_matches_what_serde_json_writes() {
         assert_eq!(json_text_len(text), written.len(), "{written}");
     }
 }
+
+#[test]
+fn v070_utf8_lossy_metrics_matches_from_utf8_lossy_and_serde_json_in_one_pass() {
+    let samples: [&[u8]; 4] = [
+        b"hello \"world\"\n\t\x01",
+        &[0xff, 0xfe, b'"', b'\\', 0x80, 0x00, b'a'],
+        &[0xc3, 0x28, 0xe2, 0x28, 0xa1, 0xf0, 0x28, 0x8c, 0xbc],
+        &[0xff; 64],
+    ];
+    for bytes in samples {
+        let lossy = String::from_utf8_lossy(bytes);
+        let serialized = serde_json::to_string(lossy.as_ref()).expect("serialize");
+        let metrics = utf8_lossy_metrics(bytes);
+        assert_eq!(metrics.lossy_len, lossy.len());
+        assert_eq!(metrics.json_text_len, serialized.len());
+    }
+}

@@ -106,7 +106,13 @@ fn decode_budget_is_four_bytes_a_pixel_plus_32_mib_and_saturates() {
         max_source_pixels: u64::MAX,
         ..ImageLimits::default()
     };
-    assert_eq!(huge.max_alloc_bytes(), u64::MAX);
+    assert_eq!(clamp_source_pixels_limit(0), 1);
+    assert_eq!(clamp_source_pixels_limit(40_000_000), 40_000_000);
+    assert_eq!(clamp_source_pixels_limit(u64::MAX), MAX_SOURCE_PIXELS_LIMIT);
+    assert_eq!(
+        huge.max_alloc_bytes(),
+        MAX_SOURCE_PIXELS_LIMIT * 4 + 32 * 1024 * 1024
+    );
 }
 
 #[test]

@@ -77,11 +77,14 @@ impl Resolve for SafeDnsResolver {
     }
 }
 
-/// Checks an error and its entire `source()` chain for a [`SsrfBlockedDnsError`].
+/// Checks an error and its entire `source()` chain for a typed [`SsrfBlockedDnsError`].
+///
+/// Relies solely on typed downcasting (`err.is::<SsrfBlockedDnsError>()`) so attacker-controlled
+/// URLs containing the literal string `SSRF_DNS_BLOCKED:` cannot spoof `policy_blocked`.
 pub(crate) fn is_ssrf_dns_error(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(err) = current {
-        if err.is::<SsrfBlockedDnsError>() || err.to_string().contains(SSRF_DNS_BLOCK_MARKER) {
+        if err.is::<SsrfBlockedDnsError>() {
             return true;
         }
         current = err.source();
@@ -105,5 +108,17 @@ mod tests {
             .err()
             .expect("localhost must be blocked by SafeDnsResolver");
         assert!(err.to_string().contains(SSRF_DNS_BLOCK_MARKER));
+        assert!(is_ssrf_dns_error(err.as_ref()));
+    }
+
+    #[test]
+    fn v070_url_spoofed_marker_string_is_not_classified_as_ssrf_dns_error() {
+        let spoofed = std::io::Error::other(format!(
+            "error sending request for url (https://example.com/{SSRF_DNS_BLOCK_MARKER}): connection refused"
+        ));
+        assert!(
+            !is_ssrf_dns_error(&spoofed),
+            "non-SsrfBlockedDnsError containing marker text must never be treated as SSRF DNS block"
+        );
     }
 }

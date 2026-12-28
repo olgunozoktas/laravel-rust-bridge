@@ -167,7 +167,10 @@ fn ipv6_special_ranges_are_blocked_and_public_addresses_allowed() {
     for raw in [
         "::",
         "100::1",
+        "100:0:0:1::1",
+        "5f00::1",
         "ff02::1",
+        "fe00::1",
         "febf::1",
         "fdff::1",
         "::ffff:10.0.0.1",
@@ -183,7 +186,6 @@ fn ipv6_special_ranges_are_blocked_and_public_addresses_allowed() {
 
     for raw in [
         "::ffff:8.8.8.8",
-        "fe00::1",
         "2001:200::1",
         "2a00:1450:4001::200e",
         "3fff:1000::1",

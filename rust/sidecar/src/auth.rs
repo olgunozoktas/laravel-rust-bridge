@@ -28,6 +28,17 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     black_box(diff) == 0
 }
 
+/// Volatile-zeroizes a uniquely owned `String` buffer in place so secrets do not linger in freed heap memory.
+pub(crate) fn zeroize_string(secret: &mut String) {
+    // SAFETY: `secret` is uniquely owned and immediately cleared after volatile zeroing.
+    let bytes = unsafe { secret.as_bytes_mut() };
+    for byte in bytes.iter_mut() {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    secret.clear();
+}
+
 /// Optional shared-secret verifier configured from an environment variable.
 ///
 /// Implements a custom [`fmt::Debug`] so the raw secret can never appear in logs or panic output,
@@ -35,18 +46,15 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 #[derive(Clone, Default)]
 pub struct AuthGuard {
     expected: Option<String>,
+    /// Set when an empty or whitespace-only token was passed to [`AuthGuard::with_token`],
+    /// keeping authentication fail-closed so no request can authenticate against a blank secret.
+    reject_all: bool,
 }
 
 impl Drop for AuthGuard {
     fn drop(&mut self) {
         if let Some(mut secret) = self.expected.take() {
-            // SAFETY: `secret` is uniquely owned and immediately dropped after volatile zeroing.
-            let bytes = unsafe { secret.as_bytes_mut() };
-            for byte in bytes.iter_mut() {
-                unsafe { std::ptr::write_volatile(byte, 0) };
-            }
-            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-            secret.clear();
+            zeroize_string(&mut secret);
         }
     }
 }
@@ -54,8 +62,15 @@ impl Drop for AuthGuard {
 impl fmt::Debug for AuthGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthGuard")
-            .field("enabled", &self.expected.is_some())
-            .field("expected", &self.expected.as_ref().map(|_| "[REDACTED]"))
+            .field("enabled", &self.is_enabled())
+            .field(
+                "expected",
+                &if self.expected.is_some() || self.reject_all {
+                    Some("[REDACTED]")
+                } else {
+                    None
+                },
+            )
             .finish()
     }
 }
@@ -63,23 +78,55 @@ impl fmt::Debug for AuthGuard {
 impl AuthGuard {
     #[must_use]
     pub fn disabled() -> Self {
-        Self { expected: None }
+        Self {
+            expected: None,
+            reject_all: false,
+        }
     }
 
+    /// Creates an enabled [`AuthGuard`] for `token`, rejecting empty or whitespace-only tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `token` is empty or contains only whitespace (zeroizing the input first).
+    pub fn try_with_token(mut token: String) -> Result<Self, &'static str> {
+        if token.trim().is_empty() {
+            zeroize_string(&mut token);
+            return Err("sidecar auth token cannot be empty or whitespace-only");
+        }
+        Ok(Self {
+            expected: Some(token),
+            reject_all: false,
+        })
+    }
+
+    /// Creates an enabled [`AuthGuard`]. If `token` is empty or whitespace-only, the input is
+    /// zeroized and the resulting guard fails closed (rejecting every request).
     #[must_use]
-    pub fn with_token(token: String) -> Self {
+    pub fn with_token(mut token: String) -> Self {
+        if token.trim().is_empty() {
+            zeroize_string(&mut token);
+            return Self {
+                expected: None,
+                reject_all: true,
+            };
+        }
         Self {
             expected: Some(token),
+            reject_all: false,
         }
     }
 
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        self.expected.is_some()
+        self.expected.is_some() || self.reject_all
     }
 
     #[must_use]
     pub fn verify(&self, provided: Option<&str>) -> bool {
+        if self.reject_all {
+            return false;
+        }
         match (&self.expected, provided) {
             (None, _) => true,
             (Some(expected), Some(actual)) => {
@@ -119,5 +166,23 @@ mod tests {
         let rendered = format!("{enabled:?}");
         assert!(!rendered.contains("top-secret-token"));
         assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn v070_rejects_empty_and_whitespace_only_tokens() {
+        for blank in ["", " ", "   \t\r\n  "] {
+            assert!(AuthGuard::try_with_token(blank.to_owned()).is_err());
+
+            let guard = AuthGuard::with_token(blank.to_owned());
+            assert!(guard.is_enabled());
+            assert!(!guard.verify(None));
+            assert!(!guard.verify(Some("")));
+            assert!(!guard.verify(Some(blank)));
+            assert!(!guard.verify(Some("anything")));
+        }
+
+        let valid = AuthGuard::try_with_token("real-secret".to_owned()).expect("valid token");
+        assert!(valid.is_enabled());
+        assert!(valid.verify(Some("real-secret")));
     }
 }

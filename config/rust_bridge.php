@@ -48,6 +48,8 @@ return [
         'max_response_bytes' => (int) env('RUST_BRIDGE_SIDECAR_MAX_RESPONSE_BYTES', 16 * 1024 * 1024),
         // Maximum number of calls accepted in a single pipelined callMany() batch (default 256).
         'max_batch_calls' => (int) env('RUST_BRIDGE_SIDECAR_MAX_BATCH_CALLS', 256),
+        // Aggregate response byte limit across all replies of a single pipelined callMany() batch (default 64 MiB).
+        'max_batch_response_bytes' => (int) env('RUST_BRIDGE_SIDECAR_MAX_BATCH_RESPONSE_BYTES', 64 * 1024 * 1024),
         'circuit_breaker' => [
             'enabled' => (bool) env('RUST_BRIDGE_CIRCUIT_BREAKER', false),
             'failure_threshold' => (int) env('RUST_BRIDGE_CIRCUIT_FAILURE_THRESHOLD', 5),

@@ -228,15 +228,19 @@ pub fn current_rss_bytes() -> u64 {
     }
     #[cfg(target_os = "linux")]
     {
+        static PAGE_SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
             && let Some(pages) = statm
                 .split_whitespace()
                 .nth(1)
                 .and_then(|s| s.parse::<u64>().ok())
         {
-            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            let page_size = *PAGE_SIZE.get_or_init(|| {
+                let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                u64::try_from(raw).unwrap_or(0)
+            });
             if page_size > 0 {
-                return pages.saturating_mul(page_size as u64);
+                return pages.saturating_mul(page_size);
             }
         }
         0
