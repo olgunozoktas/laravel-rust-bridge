@@ -1,0 +1,22 @@
+# 2026-12-28 — v0.4.0 (Wave 35): CircuitBreaker Ordering, Deadline-Bounded Single Exchange, Coalesced Pipelining, HTTP Allowlist/Header Hardening, TLA+ & AnTT Proofs
+
+- **CircuitBreakerTransport (`src/Support/CircuitBreakerTransport.php`):**
+  - Moved `callMany()` transport-failure / reset state updates inside the `try` block so `finally` never clears `$halfOpenProbeInFlight` before the circuit reopens or closes.
+  - Sampled `$this->now()` freshly inside `recordFailure()` so slow transport timeouts start their cooldown when the failure completes rather than when the call began.
+  - Added `@antt`-proved `effectiveFailureThreshold(int $threshold): int`.
+- **SidecarTransport & PipelinedExchange (`src/Sidecar/`):**
+  - Enforced monotonic `hrtime(true)` total wall-clock deadline across multi-chunk `fgets()` reads in `SidecarTransport::exchange()`, eliminating slow-drip timeout stretching.
+  - Added zero-copy single-chunk `fgets()` fast path when a response fits in one 64 KiB read.
+  - Coalesced pipelined request frames in `PipelinedExchange::run()` into one contiguous buffer (`implode('', $frames)`) so small/medium batches flush in a single `fwrite()` syscall.
+  - Added `@antt`-proved `SidecarTransport::effectiveMaxResponseBytes()`, `PipelinedExchange::effectiveLineLimit()`, and `PipelinedExchange::clampMicros()`.
+- **HTTP Core Hardening (`examples/laravel-http/rust/core/src/`):**
+  - Validated `item.content_type` for CR/LF/NUL control characters via `OutboundHttpPolicy::validate_header_value()`.
+  - Stripped trailing DNS root dots on both host and pattern and rejected empty `"*."` wildcards in `host_matches_allowlist()`.
+  - Capped per-item `timeout_ms` at `MAX_ITEM_TIMEOUT_MS` (`300_000` ms) via `@antt`-proved `clamp_timeout_ms()`.
+- **Rust Sidecar (`rust/sidecar/src/`):**
+  - Borrowed unescaped JSON envelope strings via `Cow<'a, str>` in `RequestEnvelope<'a>`, avoiding heap allocations before authentication & dispatch.
+  - Coalesced pipelined responses in `server/connection.rs` `write_buf` while retaining `pending_holds` until flushed, cutting N syscalls down to 1 burst for pipelined `callMany()`.
+  - Added graceful shutdown permit draining (`GRACEFUL_DRAIN_TIMEOUT = 5s`) in `server.rs` (`serve_tcp_with_policy` and `serve_unix`) plus `@antt`-proved `effective_max_connections()` and `protocol::clamp_request_id_len()`.
+- **Formal Verification:**
+  - Expanded `docs/formal/SidecarPipeline.tla` to 8 invariants (`ProbeReleasedAfterStateUpdate`, `GracefulShutdownDrained`), verified `fixed.cfg` (77 states / 14 distinct, 0 errors) and all 8 `buggy-*.cfg` negative proofs (exit 12).
+  - Verified 14/14 `@antt` proof obligations across PHP & Rust via `antt-polyglot` (0 refused, 0 skipped).

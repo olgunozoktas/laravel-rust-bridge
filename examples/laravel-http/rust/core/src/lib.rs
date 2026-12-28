@@ -262,6 +262,15 @@ impl LaravelHttpBridge {
                     reason,
                 });
             }
+            if let Some(content_type) = item.content_type.as_deref()
+                && let Err(reason) =
+                    OutboundHttpPolicy::validate_header_value("content-type", content_type)
+            {
+                return Err(HttpBridgeError::InvalidHeaders {
+                    key: item.key,
+                    reason,
+                });
+            }
 
             let method_upper = item.method.trim().to_ascii_uppercase();
             let method = Method::from_bytes(method_upper.as_bytes()).map_err(|_| {
@@ -335,9 +344,12 @@ async fn read_single(
     let started = Instant::now();
     // In a streamed send the client's timeout limits each wait for a chunk; this deadline limits the whole request,
     // so a server that sends one byte at a time cannot hold the request open.
-    let deadline = item
-        .timeout_ms
-        .map_or(default_timeout, |ms| Duration::from_millis(ms.max(1)));
+    let deadline = item.timeout_ms.map_or(default_timeout, |ms| {
+        Duration::from_millis(policy::clamp_timeout_ms(
+            ms.max(1),
+            policy::MAX_ITEM_TIMEOUT_MS,
+        ))
+    });
     let safe_requested_url = policy::redact_url_credentials(&item.url);
 
     if let Err(reason) = policy.validate_url_preflight(&item.url) {

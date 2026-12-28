@@ -50,7 +50,7 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
             // Only trip the circuit on transport/availability failures, never on INVALID_INPUT or UNAUTHORIZED RPC replies.
             if ($exception->isTransportFailure()) {
                 $this->inner->disconnect();
-                $this->recordFailure($now, $isProbe);
+                $this->recordFailure($this->now(), $isProbe);
             } elseif ($isProbe) {
                 $this->reset();
             }
@@ -87,10 +87,23 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
             $replies = $this->inner instanceof SidecarPipelineInterface
                 ? $this->inner->callMany($calls, $idempotent)
                 : $this->callOneByOne($calls, $idempotent);
+
+            foreach ($replies as $reply) {
+                if ($reply->error()?->isTransportFailure() === true) {
+                    $this->inner->disconnect();
+                    $this->recordFailure($this->now(), $isProbe);
+
+                    return $replies;
+                }
+            }
+
+            $this->reset();
+
+            return $replies;
         } catch (SidecarTransportException $exception) {
             if ($exception->isTransportFailure()) {
                 $this->inner->disconnect();
-                $this->recordFailure($now, $isProbe);
+                $this->recordFailure($this->now(), $isProbe);
             } elseif ($isProbe) {
                 $this->reset();
             }
@@ -101,19 +114,6 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
                 $this->halfOpenProbeInFlight = false;
             }
         }
-
-        foreach ($replies as $reply) {
-            if ($reply->error()?->isTransportFailure() === true) {
-                $this->inner->disconnect();
-                $this->recordFailure($now, $isProbe);
-
-                return $replies;
-            }
-        }
-
-        $this->reset();
-
-        return $replies;
     }
 
     public function disconnect(): void
@@ -131,6 +131,17 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
         $this->consecutiveFailures = 0;
         $this->openedUntil = null;
         $this->halfOpenProbeInFlight = false;
+    }
+
+    /**
+     * Guarantees the failure threshold is always at least 1 (formally verified by AnTT).
+     *
+     * @antt requires: threshold >= 0
+     * @antt ensures: result >= 1 && result >= threshold
+     */
+    public static function effectiveFailureThreshold(int $threshold): int
+    {
+        return $threshold < 1 ? 1 : $threshold;
     }
 
     private function guardCircuitOrAcquireProbe(string $module, string $action, float $now): bool
@@ -156,7 +167,7 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
     {
         $this->consecutiveFailures++;
 
-        if ($isProbe || $this->consecutiveFailures >= max(1, $this->failureThreshold)) {
+        if ($isProbe || $this->consecutiveFailures >= self::effectiveFailureThreshold(max(0, $this->failureThreshold))) {
             $this->openedUntil = $now + max(0.1, $this->cooldownSeconds);
         }
     }

@@ -19,6 +19,28 @@ final class PipelinedExchange
     private const READ_CHUNK_BYTES = 65_536;
 
     /**
+     * Floors the maximum response line length to at least 1 byte (formally verified by AnTT).
+     *
+     * @antt requires: maxLineBytes >= 0
+     * @antt ensures: result >= 1 && result >= maxLineBytes
+     */
+    public static function effectiveLineLimit(int $maxLineBytes): int
+    {
+        return $maxLineBytes < 1 ? 1 : $maxLineBytes;
+    }
+
+    /**
+     * Floors sub-second remaining microseconds to at least 1 us so stream_select never polls zero-timeout (formally verified by AnTT).
+     *
+     * @antt requires: micros >= 0 && micros <= 999999
+     * @antt ensures: result >= 1 && result >= micros && result <= 999999
+     */
+    public static function clampMicros(int $micros): int
+    {
+        return $micros < 1 ? 1 : $micros;
+    }
+
+    /**
      * Returns the complete reply lines (each with its "\n") in arrival order, and why the exchange stopped early:
      *
      * - `timeout`: no byte was written or read for `$timeoutSeconds`.
@@ -37,14 +59,17 @@ final class PipelinedExchange
     public static function run($stream, array $frames, int $maxLineBytes, float $timeoutSeconds): array
     {
         $frameCount = count($frames);
-        $limit = max(1, $maxLineBytes);
+        $limit = self::effectiveLineLimit(max(0, $maxLineBytes));
         $totalBudgetNs = max(1_000_000, (int) round(max(0.001, $timeoutSeconds) * 1_000_000_000));
         $deadlineNs = hrtime(true) + $totalBudgetNs;
 
+        // Coalesce all frames into one contiguous buffer so small/medium batches flush in a single fwrite() syscall.
+        $writeBuf = implode('', $frames);
+        $writeTotal = strlen($writeBuf);
+        $writeOffset = 0;
+
         $lines = [];
         $buffer = '';
-        $frameIndex = 0;
-        $frameOffset = 0;
         $canWrite = true;
         $stop = null;
         $unexpectedBytes = false;
@@ -60,12 +85,12 @@ final class PipelinedExchange
                 }
                 $seconds = intdiv($remainingNs, 1_000_000_000);
                 $microseconds = intdiv($remainingNs % 1_000_000_000, 1_000);
-                if ($seconds === 0 && $microseconds === 0) {
-                    $microseconds = 1;
+                if ($seconds === 0) {
+                    $microseconds = self::clampMicros($microseconds);
                 }
 
                 $read = [$stream];
-                $write = $canWrite && $frameIndex < $frameCount ? [$stream] : [];
+                $write = $canWrite && $writeOffset < $writeTotal ? [$stream] : [];
                 $except = null;
 
                 $ready = @stream_select($read, $write, $except, $seconds, $microseconds);
@@ -79,17 +104,12 @@ final class PipelinedExchange
                 }
 
                 if ($write !== []) {
-                    $frame = $frames[$frameIndex];
-                    $written = @fwrite($stream, $frameOffset === 0 ? $frame : substr($frame, $frameOffset));
+                    $written = @fwrite($stream, $writeOffset === 0 ? $writeBuf : substr($writeBuf, $writeOffset));
                     if ($written === false) {
                         // The peer closed its side: keep reading, because its last replies may still be in the socket.
                         $canWrite = false;
                     } else {
-                        $frameOffset += $written;
-                        if ($frameOffset >= strlen($frame)) {
-                            $frameIndex++;
-                            $frameOffset = 0;
-                        }
+                        $writeOffset += $written;
                     }
                 }
 

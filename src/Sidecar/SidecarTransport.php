@@ -290,9 +290,23 @@ final class SidecarTransport implements SidecarPipelineInterface
         $this->stream = null;
     }
 
+    /**
+     * Floors max response line bytes to at least 1 byte (formally verified by AnTT).
+     *
+     * @antt requires: maxBytes >= 0
+     * @antt ensures: result >= 1 && result >= maxBytes
+     */
+    public static function effectiveMaxResponseBytes(int $maxBytes): int
+    {
+        return $maxBytes < 1 ? 1 : $maxBytes;
+    }
+
     private function exchange(string $frame, string $module, string $action): ?string
     {
         $stream = $this->connect();
+        $limit = self::effectiveMaxResponseBytes(max(0, $this->maxResponseBytes));
+        $totalBudgetNs = max(1_000_000, (int) round(max(0.001, $this->readTimeoutSeconds) * 1_000_000_000));
+        $deadlineNs = hrtime(true) + $totalBudgetNs;
 
         $totalLength = strlen($frame);
         $written = @fwrite($stream, $frame);
@@ -316,10 +330,27 @@ final class SidecarTransport implements SidecarPipelineInterface
 
         @fflush($stream);
 
-        // Collect one line in bounded chunks: a line counts only when it ends in "\n", and it may not grow past
-        // $maxResponseBytes.
+        // Collect one line in bounded chunks under one monotonic wall-clock deadline so slow-drip peers
+        // cannot stretch per-chunk socket timeouts indefinitely.
         $line = '';
+        $chunks = 0;
         while (true) {
+            if ($chunks > 0) {
+                $remainingNs = $deadlineNs - hrtime(true);
+                if ($remainingNs <= 0) {
+                    $this->disconnect();
+                    throw SidecarTransportException::timeout(
+                        $this->endpoint,
+                        $this->readTimeoutSeconds,
+                        $module,
+                        $action,
+                    );
+                }
+                $sec = intdiv($remainingNs, 1_000_000_000);
+                $usec = intdiv($remainingNs % 1_000_000_000, 1_000);
+                stream_set_timeout($stream, $sec, $sec === 0 ? PipelinedExchange::clampMicros($usec) : $usec);
+            }
+
             $chunk = @fgets($stream, self::READ_CHUNK_BYTES + 1);
             if ($chunk === false) {
                 $meta = stream_get_meta_data($stream);
@@ -342,8 +373,20 @@ final class SidecarTransport implements SidecarPipelineInterface
                 return null;
             }
 
+            if ($chunks === 0 && str_ends_with($chunk, "\n")) {
+                if (strlen($chunk) > $limit) {
+                    throw $this->protocolFailure(sprintf(
+                        'Response line exceeds the %d byte limit (rust_bridge.sidecar.max_response_bytes).',
+                        $this->maxResponseBytes,
+                    ));
+                }
+
+                return $chunk;
+            }
+
+            $chunks++;
             $line .= $chunk;
-            if (strlen($line) > max(1, $this->maxResponseBytes)) {
+            if (strlen($line) > $limit) {
                 throw $this->protocolFailure(sprintf(
                     'Response line exceeds the %d byte limit (rust_bridge.sidecar.max_response_bytes).',
                     $this->maxResponseBytes,
