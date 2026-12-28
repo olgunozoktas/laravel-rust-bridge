@@ -129,8 +129,13 @@ final class SidecarTransport implements SidecarPipelineInterface
      *
      * @throws SidecarTransportException
      */
-    public function call(string $module, string $action, array $payload = [], bool $idempotent = false): array
-    {
+    public function call(
+        string $module,
+        string $action,
+        #[\SensitiveParameter]
+        array $payload = [],
+        bool $idempotent = false,
+    ): array {
         // Sequential per-connection ID avoids a CSPRNG syscall on every hot RPC call.
         $requestId = 'r'.(++$this->sequence);
         $frame = $this->encodeFrame($requestId, $module, $action, $payload);
@@ -284,8 +289,13 @@ final class SidecarTransport implements SidecarPipelineInterface
      *
      * @throws SidecarTransportException
      */
-    private function encodeFrame(string $requestId, string $module, string $action, array $payload): string
-    {
+    private function encodeFrame(
+        string $requestId,
+        string $module,
+        string $action,
+        #[\SensitiveParameter]
+        array $payload,
+    ): string {
         $envelope = [
             'id' => $requestId,
             'module' => $module,

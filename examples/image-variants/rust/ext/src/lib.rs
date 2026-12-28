@@ -22,7 +22,7 @@ use ext_php_rs::types::{ZendHashTable, Zval};
 /// Increment whenever exported function signatures or return array shapes change incompatibly.
 pub const ABI_VERSION: i64 = 1;
 
-/// Returns the compiled extension crate version (e.g. `"0.10.0"`).
+/// Returns the compiled extension crate version (e.g. `"0.11.0"`).
 #[php_function]
 pub fn laravel_rust_image_variants_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -43,14 +43,16 @@ pub fn laravel_rust_image_variants_abi_version() -> i64 {
 #[php_function]
 pub fn laravel_rust_image_variants_generate_webp_variants(
     image_bytes: BinarySlice<'_, u8>,
-    widths: Vec<i64>,
+    widths: &ZendHashTable,
     quality: i64,
     effort: Option<i64>,
     limits: Option<&ZendHashTable>,
 ) -> PhpResult<ext_php_rs::boxed::ZBox<ZendHashTable>> {
     // Never allow a Rust panic to unwind across the Zend Engine C ABI boundary.
+    // Accept `widths: &ZendHashTable` so `limits.max_variants` is checked inside `catch_unwind`
+    // BEFORE allocating any Rust `Vec`, preventing pre-guard FFI OOM from oversized PHP arrays.
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        run_generate_webp_variants(image_bytes.as_ref(), &widths, quality, effort, limits)
+        run_generate_webp_variants(image_bytes.as_ref(), widths, quality, effort, limits)
     }));
 
     match outcome {
@@ -63,7 +65,7 @@ pub fn laravel_rust_image_variants_generate_webp_variants(
 
 fn run_generate_webp_variants(
     image_bytes: &[u8],
-    widths: &[i64],
+    widths: &ZendHashTable,
     quality: i64,
     effort: Option<i64>,
     limits_table: Option<&ZendHashTable>,
@@ -79,7 +81,12 @@ fn run_generate_webp_variants(
     }
 
     let mut target_widths = Vec::with_capacity(widths.len());
-    for &width in widths {
+    for (_, zv) in widths.iter() {
+        let Some(width) = Zval::long(zv) else {
+            return Err(PhpException::from_message(
+                "INVALID_INPUT: every target width must be a positive 32-bit integer".to_owned(),
+            ));
+        };
         if width <= 0 || width > i64::from(u32::MAX) {
             return Err(PhpException::from_message(format!(
                 "INVALID_INPUT: width {width} must be a positive 32-bit integer"

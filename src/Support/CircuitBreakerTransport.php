@@ -40,8 +40,13 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
         PipelinedExchange::validateTimeoutSeconds($this->cooldownSeconds, 'CircuitBreakerTransport cooldownSeconds');
     }
 
-    public function call(string $module, string $action, array $payload = [], bool $idempotent = false): array
-    {
+    public function call(
+        string $module,
+        string $action,
+        #[\SensitiveParameter]
+        array $payload = [],
+        bool $idempotent = false,
+    ): array {
         $now = $this->now();
         $isProbe = $this->guardCircuitOrAcquireProbe($module, $action, $now);
 
