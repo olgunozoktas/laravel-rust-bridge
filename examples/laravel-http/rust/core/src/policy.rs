@@ -51,6 +51,18 @@ impl Default for OutboundHttpPolicy {
     }
 }
 
+/// Maximum per-item HTTP timeout accepted from callers (5 minutes), preventing unbounded socket pinning.
+pub const MAX_ITEM_TIMEOUT_MS: u64 = 300_000;
+
+/// Clamps a positive per-item timeout in milliseconds to `max_ms` (formally verified by AnTT).
+///
+/// @antt requires: ms >= 1 && max_ms >= 1
+/// @antt ensures: result >= 1 && result <= max_ms && result <= ms
+#[must_use]
+pub const fn clamp_timeout_ms(ms: u64, max_ms: u64) -> u64 {
+    if ms > max_ms { max_ms } else { ms }
+}
+
 impl OutboundHttpPolicy {
     /// Strict production preset blocking loopback, private, and link-local/metadata networks.
     #[must_use]
@@ -61,17 +73,25 @@ impl OutboundHttpPolicy {
         }
     }
 
+    /// Validates a single header value (such as `content_type`) for CR/LF/NUL injection.
+    pub(crate) fn validate_header_value(name: &str, value: &str) -> Result<(), String> {
+        if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+            return Err(format!(
+                "header `{name}` contains invalid control characters"
+            ));
+        }
+        Ok(())
+    }
+
     /// Validates headers for CR/LF/NUL injection before sending.
     pub(crate) fn validate_headers(headers: &BTreeMap<String, String>) -> Result<(), String> {
         for (name, value) in headers {
-            if name.trim().is_empty()
-                || name.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
-                || value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
-            {
+            if name.trim().is_empty() || name.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
                 return Err(format!(
                     "header `{name}` contains invalid control characters"
                 ));
             }
+            Self::validate_header_value(name, value)?;
         }
         Ok(())
     }
@@ -133,11 +153,18 @@ pub(crate) fn redact_url_credentials(raw_url: &str) -> String {
 }
 
 fn host_matches_allowlist(host: &str, patterns: &[String]) -> bool {
-    let lower_host = host.to_ascii_lowercase();
+    // Strip trailing FQDN root dot(s) on both host and pattern so `api.example.com.` cannot bypass or desync rules.
+    let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower_host.is_empty() {
+        return false;
+    }
     patterns.iter().any(|pattern| {
-        let p = pattern.trim().to_ascii_lowercase();
+        let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+        if p.is_empty() {
+            return false;
+        }
         if let Some(suffix) = p.strip_prefix("*.") {
-            lower_host.ends_with(&format!(".{suffix}"))
+            !suffix.is_empty() && lower_host.ends_with(&format!(".{suffix}"))
         } else {
             lower_host == p
         }
@@ -354,5 +381,62 @@ mod tests {
 
         let good = BTreeMap::from([("x-test".to_owned(), "clean-value".to_owned())]);
         assert!(OutboundHttpPolicy::validate_headers(&good).is_ok());
+    }
+
+    #[test]
+    fn wave35_hardens_allowlist_content_type_and_timeout_cap() {
+        let policy = OutboundHttpPolicy {
+            block_private_networks: false,
+            allowed_hosts: vec![
+                "api.example.com".to_owned(),
+                "*.trusted.test".to_owned(),
+                "*.".to_owned(),
+                ".".to_owned(),
+            ],
+            ..OutboundHttpPolicy::default()
+        };
+
+        assert!(
+            policy
+                .validate_url_preflight("https://api.example.com./v1")
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_url_preflight("https://sub.trusted.test./v1")
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_url_preflight("https://evil.org/v1")
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_url_preflight("https://evil.org./v1")
+                .is_err()
+        );
+
+        assert!(
+            OutboundHttpPolicy::validate_header_value("content-type", "application/json\r\nX: 1")
+                .is_err()
+        );
+        assert!(
+            OutboundHttpPolicy::validate_header_value("content-type", "application/json\0")
+                .is_err()
+        );
+        assert!(
+            OutboundHttpPolicy::validate_header_value(
+                "content-type",
+                "application/json; charset=utf-8"
+            )
+            .is_ok()
+        );
+
+        assert_eq!(clamp_timeout_ms(500, MAX_ITEM_TIMEOUT_MS), 500);
+        assert_eq!(
+            clamp_timeout_ms(u64::MAX, MAX_ITEM_TIMEOUT_MS),
+            MAX_ITEM_TIMEOUT_MS
+        );
     }
 }

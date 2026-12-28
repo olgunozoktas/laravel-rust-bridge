@@ -31,6 +31,17 @@ pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// listener keeps running without a busy loop.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
+/// Maximum time waited on shutdown for in-flight RPC connections to finish before returning.
+const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Guarantees the connection semaphore always has at least 1 permit (formally verified by AnTT).
+///
+/// @antt ensures: result >= 1 && result >= requested
+#[must_use]
+pub const fn effective_max_connections(requested: usize) -> usize {
+    if requested < 1 { 1 } else { requested }
+}
+
 /// Runtime listener and resilience settings for [`serve_with_config`].
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -62,7 +73,8 @@ pub async fn serve_with_config(
     config: &ServerConfig,
     registry: Arc<ModuleRegistry>,
 ) -> io::Result<()> {
-    let permits = Arc::new(Semaphore::new(config.max_connections.max(1)));
+    let max_conns = effective_max_connections(config.max_connections);
+    let permits = Arc::new(Semaphore::new(max_conns));
     let idle_timeout = config.idle_timeout.max(Duration::from_secs(1));
 
     if let Some(addr) = config.listen.strip_prefix("tcp://") {
@@ -213,6 +225,7 @@ async fn serve_tcp_with_policy(
     idle_timeout: Duration,
     allow_unauthenticated_network: bool,
 ) -> io::Result<()> {
+    let max_permits = u32::try_from(permits.available_permits()).unwrap_or(u32::MAX);
     let listener = TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     validate_bound_tcp_addr(
@@ -256,7 +269,17 @@ async fn serve_tcp_with_policy(
         }
     }
 
+    drop(listener);
+    drain_active_connections(&permits, max_permits).await;
+
     Ok(())
+}
+
+async fn drain_active_connections(permits: &Semaphore, max_permits: u32) {
+    if max_permits == 0 {
+        return;
+    }
+    let _ = tokio::time::timeout(GRACEFUL_DRAIN_TIMEOUT, permits.acquire_many(max_permits)).await;
 }
 
 #[cfg(unix)]
@@ -335,6 +358,7 @@ pub async fn serve_unix(
     permits: Arc<Semaphore>,
     idle_timeout: Duration,
 ) -> io::Result<()> {
+    let max_permits = u32::try_from(permits.available_permits()).unwrap_or(u32::MAX);
     clear_stale_socket(&path)?;
     let listener = bind_private_unix_socket(&path)?;
     let _socket_file = SocketFileGuard(path.clone());
@@ -372,6 +396,7 @@ pub async fn serve_unix(
     }
 
     drop(listener);
+    drain_active_connections(&permits, max_permits).await;
     Ok(())
 }
 

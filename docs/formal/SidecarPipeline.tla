@@ -21,19 +21,22 @@ CONSTANTS
     MAX_STEPS,
     MODEL_MODE  \* "fixed" | "buggy_no_deadline" | "buggy_halfopen_stampede" |
                 \* "buggy_unauth_reflect" | "buggy_no_write_timeout" |
-                \* "buggy_frame_limit" | "buggy_nonloopback_bind"
+                \* "buggy_frame_limit" | "buggy_nonloopback_bind" |
+                \* "buggy_probe_release_early" | "buggy_no_drain"
 
 VARIABLES
     stepCount,
-    circuitState,      \* "closed" | "open" | "half_open"
-    probesInFlight,    \* 0..2
-    deadlineExceeded,  \* BOOLEAN
-    unauthReflected,   \* BOOLEAN
-    writeStalled,      \* BOOLEAN
-    frameLimitBypassed,\* BOOLEAN
-    nonLoopbackBound   \* BOOLEAN
+    circuitState,        \* "closed" | "open" | "half_open"
+    probesInFlight,      \* 0..2
+    deadlineExceeded,    \* BOOLEAN
+    unauthReflected,     \* BOOLEAN
+    writeStalled,        \* BOOLEAN
+    frameLimitBypassed,  \* BOOLEAN
+    nonLoopbackBound,    \* BOOLEAN
+    probeReleasedEarly,  \* BOOLEAN
+    droppedOnShutdown    \* BOOLEAN
 
-vars == <<stepCount, circuitState, probesInFlight, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
+vars == <<stepCount, circuitState, probesInFlight, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound, probeReleasedEarly, droppedOnShutdown>>
 
 Init ==
     /\ stepCount = 0
@@ -44,13 +47,15 @@ Init ==
     /\ writeStalled = FALSE
     /\ frameLimitBypassed = FALSE
     /\ nonLoopbackBound = FALSE
+    /\ probeReleasedEarly = FALSE
+    /\ droppedOnShutdown = FALSE
 
 TripCircuit ==
     /\ stepCount < MAX_STEPS
     /\ circuitState = "closed"
     /\ stepCount' = stepCount + 1
     /\ circuitState' = "open"
-    /\ UNCHANGED <<probesInFlight, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
+    /\ UNCHANGED <<probesInFlight, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound, probeReleasedEarly, droppedOnShutdown>>
 
 CooldownExpire ==
     /\ stepCount < MAX_STEPS
@@ -58,7 +63,7 @@ CooldownExpire ==
     /\ stepCount' = stepCount + 1
     /\ circuitState' = "half_open"
     /\ probesInFlight' = 0
-    /\ UNCHANGED <<deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
+    /\ UNCHANGED <<deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound, probeReleasedEarly, droppedOnShutdown>>
 
 AcquireHalfOpenProbe ==
     /\ stepCount < MAX_STEPS
@@ -66,14 +71,14 @@ AcquireHalfOpenProbe ==
     /\ IF probesInFlight = 0 THEN
            /\ probesInFlight' = 1
            /\ stepCount' = stepCount + 1
-           /\ UNCHANGED <<circuitState, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
+           /\ UNCHANGED <<circuitState, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound, probeReleasedEarly, droppedOnShutdown>>
        ELSE IF MODEL_MODE = "buggy_halfopen_stampede" /\ probesInFlight = 1 THEN
            /\ probesInFlight' = 2
            /\ stepCount' = stepCount + 1
-           /\ UNCHANGED <<circuitState, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
+           /\ UNCHANGED <<circuitState, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound, probeReleasedEarly, droppedOnShutdown>>
        ELSE
            /\ stepCount' = stepCount + 1
-           /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
+           /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound, probeReleasedEarly, droppedOnShutdown>>
 
 CompleteHalfOpenProbe ==
     /\ stepCount < MAX_STEPS
@@ -83,37 +88,44 @@ CompleteHalfOpenProbe ==
         /\ stepCount' = stepCount + 1
         /\ probesInFlight' = 0
         /\ circuitState' = IF succeeded THEN "closed" ELSE "open"
-        /\ UNCHANGED <<deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
+        /\ probeReleasedEarly' = (probeReleasedEarly \/ (MODEL_MODE = "buggy_probe_release_early"))
+        /\ UNCHANGED <<deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound, droppedOnShutdown>>
 
 SlowDripPeer ==
     /\ stepCount < MAX_STEPS
     /\ stepCount' = stepCount + 1
     /\ deadlineExceeded' = (deadlineExceeded \/ (MODEL_MODE = "buggy_no_deadline"))
-    /\ UNCHANGED <<circuitState, probesInFlight, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
+    /\ UNCHANGED <<circuitState, probesInFlight, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound, probeReleasedEarly, droppedOnShutdown>>
 
 UnauthOversizedIdFrame ==
     /\ stepCount < MAX_STEPS
     /\ stepCount' = stepCount + 1
     /\ unauthReflected' = (unauthReflected \/ (MODEL_MODE = "buggy_unauth_reflect"))
-    /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, writeStalled, frameLimitBypassed, nonLoopbackBound>>
+    /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, writeStalled, frameLimitBypassed, nonLoopbackBound, probeReleasedEarly, droppedOnShutdown>>
 
 StalledSocketWrite ==
     /\ stepCount < MAX_STEPS
     /\ stepCount' = stepCount + 1
     /\ writeStalled' = (writeStalled \/ (MODEL_MODE = "buggy_no_write_timeout"))
-    /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, unauthReflected, frameLimitBypassed, nonLoopbackBound>>
+    /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, unauthReflected, frameLimitBypassed, nonLoopbackBound, probeReleasedEarly, droppedOnShutdown>>
 
 SingleChunkOversizedReply ==
     /\ stepCount < MAX_STEPS
     /\ stepCount' = stepCount + 1
     /\ frameLimitBypassed' = (frameLimitBypassed \/ (MODEL_MODE = "buggy_frame_limit"))
-    /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, unauthReflected, writeStalled, nonLoopbackBound>>
+    /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, unauthReflected, writeStalled, nonLoopbackBound, probeReleasedEarly, droppedOnShutdown>>
 
 HostnameResolvesNonLoopback ==
     /\ stepCount < MAX_STEPS
     /\ stepCount' = stepCount + 1
     /\ nonLoopbackBound' = (nonLoopbackBound \/ (MODEL_MODE = "buggy_nonloopback_bind"))
-    /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed>>
+    /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, probeReleasedEarly, droppedOnShutdown>>
+
+ShutdownWithInFlightRpc ==
+    /\ stepCount < MAX_STEPS
+    /\ stepCount' = stepCount + 1
+    /\ droppedOnShutdown' = (droppedOnShutdown \/ (MODEL_MODE = "buggy_no_drain"))
+    /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound, probeReleasedEarly>>
 
 Done ==
     /\ stepCount = MAX_STEPS
@@ -129,6 +141,7 @@ Next ==
     \/ StalledSocketWrite
     \/ SingleChunkOversizedReply
     \/ HostnameResolvesNonLoopback
+    \/ ShutdownWithInFlightRpc
     \/ Done
 
 Spec == Init /\ [][Next]_vars
@@ -142,12 +155,16 @@ TypeOK ==
     /\ writeStalled \in BOOLEAN
     /\ frameLimitBypassed \in BOOLEAN
     /\ nonLoopbackBound \in BOOLEAN
+    /\ probeReleasedEarly \in BOOLEAN
+    /\ droppedOnShutdown \in BOOLEAN
 
-BoundedWallClockDeadline == ~deadlineExceeded
-SingleHalfOpenProbe      == probesInFlight <= 1
-NoUnauthIdReflection     == ~unauthReflected
-WriteTimeoutBounded      == ~writeStalled
-FrameSizeWithinLimit     == ~frameLimitBypassed
-LoopbackBindVerified     == ~nonLoopbackBound
+BoundedWallClockDeadline      == ~deadlineExceeded
+SingleHalfOpenProbe           == probesInFlight <= 1
+NoUnauthIdReflection          == ~unauthReflected
+WriteTimeoutBounded           == ~writeStalled
+FrameSizeWithinLimit          == ~frameLimitBypassed
+LoopbackBindVerified          == ~nonLoopbackBound
+ProbeReleasedAfterStateUpdate == ~probeReleasedEarly
+GracefulShutdownDrained       == ~droppedOnShutdown
 
 =============================================================================

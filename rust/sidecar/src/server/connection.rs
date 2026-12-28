@@ -36,6 +36,7 @@ where
     let mut reader = BufReader::with_capacity(CONNECTION_BUFFER_BYTES, stream);
     let mut line = String::with_capacity(4096);
     let mut write_buf = Vec::with_capacity(4096);
+    let mut pending_holds = Vec::new();
     let mut consecutive_auth_failures: u8 = 0;
     let mut consecutive_blank_lines: u8 = 0;
 
@@ -50,11 +51,21 @@ where
 
         let read = match read_result {
             Ok(Ok(bytes)) => bytes,
-            Ok(Err(error)) => return Err(error),
-            Err(_) => break,
+            Ok(Err(error)) => {
+                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
+                pending_holds.clear();
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
+                pending_holds.clear();
+                break;
+            }
         };
 
         if read == 0 {
+            let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
+            pending_holds.clear();
             break;
         }
 
@@ -64,14 +75,9 @@ where
                 "FRAME_TOO_LARGE",
                 format!("request exceeds {MAX_LINE_BYTES} byte limit"),
             );
-            let _ = write_response(
-                reader.get_mut(),
-                &mut write_buf,
-                &response,
-                idle_timeout,
-                true,
-            )
-            .await;
+            let _ = append_response(&mut write_buf, &response);
+            let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
+            pending_holds.clear();
             break;
         }
 
@@ -79,13 +85,19 @@ where
         if trimmed.is_empty() {
             consecutive_blank_lines = consecutive_blank_lines.saturating_add(1);
             if consecutive_blank_lines >= MAX_CONSECUTIVE_BLANK_LINES {
+                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
+                pending_holds.clear();
                 break;
+            }
+            if !write_buf.is_empty() && reader.buffer().is_empty() {
+                flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await?;
+                pending_holds.clear();
             }
             continue;
         }
         consecutive_blank_lines = 0;
 
-        // The hold stays alive until the response is written: a module can count the reply's bytes until then.
+        // The hold stays alive until the response is flushed: a module can count the reply's bytes until then.
         let (response, hold) = match registry.dispatch_frame_held(trimmed).await {
             Ok(dispatched) => dispatched,
             Err(error) => {
@@ -96,14 +108,9 @@ where
                     "MALFORMED_JSON",
                     format!("invalid JSON request: {error}"),
                 );
-                let _ = write_response(
-                    reader.get_mut(),
-                    &mut write_buf,
-                    &response,
-                    idle_timeout,
-                    true,
-                )
-                .await;
+                let _ = append_response(&mut write_buf, &response);
+                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
+                pending_holds.clear();
                 break;
             }
         };
@@ -113,17 +120,19 @@ where
             .as_ref()
             .is_some_and(|err| err.code == "UNAUTHORIZED");
 
-        let flush_now = is_unauthorized || reader.buffer().is_empty();
-        write_response(
-            reader.get_mut(),
-            &mut write_buf,
-            &response,
-            idle_timeout,
-            flush_now,
-        )
-        .await?;
+        append_response(&mut write_buf, &response)?;
         drop(response);
-        drop(hold);
+        if let Some(h) = hold {
+            pending_holds.push(h);
+        }
+
+        let flush_now = is_unauthorized
+            || reader.buffer().is_empty()
+            || write_buf.len() >= CONNECTION_BUFFER_BYTES;
+        if flush_now {
+            flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await?;
+            pending_holds.clear();
+        }
 
         if is_unauthorized {
             consecutive_auth_failures = consecutive_auth_failures.saturating_add(1);
@@ -137,7 +146,7 @@ where
         if line.capacity() > MAX_RETAINED_BUFFER_BYTES {
             line = String::with_capacity(CONNECTION_BUFFER_BYTES);
         }
-        if write_buf.capacity() > MAX_RETAINED_BUFFER_BYTES {
+        if write_buf.is_empty() && write_buf.capacity() > MAX_RETAINED_BUFFER_BYTES {
             write_buf = Vec::with_capacity(CONNECTION_BUFFER_BYTES);
         }
     }
@@ -145,27 +154,31 @@ where
     Ok(())
 }
 
-async fn write_response<W>(
+fn append_response(write_buf: &mut Vec<u8>, response: &RpcResponse) -> io::Result<()> {
+    serde_json::to_writer(&mut *write_buf, response)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    write_buf.push(b'\n');
+    Ok(())
+}
+
+async fn flush_write_buf<W>(
     writer: &mut W,
     write_buf: &mut Vec<u8>,
-    response: &RpcResponse,
     timeout: Duration,
-    flush: bool,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    write_buf.clear();
-    serde_json::to_writer(&mut *write_buf, response)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    write_buf.push(b'\n');
-    tokio::time::timeout(timeout, async {
+    if write_buf.is_empty() {
+        return Ok(());
+    }
+    let result = tokio::time::timeout(timeout, async {
         writer.write_all(write_buf).await?;
-        if flush {
-            writer.flush().await?;
-        }
+        writer.flush().await?;
         Ok::<(), io::Error>(())
     })
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sidecar response write timed out"))?
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sidecar response write timed out"))?;
+    write_buf.clear();
+    result
 }

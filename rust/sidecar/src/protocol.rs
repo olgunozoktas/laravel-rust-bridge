@@ -1,5 +1,6 @@
 //! Shared NDJSON RPC framing, authentication enforcement, and dynamic plugin registry.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -16,6 +17,14 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Maximum accepted byte length for an RPC request `id`, preventing oversized unauthenticated reflection.
 pub const MAX_REQUEST_ID_BYTES: usize = 128;
 
+/// Clamps an observed request ID length to `MAX_REQUEST_ID_BYTES` (formally verified by AnTT).
+///
+/// @antt ensures: result <= 128 && result <= len
+#[must_use]
+pub const fn clamp_request_id_len(len: usize) -> usize {
+    if len > 128 { 128 } else { len }
+}
+
 /// Incoming NDJSON request frame from PHP.
 #[derive(Debug, Deserialize)]
 pub struct RpcRequest {
@@ -28,17 +37,20 @@ pub struct RpcRequest {
     pub payload: Value,
 }
 
-/// The envelope of a frame: every field of [`RpcRequest`], with the payload kept as unparsed JSON text.
+/// The envelope of a frame: every field of [`RpcRequest`], with borrowed strings and unparsed JSON payload.
 ///
-/// The server reads this first, so a frame with a wrong token builds no JSON tree from its payload. `RawValue`
-/// checks the payload's JSON syntax without allocating a value for each element.
+/// The server reads this first, so a frame with a wrong token builds no JSON tree from its payload and
+/// avoids heap allocations for unescaped envelope strings. `RawValue` checks payload JSON syntax in place.
 #[derive(Deserialize)]
 struct RequestEnvelope<'a> {
-    id: String,
-    module: String,
-    action: String,
-    #[serde(default)]
-    auth_token: Option<String>,
+    #[serde(borrow)]
+    id: Cow<'a, str>,
+    #[serde(borrow)]
+    module: Cow<'a, str>,
+    #[serde(borrow)]
+    action: Cow<'a, str>,
+    #[serde(default, borrow)]
+    auth_token: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
     payload: Option<&'a RawValue>,
 }
@@ -118,13 +130,20 @@ impl ModuleRegistry {
     /// Authenticates and dispatches a decoded RPC request to the matching registered module.
     pub async fn dispatch(&self, request: RpcRequest) -> RpcResponse {
         if !self.auth.verify(request.auth_token.as_deref()) {
-            return unauthorized(request.id);
+            return unauthorized(&request.id);
         }
         if request.id.len() > MAX_REQUEST_ID_BYTES {
             return invalid_request_id();
         }
 
-        self.route(request).await.0
+        self.route(
+            request.id,
+            &request.module,
+            &request.action,
+            request.payload,
+        )
+        .await
+        .0
     }
 
     /// Decodes one NDJSON frame, checks its token, and dispatches it.
@@ -148,7 +167,7 @@ impl ModuleRegistry {
         let envelope: RequestEnvelope<'_> = serde_json::from_str(frame)?;
 
         if !self.auth.verify(envelope.auth_token.as_deref()) {
-            return Ok((unauthorized(envelope.id), None));
+            return Ok((unauthorized(envelope.id.as_ref()), None));
         }
         if envelope.id.len() > MAX_REQUEST_ID_BYTES {
             return Ok((invalid_request_id(), None));
@@ -160,21 +179,24 @@ impl ModuleRegistry {
         };
 
         Ok(self
-            .route(RpcRequest {
-                id: envelope.id,
-                module: envelope.module,
-                action: envelope.action,
-                auth_token: envelope.auth_token,
+            .route(
+                envelope.id.into_owned(),
+                envelope.module.as_ref(),
+                envelope.action.as_ref(),
                 payload,
-            })
+            )
             .await)
     }
 
     /// Runs an authenticated request: the built-in health action, or the registered module.
-    async fn route(&self, request: RpcRequest) -> (RpcResponse, Option<ReplyHold>) {
-        let id = request.id;
-
-        if request.module == "system" && request.action == "health" {
+    async fn route(
+        &self,
+        id: String,
+        module_name: &str,
+        action: &str,
+        payload: Value,
+    ) -> (RpcResponse, Option<ReplyHold>) {
+        if module_name == "system" && action == "health" {
             let module_names: Vec<&str> = self.modules.keys().copied().collect();
             let actions: BTreeMap<&str, &[&str]> = self
                 .modules
@@ -197,18 +219,16 @@ impl ModuleRegistry {
             return (health, None);
         }
 
-        let Some(module) = self.modules.get(request.module.as_str()) else {
+        let Some(module) = self.modules.get(module_name) else {
             let unknown = RpcResponse::err(
                 id,
                 "UNKNOWN_MODULE",
-                format!("unsupported module `{}`", request.module),
+                format!("unsupported module `{module_name}`"),
             );
             return (unknown, None);
         };
 
-        let (result, hold) = module
-            .handle_held(request.action.as_str(), request.payload)
-            .await;
+        let (result, hold) = module.handle_held(action, payload).await;
         let response = match result {
             Ok(value) => RpcResponse::ok(id, value),
             Err(error) => RpcResponse::err(id, error.code, error.message),
@@ -217,9 +237,9 @@ impl ModuleRegistry {
     }
 }
 
-fn unauthorized(id: String) -> RpcResponse {
-    let safe_id = if id.len() <= MAX_REQUEST_ID_BYTES {
-        id
+fn unauthorized(id: &str) -> RpcResponse {
+    let safe_id = if id.len() == clamp_request_id_len(id.len()) {
+        id.to_owned()
     } else {
         String::new()
     };
