@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::net::TcpListener;
@@ -19,6 +19,10 @@ mod connection;
 #[cfg(test)]
 use connection::MAX_CONSECUTIVE_BLANK_LINES;
 use connection::handle_connection;
+
+/// Process-wide lock serializing `libc::umask(0o177)` around `UnixListener::bind`.
+#[cfg(unix)]
+static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
 /// Maximum NDJSON line length accepted from a client (4 MiB).
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -68,7 +72,14 @@ pub async fn serve_with_config(
             config.allow_unauthenticated_network,
         )?;
         warn_if_unauthenticated_tcp(registry.is_auth_enabled());
-        serve_tcp(addr, registry, permits, idle_timeout).await
+        serve_tcp_with_policy(
+            addr,
+            registry,
+            permits,
+            idle_timeout,
+            config.allow_unauthenticated_network,
+        )
+        .await
     } else if let Some(path) = config.listen.strip_prefix("unix://") {
         #[cfg(unix)]
         {
@@ -89,7 +100,14 @@ pub async fn serve_with_config(
             config.allow_unauthenticated_network,
         )?;
         warn_if_unauthenticated_tcp(registry.is_auth_enabled());
-        serve_tcp(&config.listen, registry, permits, idle_timeout).await
+        serve_tcp_with_policy(
+            &config.listen,
+            registry,
+            permits,
+            idle_timeout,
+            config.allow_unauthenticated_network,
+        )
+        .await
     }
 }
 
@@ -151,6 +169,29 @@ pub fn validate_tcp_bind_policy(
     Ok(())
 }
 
+/// Verifies the actual resolved bound `SocketAddr` is loopback when authentication is disabled,
+/// preventing `/etc/hosts` or DNS resolution of `localhost` from exposing an unauthenticated listener.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::PermissionDenied`] when the resolved local address is non-loopback without auth.
+pub fn validate_bound_tcp_addr(
+    bound: SocketAddr,
+    auth_enabled: bool,
+    allow_unauthenticated_network: bool,
+) -> io::Result<()> {
+    if auth_enabled || allow_unauthenticated_network || bound.ip().is_loopback() {
+        return Ok(());
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "resolved TCP listener address `{bound}` is non-loopback without `--auth-token-env`"
+        ),
+    ))
+}
+
 /// Binds a TCP listener and serves NDJSON RPC connections until shutdown signal.
 ///
 /// # Errors
@@ -162,8 +203,23 @@ pub async fn serve_tcp(
     permits: Arc<Semaphore>,
     idle_timeout: Duration,
 ) -> io::Result<()> {
+    serve_tcp_with_policy(addr, registry, permits, idle_timeout, false).await
+}
+
+async fn serve_tcp_with_policy(
+    addr: &str,
+    registry: Arc<ModuleRegistry>,
+    permits: Arc<Semaphore>,
+    idle_timeout: Duration,
+    allow_unauthenticated_network: bool,
+) -> io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
+    validate_bound_tcp_addr(
+        bound,
+        registry.is_auth_enabled(),
+        allow_unauthenticated_network,
+    )?;
 
     println!("READY tcp://{bound}");
     io::stdout().flush()?;
@@ -207,13 +263,17 @@ pub async fn serve_tcp(
 fn bind_private_unix_socket(path: &PathBuf) -> io::Result<UnixListener> {
     use std::os::unix::fs::PermissionsExt;
 
-    // Set umask(0o177) around bind() so the Unix socket is created atomically with 0600 permissions,
-    // closing the chmod race window between bind() and set_permissions().
+    // Hold UMASK_LOCK while setting umask(0o177) around bind() so the Unix socket is created
+    // atomically with 0600 permissions without racing other threads in the Tokio runtime.
+    let _guard = UMASK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let previous_umask = unsafe { libc::umask(0o177) };
     let bind_result = UnixListener::bind(path);
     unsafe {
         libc::umask(previous_umask);
     }
+    drop(_guard);
 
     let listener = bind_result?;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));

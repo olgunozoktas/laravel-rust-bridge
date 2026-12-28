@@ -6,11 +6,13 @@
  *   - src/Sidecar/PipelinedExchange.php      (total monotonic hrtime(true) wall-clock deadline)
  *   - src/Support/CircuitBreakerTransport.php (single half-open probe gate + disconnect on failure)
  *
- * Proves four safety invariants:
+ * Proves six safety invariants:
  *   1. BoundedWallClockDeadline : Slow-drip peers never keep PipelinedExchange past total deadline.
  *   2. SingleHalfOpenProbe      : At most one recovery probe runs in half-open state (no stampede).
  *   3. NoUnauthIdReflection     : UNAUTHORIZED replies never reflect untrusted/oversized request IDs.
  *   4. WriteTimeoutBounded      : Stalled TCP readers cannot pin a sidecar connection permit forever.
+ *   5. FrameSizeWithinLimit     : Single-chunk newline-terminated frames never bypass maxResponseBytes.
+ *   6. LoopbackBindVerified     : Resolved TCP sockets without auth/allow-net must be loopback.
  *)
 
 EXTENDS Naturals
@@ -18,7 +20,8 @@ EXTENDS Naturals
 CONSTANTS
     MAX_STEPS,
     MODEL_MODE  \* "fixed" | "buggy_no_deadline" | "buggy_halfopen_stampede" |
-                \* "buggy_unauth_reflect" | "buggy_no_write_timeout"
+                \* "buggy_unauth_reflect" | "buggy_no_write_timeout" |
+                \* "buggy_frame_limit" | "buggy_nonloopback_bind"
 
 VARIABLES
     stepCount,
@@ -26,9 +29,11 @@ VARIABLES
     probesInFlight,    \* 0..2
     deadlineExceeded,  \* BOOLEAN
     unauthReflected,   \* BOOLEAN
-    writeStalled       \* BOOLEAN
+    writeStalled,      \* BOOLEAN
+    frameLimitBypassed,\* BOOLEAN
+    nonLoopbackBound   \* BOOLEAN
 
-vars == <<stepCount, circuitState, probesInFlight, deadlineExceeded, unauthReflected, writeStalled>>
+vars == <<stepCount, circuitState, probesInFlight, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
 
 Init ==
     /\ stepCount = 0
@@ -37,13 +42,15 @@ Init ==
     /\ deadlineExceeded = FALSE
     /\ unauthReflected = FALSE
     /\ writeStalled = FALSE
+    /\ frameLimitBypassed = FALSE
+    /\ nonLoopbackBound = FALSE
 
 TripCircuit ==
     /\ stepCount < MAX_STEPS
     /\ circuitState = "closed"
     /\ stepCount' = stepCount + 1
     /\ circuitState' = "open"
-    /\ UNCHANGED <<probesInFlight, deadlineExceeded, unauthReflected, writeStalled>>
+    /\ UNCHANGED <<probesInFlight, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
 
 CooldownExpire ==
     /\ stepCount < MAX_STEPS
@@ -51,7 +58,7 @@ CooldownExpire ==
     /\ stepCount' = stepCount + 1
     /\ circuitState' = "half_open"
     /\ probesInFlight' = 0
-    /\ UNCHANGED <<deadlineExceeded, unauthReflected, writeStalled>>
+    /\ UNCHANGED <<deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
 
 AcquireHalfOpenProbe ==
     /\ stepCount < MAX_STEPS
@@ -59,14 +66,14 @@ AcquireHalfOpenProbe ==
     /\ IF probesInFlight = 0 THEN
            /\ probesInFlight' = 1
            /\ stepCount' = stepCount + 1
-           /\ UNCHANGED <<circuitState, deadlineExceeded, unauthReflected, writeStalled>>
+           /\ UNCHANGED <<circuitState, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
        ELSE IF MODEL_MODE = "buggy_halfopen_stampede" /\ probesInFlight = 1 THEN
            /\ probesInFlight' = 2
            /\ stepCount' = stepCount + 1
-           /\ UNCHANGED <<circuitState, deadlineExceeded, unauthReflected, writeStalled>>
+           /\ UNCHANGED <<circuitState, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
        ELSE
            /\ stepCount' = stepCount + 1
-           /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, unauthReflected, writeStalled>>
+           /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
 
 CompleteHalfOpenProbe ==
     /\ stepCount < MAX_STEPS
@@ -76,25 +83,37 @@ CompleteHalfOpenProbe ==
         /\ stepCount' = stepCount + 1
         /\ probesInFlight' = 0
         /\ circuitState' = IF succeeded THEN "closed" ELSE "open"
-        /\ UNCHANGED <<deadlineExceeded, unauthReflected, writeStalled>>
+        /\ UNCHANGED <<deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
 
 SlowDripPeer ==
     /\ stepCount < MAX_STEPS
     /\ stepCount' = stepCount + 1
     /\ deadlineExceeded' = (deadlineExceeded \/ (MODEL_MODE = "buggy_no_deadline"))
-    /\ UNCHANGED <<circuitState, probesInFlight, unauthReflected, writeStalled>>
+    /\ UNCHANGED <<circuitState, probesInFlight, unauthReflected, writeStalled, frameLimitBypassed, nonLoopbackBound>>
 
 UnauthOversizedIdFrame ==
     /\ stepCount < MAX_STEPS
     /\ stepCount' = stepCount + 1
     /\ unauthReflected' = (unauthReflected \/ (MODEL_MODE = "buggy_unauth_reflect"))
-    /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, writeStalled>>
+    /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, writeStalled, frameLimitBypassed, nonLoopbackBound>>
 
 StalledSocketWrite ==
     /\ stepCount < MAX_STEPS
     /\ stepCount' = stepCount + 1
     /\ writeStalled' = (writeStalled \/ (MODEL_MODE = "buggy_no_write_timeout"))
-    /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, unauthReflected>>
+    /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, unauthReflected, frameLimitBypassed, nonLoopbackBound>>
+
+SingleChunkOversizedReply ==
+    /\ stepCount < MAX_STEPS
+    /\ stepCount' = stepCount + 1
+    /\ frameLimitBypassed' = (frameLimitBypassed \/ (MODEL_MODE = "buggy_frame_limit"))
+    /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, unauthReflected, writeStalled, nonLoopbackBound>>
+
+HostnameResolvesNonLoopback ==
+    /\ stepCount < MAX_STEPS
+    /\ stepCount' = stepCount + 1
+    /\ nonLoopbackBound' = (nonLoopbackBound \/ (MODEL_MODE = "buggy_nonloopback_bind"))
+    /\ UNCHANGED <<circuitState, probesInFlight, deadlineExceeded, unauthReflected, writeStalled, frameLimitBypassed>>
 
 Done ==
     /\ stepCount = MAX_STEPS
@@ -108,6 +127,8 @@ Next ==
     \/ SlowDripPeer
     \/ UnauthOversizedIdFrame
     \/ StalledSocketWrite
+    \/ SingleChunkOversizedReply
+    \/ HostnameResolvesNonLoopback
     \/ Done
 
 Spec == Init /\ [][Next]_vars
@@ -119,10 +140,14 @@ TypeOK ==
     /\ deadlineExceeded \in BOOLEAN
     /\ unauthReflected \in BOOLEAN
     /\ writeStalled \in BOOLEAN
+    /\ frameLimitBypassed \in BOOLEAN
+    /\ nonLoopbackBound \in BOOLEAN
 
 BoundedWallClockDeadline == ~deadlineExceeded
 SingleHalfOpenProbe      == probesInFlight <= 1
 NoUnauthIdReflection     == ~unauthReflected
 WriteTimeoutBounded      == ~writeStalled
+FrameSizeWithinLimit     == ~frameLimitBypassed
+LoopbackBindVerified     == ~nonLoopbackBound
 
 =============================================================================

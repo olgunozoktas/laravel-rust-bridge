@@ -201,7 +201,7 @@ final class SidecarTransport implements SidecarPipelineInterface
         }
 
         try {
-            return json_encode($envelope, JSON_THROW_ON_ERROR)."\n";
+            return json_encode($envelope, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)."\n";
         } catch (JsonException $exception) {
             // A payload that PHP cannot encode is the caller's fault, not a sidecar failure.
             throw SidecarTransportException::invalidRequest(
@@ -343,15 +343,15 @@ final class SidecarTransport implements SidecarPipelineInterface
             }
 
             $line .= $chunk;
-            if (str_ends_with($chunk, "\n")) {
-                return $line;
-            }
-
             if (strlen($line) > max(1, $this->maxResponseBytes)) {
                 throw $this->protocolFailure(sprintf(
                     'Response line exceeds the %d byte limit (rust_bridge.sidecar.max_response_bytes).',
                     $this->maxResponseBytes,
                 ));
+            }
+
+            if (str_ends_with($chunk, "\n")) {
+                return $line;
             }
         }
     }

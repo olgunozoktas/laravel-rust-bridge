@@ -184,3 +184,20 @@ async fn hardening_a_wrong_token_is_refused_on_the_envelope_before_the_payload_i
         lines[1]
     );
 }
+
+#[test]
+fn validate_bound_tcp_addr_rejects_non_loopback_without_auth() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    let v4_loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7878);
+    let v6_loopback = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 7878);
+    let public_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 7878);
+    let unspecified = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7878);
+
+    assert!(validate_bound_tcp_addr(v4_loopback, false, false).is_ok());
+    assert!(validate_bound_tcp_addr(v6_loopback, false, false).is_ok());
+    assert!(validate_bound_tcp_addr(public_ip, false, false).is_err());
+    assert!(validate_bound_tcp_addr(unspecified, false, false).is_err());
+    assert!(validate_bound_tcp_addr(public_ip, true, false).is_ok());
+    assert!(validate_bound_tcp_addr(public_ip, false, true).is_ok());
+}
