@@ -64,7 +64,14 @@ where
                 "FRAME_TOO_LARGE",
                 format!("request exceeds {MAX_LINE_BYTES} byte limit"),
             );
-            write_response(reader.get_mut(), &mut write_buf, &response).await?;
+            let _ = write_response(
+                reader.get_mut(),
+                &mut write_buf,
+                &response,
+                idle_timeout,
+                true,
+            )
+            .await;
             break;
         }
 
@@ -89,7 +96,14 @@ where
                     "MALFORMED_JSON",
                     format!("invalid JSON request: {error}"),
                 );
-                write_response(reader.get_mut(), &mut write_buf, &response).await?;
+                let _ = write_response(
+                    reader.get_mut(),
+                    &mut write_buf,
+                    &response,
+                    idle_timeout,
+                    true,
+                )
+                .await;
                 break;
             }
         };
@@ -99,7 +113,15 @@ where
             .as_ref()
             .is_some_and(|err| err.code == "UNAUTHORIZED");
 
-        write_response(reader.get_mut(), &mut write_buf, &response).await?;
+        let flush_now = is_unauthorized || reader.buffer().is_empty();
+        write_response(
+            reader.get_mut(),
+            &mut write_buf,
+            &response,
+            idle_timeout,
+            flush_now,
+        )
+        .await?;
         drop(response);
         drop(hold);
 
@@ -127,6 +149,8 @@ async fn write_response<W>(
     writer: &mut W,
     write_buf: &mut Vec<u8>,
     response: &RpcResponse,
+    timeout: Duration,
+    flush: bool,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -135,6 +159,13 @@ where
     serde_json::to_writer(&mut *write_buf, response)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     write_buf.push(b'\n');
-    writer.write_all(write_buf).await?;
-    writer.flush().await
+    tokio::time::timeout(timeout, async {
+        writer.write_all(write_buf).await?;
+        if flush {
+            writer.flush().await?;
+        }
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sidecar response write timed out"))?
 }

@@ -38,8 +38,8 @@ final class PipelinedExchange
     {
         $frameCount = count($frames);
         $limit = max(1, $maxLineBytes);
-        $seconds = max(0, (int) floor($timeoutSeconds));
-        $microseconds = max(0, (int) round(($timeoutSeconds - $seconds) * 1_000_000));
+        $totalBudgetNs = max(1_000_000, (int) round(max(0.001, $timeoutSeconds) * 1_000_000_000));
+        $deadlineNs = hrtime(true) + $totalBudgetNs;
 
         $lines = [];
         $buffer = '';
@@ -53,6 +53,17 @@ final class PipelinedExchange
 
         try {
             while (count($lines) < $frameCount) {
+                $remainingNs = $deadlineNs - hrtime(true);
+                if ($remainingNs <= 0) {
+                    $stop = 'timeout';
+                    break;
+                }
+                $seconds = intdiv($remainingNs, 1_000_000_000);
+                $microseconds = intdiv($remainingNs % 1_000_000_000, 1_000);
+                if ($seconds === 0 && $microseconds === 0) {
+                    $microseconds = 1;
+                }
+
                 $read = [$stream];
                 $write = $canWrite && $frameIndex < $frameCount ? [$stream] : [];
                 $except = null;

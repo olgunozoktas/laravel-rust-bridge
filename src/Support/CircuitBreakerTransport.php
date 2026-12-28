@@ -24,6 +24,8 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
 
     private ?float $openedUntil = null;
 
+    private bool $halfOpenProbeInFlight = false;
+
     /**
      * @param  (Closure(): float)|null  $clock  Monotonic or epoch seconds provider for deterministic testing.
      */
@@ -37,12 +39,7 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
     public function call(string $module, string $action, array $payload = [], bool $idempotent = false): array
     {
         $now = $this->now();
-
-        if ($this->openedUntil !== null && $now < $this->openedUntil) {
-            $retryAfter = max(0.0, $this->openedUntil - $now);
-
-            throw SidecarTransportException::circuitOpen($module, $action, $retryAfter);
-        }
+        $isProbe = $this->guardCircuitOrAcquireProbe($module, $action, $now);
 
         try {
             $result = $this->inner->call($module, $action, $payload, $idempotent);
@@ -52,10 +49,17 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
         } catch (SidecarTransportException $exception) {
             // Only trip the circuit on transport/availability failures, never on INVALID_INPUT or UNAUTHORIZED RPC replies.
             if ($exception->isTransportFailure()) {
-                $this->recordFailure($now);
+                $this->inner->disconnect();
+                $this->recordFailure($now, $isProbe);
+            } elseif ($isProbe) {
+                $this->reset();
             }
 
             throw $exception;
+        } finally {
+            if ($isProbe) {
+                $this->halfOpenProbeInFlight = false;
+            }
         }
     }
 
@@ -77,14 +81,7 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
         }
 
         $now = $this->now();
-
-        if ($this->openedUntil !== null && $now < $this->openedUntil) {
-            throw SidecarTransportException::circuitOpen(
-                $calls[0]->module,
-                $calls[0]->action,
-                max(0.0, $this->openedUntil - $now),
-            );
-        }
+        $isProbe = $this->guardCircuitOrAcquireProbe($calls[0]->module, $calls[0]->action, $now);
 
         try {
             $replies = $this->inner instanceof SidecarPipelineInterface
@@ -92,15 +89,23 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
                 : $this->callOneByOne($calls, $idempotent);
         } catch (SidecarTransportException $exception) {
             if ($exception->isTransportFailure()) {
-                $this->recordFailure($now);
+                $this->inner->disconnect();
+                $this->recordFailure($now, $isProbe);
+            } elseif ($isProbe) {
+                $this->reset();
             }
 
             throw $exception;
+        } finally {
+            if ($isProbe) {
+                $this->halfOpenProbeInFlight = false;
+            }
         }
 
         foreach ($replies as $reply) {
             if ($reply->error()?->isTransportFailure() === true) {
-                $this->recordFailure($now);
+                $this->inner->disconnect();
+                $this->recordFailure($now, $isProbe);
 
                 return $replies;
             }
@@ -125,13 +130,33 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
     {
         $this->consecutiveFailures = 0;
         $this->openedUntil = null;
+        $this->halfOpenProbeInFlight = false;
     }
 
-    private function recordFailure(float $now): void
+    private function guardCircuitOrAcquireProbe(string $module, string $action, float $now): bool
+    {
+        if ($this->openedUntil === null) {
+            return false;
+        }
+
+        if ($now < $this->openedUntil) {
+            throw SidecarTransportException::circuitOpen($module, $action, max(0.0, $this->openedUntil - $now));
+        }
+
+        if ($this->halfOpenProbeInFlight) {
+            throw SidecarTransportException::circuitOpen($module, $action, 0.1);
+        }
+
+        $this->halfOpenProbeInFlight = true;
+
+        return true;
+    }
+
+    private function recordFailure(float $now, bool $isProbe = false): void
     {
         $this->consecutiveFailures++;
 
-        if ($this->consecutiveFailures >= max(1, $this->failureThreshold)) {
+        if ($isProbe || $this->consecutiveFailures >= max(1, $this->failureThreshold)) {
             $this->openedUntil = $now + max(0.1, $this->cooldownSeconds);
         }
     }

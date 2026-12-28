@@ -15,6 +15,7 @@ final readonly class SidecarEndpointConfig
 {
     public function __construct(
         public string $endpoint,
+        #[\SensitiveParameter]
         public ?string $authToken = null,
         public float $connectTimeoutSeconds = 2.0,
         public float $readTimeoutSeconds = 30.0,

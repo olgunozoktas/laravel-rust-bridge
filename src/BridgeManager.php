@@ -34,6 +34,9 @@ final class BridgeManager
     /** @var array<string, RustModuleDefinition> */
     private array $modules = [];
 
+    /** @var array<string, object> */
+    private array $resolvedModules = [];
+
     private readonly NativeExtensionRegistry $nativeExtensions;
 
     private readonly SidecarManager $sidecars;
@@ -60,6 +63,7 @@ final class BridgeManager
     {
         $name = $definition->name();
         $this->modules[$name] = $definition;
+        unset($this->resolvedModules[$name]);
 
         $contract = $definition->contract();
         if ($contract !== null) {
@@ -93,6 +97,7 @@ final class BridgeManager
     public function registerSidecar(string $name, SidecarEndpointConfig $config): self
     {
         $this->sidecars->register($name, $config);
+        $this->resolvedModules = [];
 
         return $this;
     }
@@ -103,12 +108,13 @@ final class BridgeManager
     public function overrideDetector(string $extensionName, NativeExtensionDetector $detector): self
     {
         $this->nativeExtensions->overrideDetector($extensionName, $detector);
+        $this->resolvedModules = [];
 
         return $this;
     }
 
     /**
-     * Resolves any registered Rust module by name.
+     * Resolves any registered Rust module by name (memoized per BridgeManager lifecycle).
      */
     public function module(string $name): object
     {
@@ -116,7 +122,7 @@ final class BridgeManager
             throw new InvalidArgumentException(sprintf('Rust bridge module "%s" is not registered.', $name));
         }
 
-        return $this->modules[$name]->resolve($this->app, $this->runtimeContext());
+        return $this->resolvedModules[$name] ??= $this->modules[$name]->resolve($this->app, $this->runtimeContext());
     }
 
     public function hasModule(string $name): bool

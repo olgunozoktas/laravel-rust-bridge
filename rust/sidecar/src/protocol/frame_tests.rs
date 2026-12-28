@@ -120,6 +120,33 @@ async fn health_and_unknown_modules_work_through_frames() {
 }
 
 #[tokio::test]
+async fn oversized_request_id_is_never_reflected_or_accepted() {
+    let registry = secured();
+    let huge_id = "x".repeat(crate::protocol::MAX_REQUEST_ID_BYTES + 64);
+
+    let unauth = frame(
+        &registry,
+        &format!(r#"{{"id":"{huge_id}","module":"echo","action":"echo","auth_token":"wrong"}}"#),
+    )
+    .await;
+    assert_eq!(unauth["ok"], false);
+    assert_eq!(unauth["error"]["code"], "UNAUTHORIZED");
+    assert_eq!(
+        unauth["id"], "",
+        "oversized unauth id must not be reflected"
+    );
+
+    let authed = frame(
+        &registry,
+        &format!(r#"{{"id":"{huge_id}","module":"echo","action":"echo","auth_token":"s3cret"}}"#),
+    )
+    .await;
+    assert_eq!(authed["ok"], false);
+    assert_eq!(authed["error"]["code"], "INVALID_REQUEST_ID");
+    assert_eq!(authed["id"], "");
+}
+
+#[tokio::test]
 async fn a_frame_that_is_not_an_envelope_is_an_error() {
     let registry = registry(AuthGuard::disabled());
 

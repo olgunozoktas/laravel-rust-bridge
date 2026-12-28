@@ -13,6 +13,9 @@ use crate::module::{ReplyHold, SidecarModule};
 /// Protocol contract version verified by PHP's `SidecarTransport`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Maximum accepted byte length for an RPC request `id`, preventing oversized unauthenticated reflection.
+pub const MAX_REQUEST_ID_BYTES: usize = 128;
+
 /// Incoming NDJSON request frame from PHP.
 #[derive(Debug, Deserialize)]
 pub struct RpcRequest {
@@ -117,6 +120,9 @@ impl ModuleRegistry {
         if !self.auth.verify(request.auth_token.as_deref()) {
             return unauthorized(request.id);
         }
+        if request.id.len() > MAX_REQUEST_ID_BYTES {
+            return invalid_request_id();
+        }
 
         self.route(request).await.0
     }
@@ -143,6 +149,9 @@ impl ModuleRegistry {
 
         if !self.auth.verify(envelope.auth_token.as_deref()) {
             return Ok((unauthorized(envelope.id), None));
+        }
+        if envelope.id.len() > MAX_REQUEST_ID_BYTES {
+            return Ok((invalid_request_id(), None));
         }
 
         let payload = match envelope.payload {
@@ -209,7 +218,24 @@ impl ModuleRegistry {
 }
 
 fn unauthorized(id: String) -> RpcResponse {
-    RpcResponse::err(id, "UNAUTHORIZED", "missing or invalid sidecar auth token")
+    let safe_id = if id.len() <= MAX_REQUEST_ID_BYTES {
+        id
+    } else {
+        String::new()
+    };
+    RpcResponse::err(
+        safe_id,
+        "UNAUTHORIZED",
+        "missing or invalid sidecar auth token",
+    )
+}
+
+fn invalid_request_id() -> RpcResponse {
+    RpcResponse::err(
+        String::new(),
+        "INVALID_REQUEST_ID",
+        format!("request id exceeds {MAX_REQUEST_ID_BYTES} byte limit"),
+    )
 }
 
 #[cfg(test)]
