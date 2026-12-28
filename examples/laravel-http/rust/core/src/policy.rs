@@ -155,7 +155,7 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
 }
 
 fn is_blocked_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
+    let [a, b, c, _] = ip.octets();
     ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
@@ -166,8 +166,12 @@ fn is_blocked_v4(ip: Ipv4Addr) -> bool {
         || a == 0
         // Shared Address Space / CGNAT (100.64.0.0/10)
         || (a == 100 && (64..=127).contains(&b))
+        // IETF Protocol Assignments (192.0.0.0/24)
+        || (a == 192 && b == 0 && c == 0)
         // Benchmarking (198.18.0.0/15)
         || (a == 198 && (b == 18 || b == 19))
+        // Reserved for future use / Class E (240.0.0.0/4)
+        || a >= 240
 }
 
 fn is_blocked_v6(ip: Ipv6Addr) -> bool {
@@ -189,6 +193,9 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         || (segments[0] & 0xffc0) == 0xfe80
         // Deprecated site-local (fec0::/10)
         || (segments[0] & 0xffc0) == 0xfec0
+        // Local-use NAT64 translation prefix (64:ff9b:1::/48, RFC 8215):
+        // embedding position is operator-defined, so block unconditionally.
+        || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001)
         // Teredo (2001::/32): the tunnel can reach an IPv4 address that this policy never checks
         || (segments[0] == 0x2001 && segments[1] == 0x0000)
         // Documentation (2001:db8::/32)
@@ -196,7 +203,8 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
 }
 
 /// Returns the IPv4 address that an IPv6 translation or tunnel prefix carries, so that the IPv4 rules also apply to
-/// it: NAT64 `64:ff9b::/96` (RFC 6052) and `64:ff9b:1::/48` (RFC 8215), IPv4-compatible `::/96` and 6to4 `2002::/16`.
+/// it: NAT64 `64:ff9b::/96` (RFC 6052), SIIT IPv4-translated `::ffff:0:0:0/96` (RFC 2765), IPv4-compatible `::/96`,
+/// and 6to4 `2002::/16`.
 fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let s = ip.segments();
     let low =
@@ -204,8 +212,8 @@ fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
         return Some(low(s[6], s[7]));
     }
-    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
-        // RFC 8215 leaves the embedding to the operator: check the common /96 position.
+    if s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0 {
+        // RFC 2765 SIIT IPv4-translated (::ffff:0:a.b.c.d)
         return Some(low(s[6], s[7]));
     }
     if s[0..6] == [0, 0, 0, 0, 0, 0] && !(s[6] == 0 && s[7] <= 1) {
@@ -228,15 +236,22 @@ mod tests {
     #[test]
     fn hardening_blocks_ipv6_prefixes_that_carry_or_hide_a_private_ipv4() {
         let blocked = [
-            "64:ff9b::a00:1",     // NAT64 of 10.0.0.1
-            "64:ff9b::a9fe:a9fe", // NAT64 of 169.254.169.254 (metadata)
-            "64:ff9b:1::a00:1",   // local-use NAT64 (RFC 8215)
-            "::7f00:1",           // IPv4-compatible 127.0.0.1
-            "2002:a00:1::",       // 6to4 of 10.0.0.1
-            "2002:a9fe:a9fe::1",  // 6to4 of 169.254.169.254
-            "fec0::1",            // site-local
-            "2001::1",            // Teredo
-            "2001:db8::1",        // documentation
+            "64:ff9b::a00:1",           // NAT64 of 10.0.0.1
+            "64:ff9b::a9fe:a9fe",       // NAT64 of 169.254.169.254 (metadata)
+            "64:ff9b:1::a00:1",         // local-use NAT64 (RFC 8215)
+            "64:ff9b:1::808:808",       // local-use NAT64 (RFC 8215) blocked unconditionally
+            "64:ff9b:1:a9fe:a9fe::1",   // local-use NAT64 with non-/96 embedding
+            "::ffff:0:127.0.0.1",       // RFC 2765 SIIT of 127.0.0.1
+            "::ffff:0:169.254.169.254", // RFC 2765 SIIT of metadata IP
+            "::7f00:1",                 // IPv4-compatible 127.0.0.1
+            "2002:a00:1::",             // 6to4 of 10.0.0.1
+            "2002:a9fe:a9fe::1",        // 6to4 of 169.254.169.254
+            "fec0::1",                  // site-local
+            "2001::1",                  // Teredo
+            "2001:db8::1",              // documentation
+            "192.0.0.1",                // IETF Protocol Assignments (192.0.0.0/24)
+            "240.0.0.1",                // Class E reserved (240.0.0.0/4)
+            "254.255.255.254",          // Class E reserved upper bound
         ];
         for raw in blocked {
             let ip: IpAddr = raw.parse().expect("valid IP literal");
@@ -245,6 +260,7 @@ mod tests {
 
         let allowed = [
             "64:ff9b::808:808",     // NAT64 of public 8.8.8.8
+            "::ffff:0:8.8.8.8",     // RFC 2765 SIIT of public 8.8.8.8
             "2002:808:808::1",      // 6to4 of public 8.8.8.8
             "2001:4860:4860::8888", // public, inside 2001::/16 but outside Teredo
             "2606:4700:4700::1111",
