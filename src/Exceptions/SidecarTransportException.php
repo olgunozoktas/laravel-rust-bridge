@@ -11,6 +11,24 @@ final class SidecarTransportException extends RustBridgeException
         return (bool) ($this->context()['transport_failure'] ?? false);
     }
 
+    /**
+     * Returns true when the request failed local pre-send validation (e.g. non-UTF-8 JSON or > 4 MiB frame)
+     * before the sidecar socket was contacted.
+     */
+    public function isLocalRequestError(): bool
+    {
+        return (bool) ($this->context()['local_request_error'] ?? false);
+    }
+
+    /**
+     * Returns true when this exception came from a live remote RPC reply (not a transport failure and not a
+     * local pre-send validation error), proving the sidecar is reachable and responding.
+     */
+    public function provesSidecarReachable(): bool
+    {
+        return ! $this->isTransportFailure() && ! $this->isLocalRequestError();
+    }
+
     public static function connectionFailed(string $endpoint, string $reason): self
     {
         return new self(
@@ -80,8 +98,9 @@ final class SidecarTransportException extends RustBridgeException
     }
 
     /**
-     * A request that the transport refused before sending it (for example a payload that cannot be JSON-encoded).
-     * It is not a transport failure, so it never opens the circuit breaker.
+     * A request that the transport refused before sending it (for example a payload that cannot be JSON-encoded
+     * or an encoded frame exceeding 4 MiB). It is neither a transport failure nor proof of sidecar reachability,
+     * so it never opens and never closes the circuit breaker.
      */
     public static function invalidRequest(string $endpoint, string $reason): self
     {
@@ -91,6 +110,7 @@ final class SidecarTransportException extends RustBridgeException
                 'endpoint' => $endpoint,
                 'reason' => $reason,
                 'transport_failure' => false,
+                'local_request_error' => true,
             ],
         );
     }

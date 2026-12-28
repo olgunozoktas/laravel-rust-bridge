@@ -131,3 +131,14 @@ fn max_total_response_bytes_zero_bad_or_missing_is_refused() {
         Err("--max-total-response-bytes requires a byte count".to_owned())
     );
 }
+
+#[test]
+fn allowed_hosts_with_zero_valid_patterns_fails_closed() {
+    for raw in ["", " , , ", "*., .", "*"] {
+        assert_eq!(
+            parse_args(strings(&["--allowed-hosts", raw]), &no_env),
+            Err("--allowed-hosts must contain at least one valid host pattern".to_owned()),
+            "expected fail-closed rejection for --allowed-hosts={raw:?}"
+        );
+    }
+}

@@ -152,6 +152,68 @@ pub(crate) fn redact_url_credentials(raw_url: &str) -> String {
     parsed.to_string()
 }
 
+/// Scrubs any embedded `scheme://user:pass@` credentials from client error messages.
+///
+/// First replaces exact occurrences of `raw_url` with `safe_url`, then strips any remaining
+/// `scheme://userinfo@host` patterns that `reqwest` or `url` may format into error strings.
+#[must_use]
+pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &str) -> String {
+    let mut cleaned = if !raw_url.is_empty() && raw_url != safe_url {
+        message.replace(raw_url, safe_url)
+    } else {
+        message.to_owned()
+    };
+
+    let mut out = String::with_capacity(cleaned.len());
+    let mut cursor = 0;
+    while let Some(rel_sep) = cleaned[cursor..].find("://") {
+        let sep_idx = cursor + rel_sep;
+        let auth_start = sep_idx + 3;
+        out.push_str(&cleaned[cursor..auth_start]);
+
+        let rest = &cleaned[auth_start..];
+        let auth_end_rel = rest
+            .find(|c: char| {
+                matches!(
+                    c,
+                    '/' | '?' | '#' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ')' | ']' | '>'
+                )
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end_rel];
+
+        if let Some(at_idx) = authority.rfind('@') {
+            out.push_str(&authority[at_idx + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+
+        cursor = auth_start + auth_end_rel;
+    }
+
+    if cursor == 0 {
+        return cleaned;
+    }
+
+    out.push_str(&cleaned[cursor..]);
+    cleaned = out;
+    cleaned
+}
+
+/// Returns `true` when `pattern` is a non-degenerate host allowlist entry (`example.com` or `*.example.com`).
+#[must_use]
+pub fn is_valid_host_pattern(pattern: &str) -> bool {
+    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = p.strip_prefix("*.") {
+        !suffix.is_empty() && !suffix.contains('*')
+    } else {
+        !p.contains('*')
+    }
+}
+
 fn host_matches_allowlist(host: &str, patterns: &[String]) -> bool {
     // Strip trailing FQDN root dot(s) on both host and pattern so `api.example.com.` cannot bypass or desync rules.
     let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
@@ -438,5 +500,35 @@ mod tests {
             clamp_timeout_ms(u64::MAX, MAX_ITEM_TIMEOUT_MS),
             MAX_ITEM_TIMEOUT_MS
         );
+    }
+
+    #[test]
+    fn v050_scrubs_url_credentials_from_error_messages_and_validates_host_patterns() {
+        let raw = "https://alice:top-secret-pw@api.example.com/v1?x=1";
+        let safe = redact_url_credentials(raw);
+        let err = format!("error sending request for url ({raw}): connection refused");
+        let scrubbed = scrub_error_credentials(&err, raw, &safe);
+        assert!(!scrubbed.contains("top-secret-pw"), "{scrubbed}");
+        assert!(!scrubbed.contains("alice:"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("https://api.example.com/v1?x=1"),
+            "{scrubbed}"
+        );
+
+        let indirect = "failed connecting to http://bob:pw123@other.host:8080/path (timeout)";
+        let scrubbed2 = scrub_error_credentials(indirect, "", "");
+        assert!(!scrubbed2.contains("pw123"), "{scrubbed2}");
+        assert!(
+            scrubbed2.contains("http://other.host:8080/path"),
+            "{scrubbed2}"
+        );
+
+        assert!(is_valid_host_pattern("api.example.com"));
+        assert!(is_valid_host_pattern("*.trusted.test"));
+        assert!(!is_valid_host_pattern(""));
+        assert!(!is_valid_host_pattern("   "));
+        assert!(!is_valid_host_pattern("."));
+        assert!(!is_valid_host_pattern("*."));
+        assert!(!is_valid_host_pattern("*"));
     }
 }

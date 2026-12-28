@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,9 @@ pub const fn clamp_request_id_len(len: usize) -> usize {
 }
 
 /// Incoming NDJSON request frame from PHP.
-#[derive(Debug, Deserialize)]
+///
+/// Implements a manual [`fmt::Debug`] so `auth_token` is always redacted as `[REDACTED]`.
+#[derive(Deserialize)]
 pub struct RpcRequest {
     pub id: String,
     pub module: String,
@@ -35,6 +38,21 @@ pub struct RpcRequest {
     pub auth_token: Option<String>,
     #[serde(default)]
     pub payload: Value,
+}
+
+impl fmt::Debug for RpcRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpcRequest")
+            .field("id", &self.id)
+            .field("module", &self.module)
+            .field("action", &self.action)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("payload", &self.payload)
+            .finish()
+    }
 }
 
 /// The envelope of a frame: every field of [`RpcRequest`], with borrowed strings and unparsed JSON payload.

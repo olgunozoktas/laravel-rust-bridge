@@ -130,4 +130,38 @@ final readonly class ImageInputValidator
 
         return [$width, $height];
     }
+
+    /**
+     * Validates a target variant's proportional height and total pixel area before allocating any canvas.
+     *
+     * Matches Rust `validate_target_variant()` parity: refuses variants taller than `MAX_DIMENSION`
+     * and blocks upscaling memory bombs (e.g. 100x100 -> 16383x16383) exceeding `maxSourcePixels`.
+     *
+     * @throws InvalidImageInputException
+     */
+    public function validateTargetDimensions(int $sourceWidth, int $sourceHeight, int $targetWidth, int $targetHeight): void
+    {
+        if ($sourceWidth <= 0 || $sourceHeight <= 0) {
+            throw new InvalidImageInputException('Decoded image has invalid dimensions.');
+        }
+
+        if (($sourceHeight * $targetWidth) > (ImageVariantGenerator::MAX_DIMENSION * $sourceWidth)) {
+            throw new InvalidImageInputException(sprintf(
+                'Variant %dpx wide would exceed maximum height %dpx.',
+                $targetWidth,
+                ImageVariantGenerator::MAX_DIMENSION,
+            ));
+        }
+
+        $targetPixels = $targetWidth * $targetHeight;
+        if ($targetPixels > $this->maxSourcePixels) {
+            throw new InvalidImageInputException(sprintf(
+                'Variant %dx%d has %d pixels, exceeding maximum pixel limit (%d).',
+                $targetWidth,
+                $targetHeight,
+                $targetPixels,
+                $this->maxSourcePixels,
+            ));
+        }
+    }
 }

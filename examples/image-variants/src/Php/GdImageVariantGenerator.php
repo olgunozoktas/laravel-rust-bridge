@@ -51,10 +51,17 @@ final class GdImageVariantGenerator implements ImageVariantGenerator
             throw new InvalidImageInputException('Decoded image has invalid dimensions.');
         }
 
+        $targetHeights = [];
+        foreach ($widths as $targetWidth) {
+            $targetHeight = $this->proportionalHeight($sourceWidth, $sourceHeight, $targetWidth);
+            $this->validator->validateTargetDimensions($sourceWidth, $sourceHeight, $targetWidth, $targetHeight);
+            $targetHeights[$targetWidth] = $targetHeight;
+        }
+
         $variants = [];
 
         foreach ($widths as $targetWidth) {
-            $targetHeight = $this->proportionalHeight($sourceWidth, $sourceHeight, $targetWidth);
+            $targetHeight = $targetHeights[$targetWidth];
 
             if ($targetWidth === $sourceWidth && $targetHeight === $sourceHeight) {
                 $webpBytes = $this->encodeWebp($source, $quality, $targetWidth, $targetHeight);

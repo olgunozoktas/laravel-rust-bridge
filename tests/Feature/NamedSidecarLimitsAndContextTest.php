@@ -96,6 +96,7 @@ it('passes the same runtime context to every module() resolution', function (): 
 
     $manager = app(BridgeManager::class)->registerModule($definition);
     $manager->module('context-probe');
+    $manager->flushResolvedModules();
     $manager->module('context-probe');
 
     expect($definition->contexts)->toHaveCount(2)

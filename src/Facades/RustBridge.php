@@ -26,6 +26,8 @@ use Olgun\RustBridge\Native\NativeExtensionDetector;
  * @method static list<string> registeredModules()
  * @method static NativeExtensionDetector detector(NativeExtensionSpec $spec)
  * @method static SidecarTransportInterface sidecar(string $name = 'default')
+ * @method static void flushResolvedModules()
+ * @method static void disconnectSidecars(bool $includeDefault = true)
  * @method static BridgeDiagnostics diagnostics(bool $probeSidecar = true)
  *
  * @see BridgeManager

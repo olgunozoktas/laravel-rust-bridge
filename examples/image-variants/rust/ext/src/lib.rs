@@ -65,6 +65,16 @@ fn run_generate_webp_variants(
     effort: Option<i64>,
     limits_table: Option<&ZendHashTable>,
 ) -> PhpResult<ext_php_rs::boxed::ZBox<ZendHashTable>> {
+    let limits = parse_limits(limits_table)?;
+
+    if widths.len() > limits.max_variants {
+        return Err(PhpException::from_message(format!(
+            "INVALID_INPUT: image security limit exceeded: requested {} variants exceeds maximum {}",
+            widths.len(),
+            limits.max_variants
+        )));
+    }
+
     let mut target_widths = Vec::with_capacity(widths.len());
     for &width in widths {
         if width <= 0 || width > i64::from(u32::MAX) {
@@ -92,8 +102,6 @@ fn run_generate_webp_variants(
     }
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let effort_u8 = effort_i64 as u8;
-
-    let limits = parse_limits(limits_table)?;
 
     let batch = generate_webp_variants_with_limits(
         image_bytes,

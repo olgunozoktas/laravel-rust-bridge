@@ -16,6 +16,9 @@ final class SidecarTransport implements SidecarPipelineInterface
     /** Default cap on one response line (16 MiB), so a faulty or hostile peer cannot exhaust PHP memory. */
     public const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 
+    /** Maximum outgoing NDJSON request frame size (4 MiB, matching the Rust sidecar MAX_LINE_BYTES). */
+    public const MAX_REQUEST_FRAME_BYTES = 4 * 1024 * 1024;
+
     /** Bytes read per `fgets()` call while a response line is collected. */
     private const READ_CHUNK_BYTES = 65_536;
 
@@ -201,7 +204,7 @@ final class SidecarTransport implements SidecarPipelineInterface
         }
 
         try {
-            return json_encode($envelope, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)."\n";
+            $frame = json_encode($envelope, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)."\n";
         } catch (JsonException $exception) {
             // A payload that PHP cannot encode is the caller's fault, not a sidecar failure.
             throw SidecarTransportException::invalidRequest(
@@ -209,6 +212,19 @@ final class SidecarTransport implements SidecarPipelineInterface
                 'Failed to encode request JSON: '.$exception->getMessage(),
             );
         }
+
+        if (strlen($frame) > self::MAX_REQUEST_FRAME_BYTES) {
+            throw SidecarTransportException::invalidRequest(
+                $this->endpoint,
+                sprintf(
+                    'Encoded request frame (%d bytes) exceeds maximum allowed %d bytes.',
+                    strlen($frame),
+                    self::MAX_REQUEST_FRAME_BYTES,
+                ),
+            );
+        }
+
+        return $frame;
     }
 
     /**
@@ -304,6 +320,10 @@ final class SidecarTransport implements SidecarPipelineInterface
     private function exchange(string $frame, string $module, string $action): ?string
     {
         $stream = $this->connect();
+        // Always restore the full configured read timeout before each exchange so a persistent socket
+        // never inherits a shortened millisecond timeout left over from a prior multi-chunk call.
+        $this->applyFullReadTimeout($stream);
+
         $limit = self::effectiveMaxResponseBytes(max(0, $this->maxResponseBytes));
         $totalBudgetNs = max(1_000_000, (int) round(max(0.001, $this->readTimeoutSeconds) * 1_000_000_000));
         $deadlineNs = hrtime(true) + $totalBudgetNs;
@@ -334,69 +354,98 @@ final class SidecarTransport implements SidecarPipelineInterface
         // cannot stretch per-chunk socket timeouts indefinitely.
         $line = '';
         $chunks = 0;
-        while (true) {
-            if ($chunks > 0) {
-                $remainingNs = $deadlineNs - hrtime(true);
-                if ($remainingNs <= 0) {
+        $timeoutShortened = false;
+
+        try {
+            while (true) {
+                if ($chunks > 0) {
+                    $remainingNs = $deadlineNs - hrtime(true);
+                    if ($remainingNs <= 0) {
+                        $this->disconnect();
+                        throw SidecarTransportException::timeout(
+                            $this->endpoint,
+                            $this->readTimeoutSeconds,
+                            $module,
+                            $action,
+                        );
+                    }
+                    $sec = intdiv($remainingNs, 1_000_000_000);
+                    $usec = intdiv($remainingNs % 1_000_000_000, 1_000);
+                    stream_set_timeout($stream, $sec, $sec === 0 ? PipelinedExchange::clampMicros($usec) : $usec);
+                    $timeoutShortened = true;
+                }
+
+                $chunk = @fgets($stream, self::READ_CHUNK_BYTES + 1);
+                if ($chunk === false) {
+                    $meta = stream_get_meta_data($stream);
                     $this->disconnect();
-                    throw SidecarTransportException::timeout(
-                        $this->endpoint,
-                        $this->readTimeoutSeconds,
-                        $module,
-                        $action,
-                    );
-                }
-                $sec = intdiv($remainingNs, 1_000_000_000);
-                $usec = intdiv($remainingNs % 1_000_000_000, 1_000);
-                stream_set_timeout($stream, $sec, $sec === 0 ? PipelinedExchange::clampMicros($usec) : $usec);
-            }
 
-            $chunk = @fgets($stream, self::READ_CHUNK_BYTES + 1);
-            if ($chunk === false) {
-                $meta = stream_get_meta_data($stream);
-                $this->disconnect();
+                    if (($meta['timed_out'] ?? false) === true) {
+                        throw SidecarTransportException::timeout(
+                            $this->endpoint,
+                            $this->readTimeoutSeconds,
+                            $module,
+                            $action,
+                        );
+                    }
 
-                if (($meta['timed_out'] ?? false) === true) {
-                    throw SidecarTransportException::timeout(
-                        $this->endpoint,
-                        $this->readTimeoutSeconds,
-                        $module,
-                        $action,
-                    );
+                    if ($line !== '') {
+                        // The sidecar received the request and then stopped mid-answer: no retry.
+                        throw $this->protocolFailure('Sidecar closed the connection in the middle of a response line.');
+                    }
+
+                    return null;
                 }
 
-                if ($line !== '') {
-                    // The sidecar received the request and then stopped mid-answer: no retry.
-                    throw $this->protocolFailure('Sidecar closed the connection in the middle of a response line.');
+                if ($chunks === 0 && str_ends_with($chunk, "\n")) {
+                    if (strlen($chunk) > $limit) {
+                        throw $this->protocolFailure(sprintf(
+                            'Response line exceeds the %d byte limit (rust_bridge.sidecar.max_response_bytes).',
+                            $this->maxResponseBytes,
+                        ));
+                    }
+
+                    return $chunk;
                 }
 
-                return null;
-            }
-
-            if ($chunks === 0 && str_ends_with($chunk, "\n")) {
-                if (strlen($chunk) > $limit) {
+                $chunks++;
+                $line .= $chunk;
+                if (strlen($line) > $limit) {
                     throw $this->protocolFailure(sprintf(
                         'Response line exceeds the %d byte limit (rust_bridge.sidecar.max_response_bytes).',
                         $this->maxResponseBytes,
                     ));
                 }
 
-                return $chunk;
+                if (str_ends_with($chunk, "\n")) {
+                    return $line;
+                }
             }
-
-            $chunks++;
-            $line .= $chunk;
-            if (strlen($line) > $limit) {
-                throw $this->protocolFailure(sprintf(
-                    'Response line exceeds the %d byte limit (rust_bridge.sidecar.max_response_bytes).',
-                    $this->maxResponseBytes,
-                ));
-            }
-
-            if (str_ends_with($chunk, "\n")) {
-                return $line;
+        } finally {
+            if ($timeoutShortened && is_resource($this->stream) && $this->stream === $stream) {
+                $this->applyFullReadTimeout($stream);
             }
         }
+    }
+
+    /**
+     * @param  resource  $stream
+     */
+    private function applyFullReadTimeout($stream): void
+    {
+        $timeout = max(0.001, $this->readTimeoutSeconds);
+        $seconds = (int) floor($timeout);
+        $microseconds = (int) round(($timeout - $seconds) * 1_000_000);
+        if ($microseconds >= 1_000_000) {
+            $seconds++;
+            $microseconds = 0;
+        }
+
+        stream_set_timeout(
+            $stream,
+            max(0, $seconds),
+            $seconds === 0 ? PipelinedExchange::clampMicros(max(0, $microseconds)) : max(0, $microseconds),
+        );
     }
 
     /**
@@ -430,10 +479,7 @@ final class SidecarTransport implements SidecarPipelineInterface
         stream_set_blocking($stream, true);
         @stream_set_chunk_size($stream, 65_536);
         @stream_set_read_buffer($stream, 65_536);
-
-        $seconds = (int) floor($this->readTimeoutSeconds);
-        $microseconds = (int) round(($this->readTimeoutSeconds - $seconds) * 1_000_000);
-        stream_set_timeout($stream, max(0, $seconds), max(0, $microseconds));
+        $this->applyFullReadTimeout($stream);
 
         $this->stream = $stream;
 

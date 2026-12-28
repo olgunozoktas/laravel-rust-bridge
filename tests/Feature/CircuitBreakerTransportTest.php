@@ -139,5 +139,5 @@ it('passes the payload and the idempotent flag through, and closes on reset()', 
         ->and($inner->calls[1])->toBe(['module' => 'acme', 'action' => 'run', 'payload' => ['n' => 2], 'idempotent' => true]);
 
     $breaker->disconnect();
-    expect($inner->disconnects)->toBe(1);
+    expect($inner->disconnects)->toBe(2);
 });

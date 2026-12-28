@@ -1,11 +1,13 @@
-//! One client connection of the sidecar server: bounded NDJSON frames, idle timeout, dispatch, and the limits that
-//! close a connection (oversized frame, malformed JSON, repeated auth failures, blank lines).
+//! One client connection of the sidecar server: bounded NDJSON frames, idle timeout, pre-auth deadline,
+//! watch-based graceful shutdown drain, dispatch, and the limits that close a connection
+//! (oversized frame, malformed JSON, repeated auth failures, blank lines).
 
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::watch;
 
 use super::MAX_LINE_BYTES;
 use crate::protocol::{ModuleRegistry, RpcResponse};
@@ -23,10 +25,14 @@ const MAX_AUTH_FAILURES_PER_CONNECTION: u8 = 3;
 /// unauthenticated connection (and its connection slot) open by restarting the idle timer forever.
 pub(super) const MAX_CONSECUTIVE_BLANK_LINES: u8 = 16;
 
+/// Short hard deadline for an unauthenticated connection to complete its first valid authenticated RPC.
+pub(super) const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(super) async fn handle_connection<S>(
     stream: S,
     registry: Arc<ModuleRegistry>,
     idle_timeout: Duration,
+    mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -39,15 +45,54 @@ where
     let mut pending_holds = Vec::new();
     let mut consecutive_auth_failures: u8 = 0;
     let mut consecutive_blank_lines: u8 = 0;
+    let mut authenticated = !registry.is_auth_enabled();
+    let pre_auth_deadline = tokio::time::Instant::now() + PRE_AUTH_TIMEOUT.min(idle_timeout);
 
     loop {
-        line.clear();
+        if *shutdown.borrow() && reader.buffer().is_empty() && line.is_empty() {
+            let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
+            pending_holds.clear();
+            break;
+        }
+
+        let read_timeout = if authenticated {
+            idle_timeout
+        } else {
+            let remaining =
+                pre_auth_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
+                pending_holds.clear();
+                break;
+            }
+            remaining
+        };
+
         // Strictly cap frame allocation to MAX_LINE_BYTES + 1 before reading from the socket.
-        let read_result = tokio::time::timeout(idle_timeout, async {
-            let mut bounded = (&mut reader).take((MAX_LINE_BYTES + 1) as u64);
-            bounded.read_line(&mut line).await
-        })
-        .await;
+        let max_remaining = (MAX_LINE_BYTES + 1).saturating_sub(line.len()) as u64;
+        let read_result = if *shutdown.borrow() {
+            tokio::time::timeout(read_timeout, async {
+                let mut bounded = (&mut reader).take(max_remaining);
+                bounded.read_line(&mut line).await
+            })
+            .await
+        } else {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() && reader.buffer().is_empty() && line.is_empty() {
+                        let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
+                        pending_holds.clear();
+                        break;
+                    }
+                    continue;
+                }
+                res = tokio::time::timeout(read_timeout, async {
+                    let mut bounded = (&mut reader).take(max_remaining);
+                    bounded.read_line(&mut line).await
+                }) => res,
+            }
+        };
 
         let read = match read_result {
             Ok(Ok(bytes)) => bytes,
@@ -83,6 +128,7 @@ where
 
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            line.clear();
             consecutive_blank_lines = consecutive_blank_lines.saturating_add(1);
             if consecutive_blank_lines >= MAX_CONSECUTIVE_BLANK_LINES {
                 let _ = flush_write_buf(reader.get_mut(), &mut write_buf, idle_timeout).await;
@@ -95,7 +141,6 @@ where
             }
             continue;
         }
-        consecutive_blank_lines = 0;
 
         // The hold stays alive until the response is flushed: a module can count the reply's bytes until then.
         let (response, hold) = match registry.dispatch_frame_held(trimmed).await {
@@ -114,6 +159,7 @@ where
                 break;
             }
         };
+        line.clear();
 
         let is_unauthorized = response
             .error
@@ -127,6 +173,7 @@ where
         }
 
         let flush_now = is_unauthorized
+            || *shutdown.borrow()
             || reader.buffer().is_empty()
             || write_buf.len() >= CONNECTION_BUFFER_BYTES;
         if flush_now {
@@ -135,12 +182,15 @@ where
         }
 
         if is_unauthorized {
+            // Never reset `consecutive_blank_lines` on UNAUTHORIZED: only authenticated frames earn a reset.
             consecutive_auth_failures = consecutive_auth_failures.saturating_add(1);
             if consecutive_auth_failures >= MAX_AUTH_FAILURES_PER_CONNECTION {
                 break;
             }
         } else {
+            authenticated = true;
             consecutive_auth_failures = 0;
+            consecutive_blank_lines = 0;
         }
 
         if line.capacity() > MAX_RETAINED_BUFFER_BYTES {

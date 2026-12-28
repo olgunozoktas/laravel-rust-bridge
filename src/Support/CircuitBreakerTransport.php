@@ -47,11 +47,12 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
 
             return $result;
         } catch (SidecarTransportException $exception) {
-            // Only trip the circuit on transport/availability failures, never on INVALID_INPUT or UNAUTHORIZED RPC replies.
+            // Only trip the circuit on transport/availability failures, never on RPC errors or local validation errors.
+            // Only close a half-open circuit when the sidecar actually responded (never on local pre-send invalidRequest).
             if ($exception->isTransportFailure()) {
                 $this->inner->disconnect();
                 $this->recordFailure($this->now(), $isProbe);
-            } elseif ($isProbe) {
+            } elseif ($isProbe && $exception->provesSidecarReachable()) {
                 $this->reset();
             }
 
@@ -88,23 +89,31 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
                 ? $this->inner->callMany($calls, $idempotent)
                 : $this->callOneByOne($calls, $idempotent);
 
+            $sidecarContacted = false;
             foreach ($replies as $reply) {
-                if ($reply->error()?->isTransportFailure() === true) {
+                $error = $reply->error();
+                if ($error === null) {
+                    $sidecarContacted = true;
+                } elseif ($error->isTransportFailure()) {
                     $this->inner->disconnect();
                     $this->recordFailure($this->now(), $isProbe);
 
                     return $replies;
+                } elseif ($error->provesSidecarReachable()) {
+                    $sidecarContacted = true;
                 }
             }
 
-            $this->reset();
+            if ($sidecarContacted) {
+                $this->reset();
+            }
 
             return $replies;
         } catch (SidecarTransportException $exception) {
             if ($exception->isTransportFailure()) {
                 $this->inner->disconnect();
                 $this->recordFailure($this->now(), $isProbe);
-            } elseif ($isProbe) {
+            } elseif ($isProbe && $exception->provesSidecarReachable()) {
                 $this->reset();
             }
 
@@ -210,6 +219,6 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
             return (float) ($this->clock)();
         }
 
-        return microtime(true);
+        return hrtime(true) / 1_000_000_000;
     }
 }

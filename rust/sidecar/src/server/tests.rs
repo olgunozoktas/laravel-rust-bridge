@@ -21,7 +21,13 @@ use crate::auth::AuthGuard;
 async fn exchange(auth: AuthGuard, input: &str) -> Vec<String> {
     let registry = Arc::new(ModuleRegistry::new(auth, serde_json::json!({})));
     let (mut client, server) = tokio::io::duplex(64 * 1024);
-    let task = tokio::spawn(handle_connection(server, registry, Duration::from_secs(2)));
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(handle_connection(
+        server,
+        registry,
+        Duration::from_secs(2),
+        shutdown_rx,
+    ));
     client.write_all(input.as_bytes()).await.unwrap();
     client.shutdown().await.unwrap();
     let mut text = String::new();
@@ -80,7 +86,13 @@ async fn hardening_blank_lines_close_the_connection() {
         serde_json::json!({}),
     ));
     let (mut client, server) = tokio::io::duplex(64 * 1024);
-    let task = tokio::spawn(handle_connection(server, registry, Duration::from_secs(30)));
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(handle_connection(
+        server,
+        registry,
+        Duration::from_secs(30),
+        shutdown_rx,
+    ));
     // The write side stays open: only the blank-line limit can end the connection before the 30 s idle timeout.
     client
         .write_all(
@@ -147,12 +159,29 @@ fn hardening_regular_file_is_refused() {
 
 #[cfg(unix)]
 #[test]
-fn hardening_socket_file_guard_removes_the_file() {
+fn hardening_socket_file_guard_removes_own_inode_only() {
     let path = socket_dir("guard").join("s.sock");
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    drop(SocketFileGuard(path.clone()));
+    let guard = SocketFileGuard::new(path.clone()).unwrap();
+    drop(guard);
     assert!(!path.exists());
     drop(listener);
+
+    // If another process replaces the path with a new inode, the old guard must NOT unlink it.
+    let listener1 = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let guard1 = SocketFileGuard::new(path.clone()).unwrap();
+    let replacement = socket_dir("guard").join("s2.sock");
+    let _ = std::fs::remove_file(&replacement);
+    let listener2 = std::os::unix::net::UnixListener::bind(&replacement).unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+    drop(guard1);
+    assert!(
+        path.exists(),
+        "guard must not unlink a replacement socket with a different inode"
+    );
+    drop(listener1);
+    drop(listener2);
+    let _ = std::fs::remove_file(&path);
 }
 
 #[tokio::test]
@@ -200,4 +229,70 @@ fn validate_bound_tcp_addr_rejects_non_loopback_without_auth() {
     assert!(validate_bound_tcp_addr(unspecified, false, false).is_err());
     assert!(validate_bound_tcp_addr(public_ip, true, false).is_ok());
     assert!(validate_bound_tcp_addr(public_ip, false, true).is_ok());
+}
+
+#[tokio::test]
+async fn watch_shutdown_wakes_idle_persistent_connection_immediately() {
+    let registry = Arc::new(ModuleRegistry::new(
+        AuthGuard::disabled(),
+        serde_json::json!({}),
+    ));
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(handle_connection(
+        server,
+        registry,
+        Duration::from_secs(60),
+        shutdown_rx,
+    ));
+
+    // Complete one RPC so the socket sits idle waiting for the next request.
+    client.write_all(HEALTH.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = client.read(&mut buf).await.unwrap();
+    assert!(
+        std::str::from_utf8(&buf[..n])
+            .unwrap()
+            .contains("\"ok\":true")
+    );
+
+    // Broadcast shutdown: idle socket must exit promptly (< 500 ms), not stall for 60s / 5s.
+    let started = std::time::Instant::now();
+    shutdown_tx.send(true).unwrap();
+    let ended = tokio::time::timeout(Duration::from_millis(500), task).await;
+    assert!(
+        ended.is_ok(),
+        "idle connection stalled on shutdown for {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn unauthorized_frame_does_not_reset_consecutive_blank_lines() {
+    let registry = Arc::new(ModuleRegistry::new(
+        AuthGuard::with_token("s3cret".to_owned()),
+        serde_json::json!({}),
+    ));
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(handle_connection(
+        server,
+        registry,
+        Duration::from_secs(30),
+        shutdown_rx,
+    ));
+
+    // Send 15 blank lines, then 1 UNAUTHORIZED frame, then 1 more blank line (= 16 total blank lines).
+    // Because UNAUTHORIZED must NOT reset `consecutive_blank_lines`, the 16th blank line closes the socket.
+    let mut payload = "\n".repeat(usize::from(MAX_CONSECUTIVE_BLANK_LINES - 1));
+    payload.push_str(
+        "{\"id\":\"u1\",\"module\":\"system\",\"action\":\"health\",\"auth_token\":\"wrong\"}\n\n",
+    );
+    client.write_all(payload.as_bytes()).await.unwrap();
+
+    let ended = tokio::time::timeout(Duration::from_secs(2), task).await;
+    assert!(
+        ended.is_ok(),
+        "UNAUTHORIZED must not reset consecutive_blank_lines"
+    );
 }

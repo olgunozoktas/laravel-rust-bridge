@@ -78,10 +78,12 @@ async fn the_hold_lives_until_the_reply_is_written() {
     let dropped = Arc::new(AtomicBool::new(false));
     // A 256-byte pipe: the server's write of the 64 KiB reply waits until the client reads.
     let (client, server) = tokio::io::duplex(256);
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(handle_connection(
         server,
         registry(&dropped),
         Duration::from_secs(5),
+        shutdown_rx,
     ));
     let mut client = BufReader::new(client);
     client

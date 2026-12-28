@@ -86,5 +86,28 @@ final class RustBridgeServiceProvider extends ServiceProvider
                 RustBridgeStatusCommand::class,
             ]);
         }
+
+        if ($this->app->bound('events')) {
+            $events = $this->app->make('events');
+
+            // String-named Octane lifecycle hooks avoid a hard dependency on laravel/octane.
+            $events->listen('Laravel\Octane\Events\RequestTerminated', function (): void {
+                if ($this->app->resolved(BridgeManager::class)) {
+                    $this->app->make(BridgeManager::class)->flushResolvedModules();
+                }
+            });
+
+            $events->listen('Laravel\Octane\Events\WorkerStopping', function (): void {
+                if ($this->app->resolved(SidecarManager::class)) {
+                    $this->app->make(SidecarManager::class)->disconnectAll();
+                } elseif ($this->app->resolved(SidecarTransport::class)) {
+                    $this->app->make(SidecarTransport::class)->disconnect();
+                }
+
+                if ($this->app->resolved(BridgeManager::class)) {
+                    $this->app->make(BridgeManager::class)->flushResolvedModules();
+                }
+            });
+        }
     }
 }
