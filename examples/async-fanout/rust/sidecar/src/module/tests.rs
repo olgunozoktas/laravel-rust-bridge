@@ -86,3 +86,30 @@ fn maps_fanout_errors_to_stable_codes() {
         "INVALID_INPUT"
     );
 }
+
+#[test]
+fn v0100_clamp_max_inflight_jobs_bounds() {
+    assert_eq!(clamp_max_inflight_jobs(0), 1);
+    assert_eq!(clamp_max_inflight_jobs(500_000), 500_000);
+    assert_eq!(clamp_max_inflight_jobs(usize::MAX), MAX_INFLIGHT_JOBS_LIMIT);
+    assert_eq!(
+        AsyncFanoutModule::new(usize::MAX).free_jobs(),
+        MAX_INFLIGHT_JOBS_LIMIT
+    );
+}
+
+#[tokio::test]
+async fn v0100_handle_raw_held_avoids_value_roundtrip_and_returns_valid_json() {
+    let module = AsyncFanoutModule::new(100);
+    let raw_in = RawValue::from_string(r#"{"count":4,"delay_ms":2}"#.to_owned()).unwrap();
+    let fut = module
+        .handle_raw_held("run_simulated_jobs", &raw_in)
+        .expect("async-fanout must opt in to handle_raw_held");
+    let (res, hold) = fut.await;
+    assert!(hold.is_none());
+    let raw_out = res.expect("raw fanout run succeeds");
+    assert!(!raw_out.get().contains('\n'));
+    let decoded: Value = serde_json::from_str(raw_out.get()).expect("valid raw JSON");
+    assert_eq!(decoded["completed_jobs"], 4);
+    assert_eq!(decoded["delay_ms"], 2);
+}

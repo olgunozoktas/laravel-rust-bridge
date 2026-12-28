@@ -942,3 +942,155 @@ async fn v090_invalid_request_id_closes_connection_immediately() {
     assert_eq!(decoded["ok"], false);
     assert_eq!(decoded["error"]["code"], "INVALID_REQUEST_ID");
 }
+
+struct SlowAuthModule {
+    delay: Duration,
+}
+
+impl crate::SidecarModule for SlowAuthModule {
+    fn name(&self) -> &'static str {
+        "slow"
+    }
+
+    fn actions(&self) -> &'static [&'static str] {
+        &["work"]
+    }
+
+    fn handle<'a>(
+        &'a self,
+        _action: &'a str,
+        _payload: serde_json::Value,
+    ) -> crate::ModuleFuture<'a> {
+        let delay = self.delay;
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Ok(serde_json::json!({"completed": true}))
+        })
+    }
+}
+
+struct Tier3OversizedModule;
+
+impl crate::SidecarModule for Tier3OversizedModule {
+    fn name(&self) -> &'static str {
+        "over"
+    }
+
+    fn actions(&self) -> &'static [&'static str] {
+        &["blob"]
+    }
+
+    fn handle<'a>(
+        &'a self,
+        _action: &'a str,
+        _payload: serde_json::Value,
+    ) -> crate::ModuleFuture<'a> {
+        Box::pin(async { Ok(serde_json::json!({"blob": "x".repeat(4096)})) })
+    }
+}
+
+#[tokio::test]
+async fn v0100_slow_authenticated_first_rpc_exceeding_pre_auth_timeout_delivers_ok_response() {
+    use tokio::io::AsyncBufReadExt;
+
+    let registry = Arc::new(
+        ModuleRegistry::new(
+            AuthGuard::with_token("wave42-secret".to_owned()),
+            serde_json::json!({}),
+        )
+        .register(SlowAuthModule {
+            delay: Duration::from_millis(160),
+        }),
+    );
+
+    let (mut client, server) = tokio::io::duplex(4096);
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+    // Simulate a first authenticated RPC that executes longer than pre_auth_timeout (60ms < 160ms)
+    // while well within idle_timeout (5s).
+    let task = tokio::spawn(super::connection::handle_connection_with_timeouts(
+        server,
+        registry,
+        Duration::from_secs(5),
+        Duration::from_millis(60),
+        shutdown_rx,
+        DEFAULT_MAX_RESPONSE_BYTES,
+    ));
+
+    let req1 = "{\"id\":\"first-slow\",\"module\":\"slow\",\"action\":\"work\",\"auth_token\":\"wave42-secret\"}\n";
+    client.write_all(req1.as_bytes()).await.unwrap();
+
+    // Read the first response line before closing — must succeed cleanly with ok: true!
+    let mut reader = tokio::io::BufReader::new(client);
+    let mut line1 = String::new();
+    let n1 = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line1))
+        .await
+        .expect("timed out waiting for slow first RPC reply")
+        .unwrap();
+    assert!(n1 > 0, "slow first authenticated RPC response was dropped!");
+    let decoded1: serde_json::Value = serde_json::from_str(line1.trim()).expect("valid JSON");
+    assert_eq!(decoded1["id"], "first-slow");
+    assert_eq!(decoded1["ok"], true);
+    assert_eq!(decoded1["result"]["completed"], true);
+
+    // Verify the connection stayed authenticated and serves a follow-up RPC seamlessly.
+    let req2 = "{\"id\":\"second-fast\",\"module\":\"system\",\"action\":\"health\",\"auth_token\":\"wave42-secret\"}\n";
+    reader.get_mut().write_all(req2.as_bytes()).await.unwrap();
+    let mut line2 = String::new();
+    let n2 = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line2))
+        .await
+        .expect("timed out waiting for second RPC reply")
+        .unwrap();
+    assert!(n2 > 0);
+    let decoded2: serde_json::Value = serde_json::from_str(line2.trim()).expect("valid JSON");
+    assert_eq!(decoded2["id"], "second-fast");
+    assert_eq!(decoded2["ok"], true);
+
+    reader.get_mut().shutdown().await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn v0100_tier3_empty_id_response_too_large_flushes_and_closes_connection() {
+    let registry = Arc::new(
+        ModuleRegistry::new(AuthGuard::disabled(), serde_json::json!({}))
+            .register(Tier3OversizedModule),
+    );
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+    let task = tokio::spawn(handle_connection_with_limit(
+        server,
+        registry,
+        Duration::from_secs(5),
+        shutdown_rx,
+        128, // floored to MIN_MAX_RESPONSE_BYTES (512)
+    ));
+
+    // Send a request whose 128-char escaped id triggers Tier-3 empty-id minimal RESPONSE_TOO_LARGE,
+    // followed immediately by a second valid request WITHOUT closing the client side.
+    let escaped_id = "\\u0001".repeat(128);
+    let frames = format!(
+        "{{\"id\":\"{escaped_id}\",\"module\":\"over\",\"action\":\"blob\"}}\n\
+         {{\"id\":\"after-tier3\",\"module\":\"system\",\"action\":\"health\"}}\n"
+    );
+    client.write_all(frames.as_bytes()).await.unwrap();
+
+    // Server must flush the Tier-3 empty-id RESPONSE_TOO_LARGE frame and close immediately (EOF).
+    let mut reply = String::new();
+    tokio::time::timeout(Duration::from_secs(2), client.read_to_string(&mut reply))
+        .await
+        .expect("server must close connection immediately after Tier-3 empty-id fallback")
+        .unwrap();
+    task.await.unwrap().unwrap();
+
+    let lines: Vec<&str> = reply.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "connection must close after Tier-3 empty-id RESPONSE_TOO_LARGE: {reply}"
+    );
+    assert!(lines[0].len() < MIN_MAX_RESPONSE_BYTES);
+    let decoded: serde_json::Value = serde_json::from_str(lines[0]).expect("valid JSON");
+    assert_eq!(decoded["id"], "");
+    assert_eq!(decoded["ok"], false);
+    assert_eq!(decoded["error"]["code"], "RESPONSE_TOO_LARGE");
+}

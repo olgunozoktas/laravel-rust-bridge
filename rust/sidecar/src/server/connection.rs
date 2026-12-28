@@ -320,10 +320,55 @@ where
     .await
 }
 
+#[cfg(test)]
+pub(super) async fn handle_connection_with_timeouts<S>(
+    stream: S,
+    registry: Arc<ModuleRegistry>,
+    idle_timeout: Duration,
+    pre_auth_timeout: Duration,
+    shutdown: watch::Receiver<Option<tokio::time::Instant>>,
+    max_response_bytes: usize,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_connection_inner(
+        stream,
+        registry,
+        idle_timeout,
+        pre_auth_timeout,
+        shutdown,
+        max_response_bytes,
+    )
+    .await
+}
+
 pub(super) async fn handle_connection_with_limit<S>(
     stream: S,
     registry: Arc<ModuleRegistry>,
     idle_timeout: Duration,
+    shutdown: watch::Receiver<Option<tokio::time::Instant>>,
+    max_response_bytes: usize,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_connection_inner(
+        stream,
+        registry,
+        idle_timeout,
+        PRE_AUTH_TIMEOUT,
+        shutdown,
+        max_response_bytes,
+    )
+    .await
+}
+
+async fn handle_connection_inner<S>(
+    stream: S,
+    registry: Arc<ModuleRegistry>,
+    idle_timeout: Duration,
+    pre_auth_timeout: Duration,
     mut shutdown: watch::Receiver<Option<tokio::time::Instant>>,
     max_response_bytes: usize,
 ) -> io::Result<()>
@@ -342,7 +387,7 @@ where
     let mut consecutive_auth_failures: u8 = 0;
     let mut consecutive_blank_lines: u8 = 0;
     let mut authenticated = !auth_enabled;
-    let pre_auth_deadline = tokio::time::Instant::now() + PRE_AUTH_TIMEOUT.min(idle_timeout);
+    let pre_auth_deadline = tokio::time::Instant::now() + pre_auth_timeout.min(idle_timeout);
     let mut drain_deadline: Option<tokio::time::Instant> = None;
     let mut shutdown_closed = false;
     let max_response_bytes = effective_max_response_bytes(max_response_bytes);
@@ -633,7 +678,16 @@ where
         let is_unauthorized = response.is_unauthorized();
         let is_invalid_request_id = response.is_invalid_request_id();
 
-        append_wire_response(&mut write_buf, &response, max_response_bytes)?;
+        // Promote authenticated BEFORE compute_write_timeout() so a valid authenticated first RPC
+        // whose handler ran >= PRE_AUTH_TIMEOUT (5s) uses `idle_timeout` instead of dropping its reply.
+        if !is_unauthorized && !is_invalid_request_id {
+            authenticated = true;
+            consecutive_auth_failures = 0;
+            consecutive_blank_lines = 0;
+        }
+
+        let used_empty_id_fallback =
+            append_wire_response(&mut write_buf, &response, max_response_bytes)?;
         drop(response);
         if let Some(h) = hold {
             pending_holds.push(h);
@@ -641,6 +695,7 @@ where
 
         let flush_now = is_unauthorized
             || is_invalid_request_id
+            || used_empty_id_fallback
             || shutting_down
             || reader.buffer().is_empty()
             || write_buf.len() >= CONNECTION_BUFFER_BYTES;
@@ -658,9 +713,9 @@ where
             pending_holds.clear();
         }
 
-        if is_invalid_request_id {
+        if is_invalid_request_id || used_empty_id_fallback {
             // Mirror FRAME_TOO_LARGE and MALFORMED_JSON (and PHP SidecarTransport::REQUEST_REJECTION_CODES):
-            // close the connection after flushing the empty-id rejection frame.
+            // close the connection after flushing any empty-id rejection/fallback frame.
             break;
         }
 
@@ -670,10 +725,6 @@ where
             if consecutive_auth_failures >= MAX_AUTH_FAILURES_PER_CONNECTION {
                 break;
             }
-        } else {
-            authenticated = true;
-            consecutive_auth_failures = 0;
-            consecutive_blank_lines = 0;
         }
 
         line_buf.shrink_if_oversized();
@@ -727,7 +778,7 @@ fn append_response(
     write_buf: &mut Vec<u8>,
     response: &RpcResponse,
     max_response_bytes: usize,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     append_serializable_response(write_buf, &response.id, response, max_response_bytes)
 }
 
@@ -735,16 +786,20 @@ pub(super) fn append_wire_response(
     write_buf: &mut Vec<u8>,
     response: &WireResponse,
     max_response_bytes: usize,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     append_serializable_response(write_buf, response.id(), response, max_response_bytes)
 }
 
+/// Appends one NDJSON response frame into `write_buf` within `max_response_bytes`.
+///
+/// Returns `Ok(true)` if the Tier-3 minimal empty-id `RESPONSE_TOO_LARGE` fallback was emitted
+/// (signaling the connection loop to flush and close cleanly, matching PHP `REQUEST_REJECTION_CODES`).
 fn append_serializable_response<T: serde::Serialize>(
     write_buf: &mut Vec<u8>,
     response_id: &str,
     response: &T,
     max_response_bytes: usize,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let max_response_bytes = effective_max_response_bytes(max_response_bytes);
     let start_len = write_buf.len();
     let mut writer = BoundedFrameWriter {
@@ -756,7 +811,7 @@ fn append_serializable_response<T: serde::Serialize>(
     match serde_json::to_writer(&mut writer, response) {
         Ok(()) => {
             write_buf.push(b'\n');
-            Ok(())
+            Ok(false)
         }
         Err(error) => {
             write_buf.truncate(start_len);
@@ -771,6 +826,7 @@ fn append_serializable_response<T: serde::Serialize>(
                     start_len,
                     max_frame_bytes: max_response_bytes,
                 };
+                let mut used_empty_id_fallback = false;
                 if serde_json::to_writer(&mut fallback_writer, &fallback).is_err() {
                     write_buf.truncate(start_len);
                     let minimal =
@@ -782,9 +838,10 @@ fn append_serializable_response<T: serde::Serialize>(
                     };
                     serde_json::to_writer(&mut minimal_writer, &minimal)
                         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                    used_empty_id_fallback = true;
                 }
                 write_buf.push(b'\n');
-                Ok(())
+                Ok(used_empty_id_fallback)
             } else {
                 Err(io::Error::new(io::ErrorKind::InvalidData, error))
             }

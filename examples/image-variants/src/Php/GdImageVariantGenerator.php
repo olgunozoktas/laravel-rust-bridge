@@ -51,9 +51,12 @@ final class GdImageVariantGenerator implements ImageVariantGenerator
         $this->validator->validateDecodedDimensions($sourceWidth, $sourceHeight);
 
         $targetHeights = [];
+        $totalOutputPixels = 0;
         foreach ($widths as $targetWidth) {
             $targetHeight = $this->proportionalHeight($sourceWidth, $sourceHeight, $targetWidth);
             $this->validator->validateTargetDimensions($sourceWidth, $sourceHeight, $targetWidth, $targetHeight);
+            $totalOutputPixels += $targetWidth * $targetHeight;
+            $this->validator->validateTotalOutputPixels($totalOutputPixels);
             $targetHeights[$targetWidth] = $targetHeight;
         }
 

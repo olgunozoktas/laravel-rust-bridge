@@ -9,6 +9,7 @@ mod dns;
 mod policy;
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,22 @@ pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
 
 /// Upper bound on batch concurrency to prevent accidental socket exhaustion.
 pub const MAX_ALLOWED_CONCURRENCY: usize = 1024;
+
+/// Clamps requested batch concurrency to `[1, 1024]` (formally verified by AnTT).
+///
+/// @antt ensures: result >= 1 && result <= 1024
+#[must_use]
+pub const fn clamp_concurrency(requested: usize) -> usize {
+    if requested < 1 {
+        1
+    } else if requested > 1024 {
+        1024
+    } else {
+        requested
+    }
+}
+
+const _: () = assert!(MAX_ALLOWED_CONCURRENCY == 1024);
 
 /// Validation errors returned before requests are dispatched.
 #[derive(Debug, Error)]
@@ -68,7 +85,11 @@ pub enum HttpBridgeError {
 }
 
 /// A single outgoing HTTP request in a batch.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+///
+/// Implements a manual [`fmt::Debug`] that redacts URL userinfo credentials and sensitive header
+/// values (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `*token*`,
+/// `*secret*`, `*key*`) as `"[REDACTED]"`.
+#[derive(Clone, Deserialize, Serialize)]
 pub struct HttpBatchItem {
     pub key: String,
     #[serde(default = "default_method")]
@@ -82,6 +103,44 @@ pub struct HttpBatchItem {
     pub content_type: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key"
+    ) || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("key")
+}
+
+impl fmt::Debug for HttpBatchItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_url = policy::redact_url_credentials(&self.url);
+        let redacted_headers: BTreeMap<&str, &str> = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                let display_value = if is_sensitive_header_name(name) {
+                    "[REDACTED]"
+                } else {
+                    value.as_str()
+                };
+                (name.as_str(), display_value)
+            })
+            .collect();
+
+        f.debug_struct("HttpBatchItem")
+            .field("key", &self.key)
+            .field("method", &self.method)
+            .field("url", &safe_url)
+            .field("headers", &redacted_headers)
+            .field("body", &self.body)
+            .field("content_type", &self.content_type)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
 }
 
 fn default_method() -> String {
@@ -242,9 +301,10 @@ impl LaravelHttpBridge {
         }
 
         let concurrency = max_concurrency.unwrap_or(DEFAULT_MAX_CONCURRENCY);
-        if concurrency == 0 || concurrency > MAX_ALLOWED_CONCURRENCY {
+        if concurrency != clamp_concurrency(concurrency) {
             return Err(HttpBridgeError::InvalidConcurrency(concurrency));
         }
+        let concurrency = clamp_concurrency(concurrency);
 
         let mut seen_keys = HashSet::with_capacity(items.len());
         let mut parsed_items = Vec::with_capacity(items.len());
@@ -529,6 +589,14 @@ async fn read_single(
 
             let limit = policy.max_response_body_bytes;
             let mut body = Vec::new();
+            if let Some(content_length) = raw_headers
+                .get("content-length")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|text| text.trim().parse::<usize>().ok())
+            {
+                let prealloc = content_length.min(limit).min(256 * 1024);
+                let _ = body.try_reserve(prealloc);
+            }
             let mut chunks = response.chunks();
             loop {
                 let remaining = deadline.saturating_sub(started.elapsed());
@@ -1160,5 +1228,68 @@ mod tests {
             blocked.responses[0].error_kind.as_deref(),
             Some("policy_blocked")
         );
+    }
+
+    #[test]
+    fn v0100_http_batch_item_debug_redacts_url_credentials_and_sensitive_headers() {
+        let item = HttpBatchItem {
+            key: "billing".to_owned(),
+            method: "POST".to_owned(),
+            url: "https://alice:SUPER_SECRET_PW@api.example.com/v1/charges".to_owned(),
+            headers: BTreeMap::from([
+                ("Accept".to_owned(), "application/json".to_owned()),
+                (
+                    "Authorization".to_owned(),
+                    "Bearer tok_live_999999".to_owned(),
+                ),
+                (
+                    "Proxy-Authorization".to_owned(),
+                    "Basic cHJveHk6c2VjcmV0".to_owned(),
+                ),
+                ("Cookie".to_owned(), "session=super_cookie_val".to_owned()),
+                ("X-Api-Key".to_owned(), "api_key_secret_123".to_owned()),
+                ("X-Csrf-Token".to_owned(), "csrf_tok_abc".to_owned()),
+                ("X-Webhook-Secret".to_owned(), "whsec_xyz".to_owned()),
+                ("X-Signing-Key".to_owned(), "sign_key_789".to_owned()),
+                ("X-Request-Id".to_owned(), "req-visible-42".to_owned()),
+            ]),
+            body: Some("{\"amount\":100}".to_owned()),
+            content_type: Some("application/json".to_owned()),
+            timeout_ms: Some(5_000),
+        };
+
+        let rendered = format!("{item:?}");
+        for secret in [
+            "SUPER_SECRET_PW",
+            "tok_live_999999",
+            "cHJveHk6c2VjcmV0",
+            "super_cookie_val",
+            "api_key_secret_123",
+            "csrf_tok_abc",
+            "whsec_xyz",
+            "sign_key_789",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "Debug output leaked secret `{secret}`: {rendered}"
+            );
+        }
+
+        assert!(rendered.contains("https://api.example.com/v1/charges"));
+        assert!(rendered.contains("application/json"));
+        assert!(rendered.contains("req-visible-42"));
+        assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn v0100_clamp_concurrency_bounds() {
+        assert_eq!(clamp_concurrency(0), 1);
+        assert_eq!(clamp_concurrency(1), 1);
+        assert_eq!(clamp_concurrency(16), 16);
+        assert_eq!(
+            clamp_concurrency(MAX_ALLOWED_CONCURRENCY),
+            MAX_ALLOWED_CONCURRENCY
+        );
+        assert_eq!(clamp_concurrency(usize::MAX), MAX_ALLOWED_CONCURRENCY);
     }
 }

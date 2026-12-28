@@ -18,6 +18,12 @@ final readonly class ImageInputValidator
 
     public const DEFAULT_MAX_VARIANTS = 16;
 
+    public const MAX_ALLOWED_VARIANTS = 64;
+
+    public const DEFAULT_MAX_TOTAL_OUTPUT_PIXELS = 80_000_000; // 80 MP aggregate across all variants
+
+    public const MAX_TOTAL_OUTPUT_PIXELS_LIMIT = ImageVariantGenerator::MAX_DIMENSION * ImageVariantGenerator::MAX_DIMENSION * 4;
+
     public int $maxInputBytes;
 
     public int $maxSourceWidth;
@@ -28,12 +34,15 @@ final readonly class ImageInputValidator
 
     public int $maxVariants;
 
+    public int $maxTotalOutputPixels;
+
     public function __construct(
         int $maxInputBytes = self::DEFAULT_MAX_INPUT_BYTES,
         int $maxSourceWidth = ImageVariantGenerator::MAX_DIMENSION,
         int $maxSourceHeight = ImageVariantGenerator::MAX_DIMENSION,
         int $maxSourcePixels = self::DEFAULT_MAX_SOURCE_PIXELS,
         int $maxVariants = self::DEFAULT_MAX_VARIANTS,
+        int $maxTotalOutputPixels = self::DEFAULT_MAX_TOTAL_OUTPUT_PIXELS,
     ) {
         if ($maxInputBytes <= 0) {
             throw new InvalidImageInputException('maxInputBytes must be a positive integer.');
@@ -55,11 +64,16 @@ final readonly class ImageInputValidator
             throw new InvalidImageInputException('maxVariants must be a positive integer.');
         }
 
+        if ($maxTotalOutputPixels <= 0) {
+            throw new InvalidImageInputException('maxTotalOutputPixels must be a positive integer.');
+        }
+
         $this->maxInputBytes = $maxInputBytes;
         $this->maxSourceWidth = min($maxSourceWidth, ImageVariantGenerator::MAX_DIMENSION);
         $this->maxSourceHeight = min($maxSourceHeight, ImageVariantGenerator::MAX_DIMENSION);
         $this->maxSourcePixels = min($maxSourcePixels, ImageVariantGenerator::MAX_DIMENSION * ImageVariantGenerator::MAX_DIMENSION);
-        $this->maxVariants = $maxVariants;
+        $this->maxVariants = min($maxVariants, self::MAX_ALLOWED_VARIANTS);
+        $this->maxTotalOutputPixels = min($maxTotalOutputPixels, self::MAX_TOTAL_OUTPUT_PIXELS_LIMIT);
     }
 
     /**
@@ -214,6 +228,25 @@ final readonly class ImageInputValidator
                 $targetHeight,
                 $targetPixels,
                 $this->maxSourcePixels,
+            ));
+        }
+    }
+
+    /**
+     * Validates aggregate output pixel area across all requested variants before allocating/resizing any canvas.
+     *
+     * Matches Rust `validate_target_variants()` parity: stops multi-variant upscaling bombs (e.g. 16 variants
+     * just below `maxSourcePixels` each) before allocating output buffers.
+     *
+     * @throws InvalidImageInputException
+     */
+    public function validateTotalOutputPixels(int $totalOutputPixels): void
+    {
+        if ($totalOutputPixels > $this->maxTotalOutputPixels) {
+            throw new InvalidImageInputException(sprintf(
+                'Aggregate output variants require %d pixels, exceeding aggregate output limit (%d).',
+                $totalOutputPixels,
+                $this->maxTotalOutputPixels,
             ));
         }
     }

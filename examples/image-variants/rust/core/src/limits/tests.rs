@@ -186,3 +186,53 @@ fn proportional_height_rounds_like_the_php_fallback_and_stays_in_range() {
     assert_eq!(proportional_height(10_000, 1, 1), 1); // never 0
     assert_eq!(proportional_height(1, 100, 16_383), MAX_DIMENSION); // capped
 }
+
+#[test]
+fn v0100_max_variants_and_total_output_pixels_are_upper_clamped_and_reject_upscaling_bombs() {
+    let defaults = ImageLimits::default();
+    assert_eq!(defaults.max_total_output_pixels, 80_000_000);
+    assert_eq!(clamp_max_variants_limit(0), 1);
+    assert_eq!(clamp_max_variants_limit(16), 16);
+    assert_eq!(clamp_max_variants_limit(usize::MAX), MAX_ALLOWED_VARIANTS);
+
+    assert_eq!(clamp_total_output_pixels_limit(0), 1);
+    assert_eq!(clamp_total_output_pixels_limit(80_000_000), 80_000_000);
+    assert_eq!(
+        clamp_total_output_pixels_limit(u64::MAX),
+        MAX_TOTAL_OUTPUT_PIXELS_LIMIT
+    );
+
+    // Even when a caller configures max_variants = usize::MAX, > MAX_ALLOWED_VARIANTS is rejected.
+    let unclamped = ImageLimits {
+        max_variants: usize::MAX,
+        ..ImageLimits::default()
+    };
+    let too_many: Vec<u32> = (1..=(MAX_ALLOWED_VARIANTS as u32 + 1)).collect();
+    assert!(matches!(
+        unclamped.check_request(b"x", &too_many),
+        Err(ImageVariantError::LimitExceeded(ref m)) if m.contains("exceeds maximum 64")
+    ));
+
+    // Multi-variant upscaling bomb: 100x100 source (10K px) requested at 4 widths of ~6,000px each
+    // (each 36 MP < 40 MP max_source_pixels, but aggregate 144 MP > 80 MP max_total_output_pixels).
+    let mut png = Vec::new();
+    let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(100, 100));
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("png");
+
+    let bomb_widths = [6_000, 6_001, 6_002, 6_003];
+    let parallel_err =
+        generate_webp_variants_with_limits(&png, &bomb_widths, 80, 0, ImageLimits::default())
+            .expect_err("multi-variant upscaling bomb must be rejected in render_all_parallel");
+    assert!(
+        matches!(parallel_err, ImageVariantError::LimitExceeded(ref m) if m.contains("aggregate output limit")),
+        "{parallel_err}"
+    );
+
+    let profile_err = crate::profile_webp_variants(&png, &bomb_widths, 80, 0)
+        .expect_err("multi-variant upscaling bomb must be rejected in profile_webp_variants");
+    assert!(
+        matches!(profile_err, ImageVariantError::LimitExceeded(ref m) if m.contains("aggregate output limit")),
+        "{profile_err}"
+    );
+}

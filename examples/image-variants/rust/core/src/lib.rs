@@ -23,8 +23,10 @@ use libwebp_sys::{
 use thiserror::Error;
 
 pub use crate::limits::{
-    DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_SOURCE_PIXELS, DEFAULT_MAX_VARIANTS, ImageLimits,
-    MAX_SOURCE_PIXELS_LIMIT, clamp_dimension_limit, clamp_source_pixels_limit,
+    DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_SOURCE_PIXELS, DEFAULT_MAX_TOTAL_OUTPUT_PIXELS,
+    DEFAULT_MAX_VARIANTS, ImageLimits, MAX_ALLOWED_VARIANTS, MAX_SOURCE_PIXELS_LIMIT,
+    MAX_TOTAL_OUTPUT_PIXELS_LIMIT, clamp_dimension_limit, clamp_max_variants_limit,
+    clamp_source_pixels_limit, clamp_total_output_pixels_limit,
 };
 
 /// Default target widths for responsive screenshot variants.
@@ -258,6 +260,7 @@ pub fn profile_webp_variants(
     let source = decode_once(input_bytes, limits)?;
     let decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
     let (source_width, source_height) = source.dimensions();
+    validate_target_variants(source_width, source_height, widths, limits)?;
 
     let mut variants = Vec::with_capacity(widths.len());
     let mut timings = Vec::with_capacity(widths.len());
@@ -435,6 +438,32 @@ pub(crate) fn validate_target_variant(
     }
 
     Ok(target_height)
+}
+
+/// Validates every requested target variant and rejects any batch whose aggregate `sum(target_pixels)`
+/// exceeds `limits.effective_max_total_output_pixels()` BEFORE allocating or resizing any output buffer.
+pub(crate) fn validate_target_variants(
+    source_width: u32,
+    source_height: u32,
+    widths: &[u32],
+    limits: ImageLimits,
+) -> Result<u64, ImageVariantError> {
+    let mut total_output_pixels: u64 = 0;
+    let max_total = limits.effective_max_total_output_pixels();
+
+    for &target_width in widths {
+        let target_height =
+            validate_target_variant(source_width, source_height, target_width, limits)?;
+        let target_pixels = u64::from(target_width).saturating_mul(u64::from(target_height));
+        total_output_pixels = total_output_pixels.saturating_add(target_pixels);
+        if total_output_pixels > max_total {
+            return Err(ImageVariantError::LimitExceeded(format!(
+                "aggregate output variants require {total_output_pixels} pixels, exceeding aggregate output limit {max_total}"
+            )));
+        }
+    }
+
+    Ok(total_output_pixels)
 }
 
 /// Resets `THREAD_RESIZER`'s internal scratch buffers when a single call needed more than

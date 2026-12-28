@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -11,6 +11,10 @@ use serde_json::{Value, json};
 
 use crate::auth::AuthGuard;
 use crate::module::{ReplyHold, SidecarModule};
+
+/// Reusable raw JSON `"null"` literal avoiding per-call parsing/allocation when `payload` is omitted.
+static NULL_RAW_PAYLOAD: LazyLock<Box<RawValue>> =
+    LazyLock::new(|| RawValue::from_string("null".to_owned()).expect("valid JSON null literal"));
 
 /// Protocol contract version verified by PHP's `SidecarTransport`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -300,10 +304,7 @@ impl ModuleRegistry {
             return Ok((WireResponse::Value(unknown), None));
         };
 
-        let raw_payload: &RawValue = match envelope.payload {
-            Some(raw) => raw,
-            None => serde_json::from_str("null")?,
-        };
+        let raw_payload: &RawValue = envelope.payload.unwrap_or(&NULL_RAW_PAYLOAD);
 
         if let Some(raw_fut) = module.handle_raw_held(action, raw_payload) {
             let (result, hold) = raw_fut.await;

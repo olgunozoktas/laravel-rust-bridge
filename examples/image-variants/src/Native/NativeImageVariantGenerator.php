@@ -32,6 +32,7 @@ final class NativeImageVariantGenerator implements ImageVariantGenerator
                 'max_source_height' => $this->validator->maxSourceHeight,
                 'max_source_pixels' => $this->validator->maxSourcePixels,
                 'max_variants' => $this->validator->maxVariants,
+                'max_total_output_pixels' => $this->validator->maxTotalOutputPixels,
             ]
             : null;
     }
@@ -105,6 +106,7 @@ final class NativeImageVariantGenerator implements ImageVariantGenerator
             || $validator->maxSourceWidth !== ImageVariantGenerator::MAX_DIMENSION
             || $validator->maxSourceHeight !== ImageVariantGenerator::MAX_DIMENSION
             || $validator->maxSourcePixels !== ImageInputValidator::DEFAULT_MAX_SOURCE_PIXELS
-            || $validator->maxVariants !== ImageInputValidator::DEFAULT_MAX_VARIANTS;
+            || $validator->maxVariants !== ImageInputValidator::DEFAULT_MAX_VARIANTS
+            || $validator->maxTotalOutputPixels !== ImageInputValidator::DEFAULT_MAX_TOTAL_OUTPUT_PIXELS;
     }
 }

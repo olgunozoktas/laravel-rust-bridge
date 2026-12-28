@@ -10,11 +10,8 @@ use std::sync::Arc;
 use laravel_rust_bridge_sidecar::{
     COMMON_USAGE, CommonOptions, MAX_LINE_BYTES, ModuleRegistry, serve_with_config,
 };
-use module::{AsyncFanoutModule, DEFAULT_MAX_INFLIGHT_JOBS};
+use module::{AsyncFanoutModule, DEFAULT_MAX_INFLIGHT_JOBS, MAX_INFLIGHT_JOBS_LIMIT};
 use serde_json::json;
-
-/// Highest value of `--max-inflight-jobs` (about 3.5 GB of task memory at about 350 bytes for each job).
-const MAX_INFLIGHT_JOBS_LIMIT: usize = 10_000_000;
 
 /// The options of this binary. `common.auth_token` is redacted in `Debug`.
 #[derive(Debug, PartialEq, Eq)]
