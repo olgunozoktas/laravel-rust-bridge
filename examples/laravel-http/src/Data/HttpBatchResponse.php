@@ -79,7 +79,9 @@ final readonly class HttpBatchResponse
             'headers' => $redactedHeaders,
             'body' => $this->body,
             'errorKind' => $this->errorKind,
-            'errorMessage' => $this->errorMessage,
+            'errorMessage' => $this->errorMessage !== null
+                ? HttpBatchRequest::redactUrlCredentials($this->errorMessage)
+                : null,
             'durationMs' => $this->durationMs,
         ];
     }

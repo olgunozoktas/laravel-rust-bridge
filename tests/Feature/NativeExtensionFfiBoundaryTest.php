@@ -15,7 +15,7 @@ beforeEach(function (): void {
 });
 
 it('returns the crate version as a string and the ABI version as an int', function (): void {
-    expect(laravel_rust_image_variants_version())->toBe('0.12.0')
+    expect(laravel_rust_image_variants_version())->toBe('0.13.0')
         ->and(laravel_rust_image_variants_abi_version())->toBe(1);
 });
 

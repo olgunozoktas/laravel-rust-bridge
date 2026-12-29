@@ -341,8 +341,13 @@ final class SidecarTransport implements SidecarPipelineInterface
      *
      * @throws SidecarTransportException
      */
-    private function decodeReply(string $rawLine, string $requestId, string $module, string $action): array
-    {
+    private function decodeReply(
+        #[\SensitiveParameter]
+        string $rawLine,
+        string $requestId,
+        string $module,
+        string $action,
+    ): array {
         try {
             $decoded = json_decode($rawLine, true, 512, JSON_THROW_ON_ERROR);
         } catch (JsonException $exception) {

@@ -67,6 +67,24 @@ pub const fn effective_write_timeout_ms(idle_ms: u64, cap_ms: u64) -> u64 {
     if cap_ms < idle_ms { cap_ms } else { idle_ms }
 }
 
+/// Computes the next [`LineBuf`] capacity capped at `max_bytes` so an unauthenticated oversized
+/// frame never triggers an 8 MiB doubled heap allocation (formally verified by AnTT).
+///
+/// @antt requires: needed >= 1 && max_bytes >= 1 && max_bytes <= 4194304 && needed <= max_bytes && current_cap <= max_bytes
+/// @antt ensures: result >= needed && result <= max_bytes
+#[must_use]
+pub const fn next_line_buf_capacity(current_cap: usize, needed: usize, max_bytes: usize) -> usize {
+    let doubled = current_cap * 2;
+    let capped = if doubled > max_bytes {
+        max_bytes
+    } else {
+        doubled
+    };
+    if needed > capped { needed } else { capped }
+}
+
+const _: () = assert!(MAX_LINE_BYTES == 4_194_304);
+
 /// Buffered reader that volatile-zeroizes consumed bytes immediately and scrubs its entire fixed
 /// heap buffer on [`Drop`] whenever sidecar shared-secret authentication is enabled.
 pub(super) struct ZeroizingBufReader<R> {
@@ -173,19 +191,31 @@ pub(super) struct LineBuf {
 impl LineBuf {
     pub(super) fn with_capacity(capacity: usize, zeroize: bool) -> Self {
         Self {
-            inner: Vec::with_capacity(capacity),
+            inner: Vec::with_capacity(capacity.min(MAX_LINE_BYTES)),
             zeroize,
         }
     }
 
     pub(super) fn extend_from_slice(&mut self, data: &[u8]) {
-        if self.zeroize && self.inner.len().saturating_add(data.len()) > self.inner.capacity() {
-            let needed = self.inner.len().saturating_add(data.len());
-            let new_cap = needed.max(self.inner.capacity().saturating_mul(2));
-            let mut new_buf = Vec::with_capacity(new_cap);
-            new_buf.extend_from_slice(&self.inner);
-            zeroize_bytes(&mut self.inner);
-            self.inner = new_buf;
+        if data.is_empty() {
+            return;
+        }
+        let needed = self.inner.len().saturating_add(data.len());
+        if needed > self.inner.capacity() {
+            let new_cap = if needed <= MAX_LINE_BYTES && self.inner.capacity() <= MAX_LINE_BYTES {
+                next_line_buf_capacity(self.inner.capacity(), needed, MAX_LINE_BYTES)
+            } else {
+                needed
+            };
+            if self.zeroize {
+                let mut new_buf = Vec::with_capacity(new_cap);
+                new_buf.extend_from_slice(&self.inner);
+                zeroize_bytes(&mut self.inner);
+                self.inner = new_buf;
+            } else {
+                self.inner
+                    .reserve_exact(new_cap.saturating_sub(self.inner.len()));
+            }
         }
         self.inner.extend_from_slice(data);
     }
@@ -214,21 +244,35 @@ impl Drop for LineBuf {
     }
 }
 
-/// Cancel-safe bounded NDJSON line reader into [`LineBuf`]: reads at most `max_remaining` bytes
+/// Outcome of one cancel-safe bounded NDJSON line read into [`LineBuf`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadLineOutcome {
+    /// Read `n` bytes (either terminating on `b'\n'` or hitting clean EOF).
+    Read(usize),
+    /// Frame exceeded `max_bytes` before terminating on `b'\n'`; `line_buf` never grew past `max_bytes`.
+    Exceeded,
+}
+
+/// Cancel-safe bounded NDJSON line reader into [`LineBuf`]: reads at most `max_bytes` total bytes
 /// up to and including `b'\n'`, volatile-zeroizing consumed slices in [`ZeroizingBufReader`] and
-/// any replaced backing buffer on [`LineBuf`] growth.
+/// any replaced backing buffer on [`LineBuf`] growth. Detects overflow once `line_buf` reaches
+/// `max_bytes` without `b'\n'` and another byte arrives, avoiding doubled allocations past `max_bytes`.
 async fn read_line_into<R: AsyncRead + Unpin>(
     reader: &mut ZeroizingBufReader<R>,
     line_buf: &mut LineBuf,
-    mut max_remaining: usize,
-) -> io::Result<usize> {
+    max_bytes: usize,
+) -> io::Result<ReadLineOutcome> {
     let mut total = 0usize;
-    while max_remaining > 0 {
+    loop {
+        let remaining = max_bytes.saturating_sub(line_buf.inner.len());
         let avail = reader.fill_buf().await?;
         if avail.is_empty() {
-            break;
+            return Ok(ReadLineOutcome::Read(total));
         }
-        let window = &avail[..avail.len().min(max_remaining)];
+        if remaining == 0 {
+            return Ok(ReadLineOutcome::Exceeded);
+        }
+        let window = &avail[..avail.len().min(remaining)];
         let (consume_len, found_nl) = match window.iter().position(|&b| b == b'\n') {
             Some(idx) => (idx + 1, true),
             None => (window.len(), false),
@@ -236,12 +280,13 @@ async fn read_line_into<R: AsyncRead + Unpin>(
         line_buf.extend_from_slice(&window[..consume_len]);
         Pin::new(&mut *reader).consume(consume_len);
         total += consume_len;
-        max_remaining -= consume_len;
         if found_nl {
-            break;
+            return Ok(ReadLineOutcome::Read(total));
+        }
+        if line_buf.inner.len() >= max_bytes && !reader.buffer().is_empty() {
+            return Ok(ReadLineOutcome::Exceeded);
         }
     }
-    Ok(total)
 }
 
 fn compute_write_timeout(
@@ -432,15 +477,15 @@ where
         }
 
         let mut read_bytes = line_buf.inner.len();
+        let mut frame_too_large = false;
         if !line_buf.inner.ends_with(b"\n") {
-            // Strictly cap frame allocation to MAX_LINE_BYTES + 1 before reading from the socket.
-            // `read_line_into` is cancel-safe under `tokio::select!`, zeroizes consumed/grown buffers,
-            // and never rejects oversized lines that split a multi-byte UTF-8 character at the byte limit.
-            let max_remaining = (MAX_LINE_BYTES + 1).saturating_sub(line_buf.inner.len());
+            // Strictly cap frame allocation to MAX_LINE_BYTES without ever allocating an 8 MiB
+            // doubled buffer. `read_line_into` is cancel-safe under `tokio::select!`, zeroizes
+            // consumed/grown buffers, and detects overflow BEFORE UTF-8 validation.
             let read_result = if drain_deadline.is_some() {
                 tokio::time::timeout(
                     read_timeout,
-                    read_line_into(&mut reader, &mut line_buf, max_remaining),
+                    read_line_into(&mut reader, &mut line_buf, MAX_LINE_BYTES),
                 )
                 .await
             } else {
@@ -475,13 +520,18 @@ where
                     }
                     res = tokio::time::timeout(
                         read_timeout,
-                        read_line_into(&mut reader, &mut line_buf, max_remaining),
+                        read_line_into(&mut reader, &mut line_buf, MAX_LINE_BYTES),
                     ) => res,
                 }
             };
 
-            read_bytes = match read_result {
-                Ok(Ok(bytes)) => bytes,
+            match read_result {
+                Ok(Ok(ReadLineOutcome::Read(bytes))) => {
+                    read_bytes = bytes;
+                }
+                Ok(Ok(ReadLineOutcome::Exceeded)) => {
+                    frame_too_large = true;
+                }
                 Ok(Err(error)) => {
                     if let Some(wt) = compute_write_timeout(
                         idle_timeout,
@@ -508,12 +558,12 @@ where
                     pending_holds.clear();
                     break;
                 }
-            };
+            }
         }
 
         // Enforce MAX_LINE_BYTES BEFORE UTF-8 validation so oversized frames splitting a multi-byte
         // UTF-8 sequence always produce `FRAME_TOO_LARGE`.
-        if line_buf.inner.len() > MAX_LINE_BYTES {
+        if frame_too_large || line_buf.inner.len() > MAX_LINE_BYTES {
             line_buf.clear();
             let response = RpcResponse::err(
                 String::new(),
@@ -533,7 +583,9 @@ where
             break;
         }
 
-        if read_bytes == 0 {
+        // Close cleanly on EOF OR on an unterminated NDJSON frame (missing trailing `\n`):
+        // never execute a truncated/partial frame if the peer dropped the connection mid-write.
+        if read_bytes == 0 || !line_buf.inner.ends_with(b"\n") {
             if let Some(wt) = compute_write_timeout(
                 idle_timeout,
                 authenticated,

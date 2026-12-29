@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Olgun\RustBridge\Sidecar;
 
+use Illuminate\Container\Container;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Foundation\Application;
 use InvalidArgumentException;
@@ -11,6 +12,7 @@ use Olgun\RustBridge\Contracts\SidecarPipelineInterface;
 use Olgun\RustBridge\Contracts\SidecarTransportInterface;
 use Olgun\RustBridge\Data\SidecarEndpointConfig;
 use Olgun\RustBridge\Support\CircuitBreakerTransport;
+use Olgun\RustBridge\Support\ContainerInspector;
 use Throwable;
 use WeakMap;
 
@@ -121,14 +123,7 @@ final class SidecarManager
             SidecarTransportInterface::class,
             SidecarPipelineInterface::class,
         ] as $abstract) {
-            if (! $this->app->resolved($abstract)) {
-                continue;
-            }
-            if (! method_exists($this->app, 'isShared') || ! $this->app->isShared($abstract)) {
-                continue;
-            }
-
-            $instance = $this->app->make($abstract);
+            $instance = ContainerInspector::sharedInstance($this->app, $abstract);
             if ($instance instanceof SidecarTransportInterface && ! in_array($instance, $disconnected, true)) {
                 $instance->disconnect();
                 $disconnected[] = $instance;
@@ -153,22 +148,13 @@ final class SidecarManager
             throw new InvalidArgumentException('Named sidecar connection cannot be empty.');
         }
 
-        $container = $app ?? $this->app;
+        $container = $this->resolveActiveApplication($app);
 
         if ($container !== $this->app) {
-            if ($name === 'default'
-                && $container->resolved(SidecarTransportInterface::class)
-                && method_exists($container, 'isShared')
-                && $container->isShared(SidecarTransportInterface::class)) {
-                $sandboxInstance = $container->make(SidecarTransportInterface::class);
-                $rootInstance = ($this->app->resolved(SidecarTransportInterface::class)
-                    && method_exists($this->app, 'isShared')
-                    && $this->app->isShared(SidecarTransportInterface::class))
-                    ? $this->app->make(SidecarTransportInterface::class)
-                    : null;
-
-                if ($sandboxInstance !== $rootInstance) {
-                    return $sandboxInstance;
+            if ($name === 'default') {
+                $sandboxOverride = $this->resolveDistinctSandboxTransport($container, SidecarTransportInterface::class);
+                if ($sandboxOverride !== null) {
+                    return $sandboxOverride;
                 }
             }
 
@@ -178,6 +164,16 @@ final class SidecarManager
             }
 
             $sandboxConfig = $this->resolveConfig($name, $container);
+            if ($name === 'default') {
+                $concreteAbstract = $sandboxConfig->circuitBreakerEnabled
+                    ? CircuitBreakerTransport::class
+                    : SidecarTransport::class;
+                $concreteOverride = $this->resolveDistinctSandboxTransport($container, $concreteAbstract);
+                if ($concreteOverride !== null) {
+                    return $concreteOverride;
+                }
+            }
+
             $rootConfig = $this->tryResolveRootConfig($name);
             if ($rootConfig !== null && $sandboxConfig->equals($rootConfig)) {
                 return $this->connection($name, $this->app);
@@ -218,7 +214,7 @@ final class SidecarManager
 
             if ($probeLive) {
                 try {
-                    $health = $this->connection($name)->call('system', 'health', [], idempotent: true);
+                    $health = $this->connection($name, $this->app)->call('system', 'health', [], idempotent: true);
                 } catch (Throwable $exception) {
                     $error = $exception->getMessage();
                 }
@@ -234,6 +230,29 @@ final class SidecarManager
         }
 
         return $results;
+    }
+
+    private function resolveActiveApplication(?Application $app): Application
+    {
+        if ($app !== null) {
+            return $app;
+        }
+
+        $active = Container::getInstance();
+
+        return $active instanceof Application ? $active : $this->app;
+    }
+
+    private function resolveDistinctSandboxTransport(Application $sandbox, string $abstract): ?SidecarTransportInterface
+    {
+        $sandboxInstance = ContainerInspector::sharedInstance($sandbox, $abstract);
+        if (! $sandboxInstance instanceof SidecarTransportInterface) {
+            return null;
+        }
+
+        $rootInstance = ContainerInspector::sharedInstance($this->app, $abstract);
+
+        return $sandboxInstance !== $rootInstance ? $sandboxInstance : null;
     }
 
     private function buildTransport(SidecarEndpointConfig $config): SidecarPipelineInterface
@@ -265,7 +284,7 @@ final class SidecarManager
 
         if ($container !== $this->app) {
             // Sandbox containers NEVER read or write root `$this->configs[$name]`.
-            // Sandbox config overrides take strict precedence; fall back only to boot-time register().
+            // Unmodified sandboxes inherit boot-time register(); revoking or setting a non-array fails closed.
             /** @var ConfigRepository $config */
             $config = $container->make('config');
 
@@ -289,10 +308,6 @@ final class SidecarManager
 
             if (is_array($raw)) {
                 return SidecarEndpointConfig::fromArray($raw);
-            }
-
-            if (isset($this->registeredConfigs[$name])) {
-                return $this->registeredConfigs[$name];
             }
 
             throw new InvalidArgumentException(sprintf(

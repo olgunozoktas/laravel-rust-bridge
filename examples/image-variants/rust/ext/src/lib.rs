@@ -22,16 +22,24 @@ use ext_php_rs::types::{ZendHashTable, Zval};
 /// Increment whenever exported function signatures or return array shapes change incompatibly.
 pub const ABI_VERSION: i64 = 1;
 
-/// Returns the compiled extension crate version (e.g. `"0.11.0"`).
+/// Returns the compiled extension crate version (e.g. `"0.13.0"`).
 #[php_function]
-pub fn laravel_rust_image_variants_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+pub fn laravel_rust_image_variants_version() -> PhpResult<&'static str> {
+    catch_unwind(|| env!("CARGO_PKG_VERSION")).map_err(|_| {
+        PhpException::from_message(
+            "PROCESSING_ERROR: unexpected panic inside native Rust extension".to_owned(),
+        )
+    })
 }
 
 /// Returns the integer ABI contract version supported by this compiled extension.
 #[php_function]
-pub fn laravel_rust_image_variants_abi_version() -> i64 {
-    ABI_VERSION
+pub fn laravel_rust_image_variants_abi_version() -> PhpResult<i64> {
+    catch_unwind(|| ABI_VERSION).map_err(|_| {
+        PhpException::from_message(
+            "PROCESSING_ERROR: unexpected panic inside native Rust extension".to_owned(),
+        )
+    })
 }
 
 /// Decodes screenshot bytes once and returns lossy WebP variants for all requested widths.
