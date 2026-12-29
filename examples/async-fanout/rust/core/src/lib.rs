@@ -132,6 +132,9 @@ pub async fn run_simulated_io_jobs(
     let effective_speedup_x = sequential_equivalent_ms / wall_ms.max(0.001);
     let jobs_per_second = (completed as f64) / (wall_ms / 1000.0).max(0.000_001);
 
+    // Mask to 63 bits so JSON deserialization into PHP's signed 64-bit `int` never overflows to float.
+    let checksum = checksum & (i64::MAX as u64);
+
     Ok(FanoutReport {
         completed_jobs: completed,
         delay_ms,
@@ -318,6 +321,11 @@ mod tests {
         );
         assert!(report.effective_speedup_x > 500.0);
         assert!(report.rss_peak_mb > 0.0);
+        assert!(
+            report.checksum <= i64::MAX as u64,
+            "checksum {} must fit in signed 64-bit PHP int",
+            report.checksum
+        );
     }
 
     #[tokio::test]

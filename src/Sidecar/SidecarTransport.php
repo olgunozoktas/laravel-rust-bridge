@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Olgun\RustBridge\Sidecar;
 
+use Closure;
 use InvalidArgumentException;
 use JsonException;
 use Olgun\RustBridge\Contracts\SidecarPipelineInterface;
@@ -39,6 +40,12 @@ final class SidecarTransport implements SidecarPipelineInterface
 
     /** Server error codes that the sidecar may send with an empty `id` before closing the connection. */
     private const REQUEST_REJECTION_CODES = ['MALFORMED_JSON', 'FRAME_TOO_LARGE', 'INVALID_REQUEST_ID', 'RESPONSE_TOO_LARGE'];
+
+    /** Reusable error-handler closure shared across exchanges (zero per-RPC allocations, zero GC cycles). */
+    private static ?Closure $ioErrorHandler = null;
+
+    /** Latest stream warning captured inside the active exchange(). */
+    private static ?string $lastIoWarning = null;
 
     /** @var resource|null */
     private $stream = null;
@@ -479,13 +486,15 @@ final class SidecarTransport implements SidecarPipelineInterface
         $writtenTotal = 0;
         $line = '';
         $chunks = 0;
-        $ioWarning = null;
 
-        set_error_handler(static function (int $severity, string $message) use (&$ioWarning): bool {
-            $ioWarning = $message;
+        self::$ioErrorHandler ??= static function (int $severity, string $message): bool {
+            self::$lastIoWarning = $message;
 
             return true;
-        });
+        };
+        $previousIoWarning = self::$lastIoWarning;
+        self::$lastIoWarning = null;
+        set_error_handler(self::$ioErrorHandler);
 
         try {
             // Bounded 64 KiB monotonic write loop: eliminates O(N^2) substr() copies and respects $deadlineNs.
@@ -501,7 +510,7 @@ final class SidecarTransport implements SidecarPipelineInterface
                     ? $frame
                     : substr($frame, $writtenTotal, $sliceLen);
 
-                $chunkWritten = $this->writeSliceWithEintrRetry($stream, $slice, $deadlineNs, $module, $action, $ioWarning);
+                $chunkWritten = $this->writeSliceWithEintrRetry($stream, $slice, $deadlineNs, $module, $action);
                 if ($chunkWritten === false || $chunkWritten === 0) {
                     $meta = stream_get_meta_data($stream);
                     $this->disconnect();
@@ -537,7 +546,7 @@ final class SidecarTransport implements SidecarPipelineInterface
                     $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
                 }
 
-                $chunk = $this->readChunkWithEintrRetry($stream, self::READ_CHUNK_BYTES + 1, $deadlineNs, $module, $action, $ioWarning);
+                $chunk = $this->readChunkWithEintrRetry($stream, self::READ_CHUNK_BYTES + 1, $deadlineNs, $module, $action);
                 if ($chunk === false) {
                     $meta = stream_get_meta_data($stream);
                     $this->disconnect();
@@ -585,6 +594,7 @@ final class SidecarTransport implements SidecarPipelineInterface
             }
         } finally {
             restore_error_handler();
+            self::$lastIoWarning = $previousIoWarning;
             if ($this->timeoutDirty && is_resource($this->stream) && $this->stream === $stream) {
                 $this->applyFullReadTimeout($stream);
                 $this->timeoutDirty = false;
@@ -607,17 +617,16 @@ final class SidecarTransport implements SidecarPipelineInterface
         int $deadlineNs,
         string $module,
         string $action,
-        ?string &$ioWarning,
     ): int|false {
         while (true) {
-            $ioWarning = null;
+            self::$lastIoWarning = null;
             $written = fwrite($stream, $slice);
 
             if ($written !== false && $written > 0) {
                 return $written;
             }
 
-            if (PipelinedExchange::isInterruptedSystemCall($ioWarning)) {
+            if (PipelinedExchange::isInterruptedSystemCall(self::$lastIoWarning)) {
                 $this->timeoutDirty = true;
                 $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
 
@@ -641,17 +650,16 @@ final class SidecarTransport implements SidecarPipelineInterface
         int $deadlineNs,
         string $module,
         string $action,
-        ?string &$ioWarning,
     ): string|false {
         while (true) {
-            $ioWarning = null;
+            self::$lastIoWarning = null;
             $chunk = fgets($stream, $maxLength);
 
             if ($chunk !== false) {
                 return $chunk;
             }
 
-            if (PipelinedExchange::isInterruptedSystemCall($ioWarning)) {
+            if (PipelinedExchange::isInterruptedSystemCall(self::$lastIoWarning)) {
                 $this->timeoutDirty = true;
                 $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
 

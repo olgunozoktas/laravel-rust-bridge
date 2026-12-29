@@ -132,8 +132,22 @@ Command: `php benchmarks/run_all.php --iterations=30 --warmup=5 --effort=2 --pro
 
 ---
 
+## 6. Wave 46 (`v0.14.0`) Hot-Path Microbenchmarks (Linux `x86_64`)
+
+Measured on Linux `x86_64` (PHP `8.3.6`, Rust `1.100.0 --release`, 2026-12-29):
+
+| Microbenchmark | Before (`v0.13.0`) | After (`v0.14.0`) | Speedup / Delta |
+| --- | ---: | ---: | --- |
+| **`zeroize_slice` (`4 MiB` max frame buffer, 200 iters, 20 warmup)** | `2,105.03 µs` mean (`2,925.35 µs` p95, `1.99 GB/s`) | **`265.50 µs` mean (`323.24 µs` p95, `15.80 GB/s`)** | **`7.93x` mean** (`9.05x` p95) |
+| **`zeroize_slice` (`64 KiB` conn buffer, 2,000 iters, 100 warmup)** | `28.15 µs` mean (`35.50 µs` p95, `2.33 GB/s`) | **`4.07 µs` mean (`3.51 µs` p95, `16.11 GB/s`)** | **`6.92x` mean** (`10.11x` p95) |
+| **Opaque `RGBA8 → RGB8` (`1920x1080` PNG color_type=6 → `[768, 960, 1536]`, `effort = 4`, 15 iters)** | `260.41 ms` (`v0.13.0`) · `183.49 ms` (uncompacted A/B, `117,646 B`) | **`171.13 ms` (`117,412 B`, `-25%` pixel RAM)** | **`1.52x` vs `v0.13.0`** · **`1.07x` A/B** |
+| **Opaque `RGBA8 → RGB8` (`effort = 2`, 15 iters)** | `101.38 ms` (`v0.13.0`) · `99.57 ms` (uncompacted A/B, `124,312 B`) | **`98.06 ms` (`124,080 B`, `-25%` pixel RAM)** | **`1.03x` vs `v0.13.0`** · **`1.02x` A/B** |
+| **`SidecarTransport` error-handler hook (`100k` RPC cycles)** | `22.33 ms` (`0.223 µs/call`, per-RPC closure + ref-cell) | **`9.96 ms` (`0.100 µs/call`, cached static closure)** | **`2.24x` faster** (`0` per-RPC allocs) |
+| **Persistent TCP `system.health` RTT (`20k` calls, 2k warmup)** | `144.36 µs` mean (`54.75 µs` median) | **`131.14 µs` mean** (`70.37 µs` Unix mean, `52.58 µs` median) | **`-9.2%` TCP mean RTT** |
+
+---
+
 ## Measurements Not Collected
 
-- **Linux x86_64 / arm64 PHP 8.4 production numbers:** All measurements above ran on macOS `arm64`. The same benchmark commands run unchanged on Linux.
 - **Live Redis + Laravel Horizon multi-worker throughput:** Horizon job classes and `tags()` were verified with `dispatch_sync`; live multi-worker Redis/Horizon saturation was not measured.
 - **100,000 PHP Fibers run:** Stopped PHP Fibers at `10,000` jobs (`168 MB`) to avoid OOM (~`1.74 GB` projected) inside a standard `512M` PHP process.

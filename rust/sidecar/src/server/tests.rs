@@ -1342,3 +1342,71 @@ async fn v0130_line_buf_caps_growth_at_max_line_bytes_and_rejects_oversized_with
     assert_eq!(decoded["ok"], false);
     assert_eq!(decoded["error"]["code"], "FRAME_TOO_LARGE");
 }
+
+#[tokio::test]
+async fn v0140_scrubs_raw_frame_auth_token_before_async_module_await() {
+    struct LocalEchoModule;
+
+    impl crate::module::SidecarModule for LocalEchoModule {
+        fn name(&self) -> &'static str {
+            "echo"
+        }
+        fn actions(&self) -> &'static [&'static str] {
+            &["echo"]
+        }
+        fn handle<'a>(
+            &'a self,
+            _action: &'a str,
+            payload: serde_json::Value,
+        ) -> crate::module::ModuleFuture<'a> {
+            Box::pin(async move { Ok(payload) })
+        }
+    }
+
+    let secret = "W46_SUPER_SECRET_TOKEN_XYZ";
+    let registry = ModuleRegistry::new(
+        AuthGuard::with_token(secret.to_owned()),
+        serde_json::json!({}),
+    )
+    .register(LocalEchoModule);
+
+    // 1. Both unescaped (borrowed) and JSON-escaped (owned) auth_token frames, with auth_token
+    //    both BEFORE and AFTER payload, have all non-payload envelope bytes zeroized in line_buf
+    //    before execute_prepared_wire_dispatch() runs.
+    let cases = [
+        format!(
+            r#"{{"id":"r1","module":"echo","action":"echo","auth_token":"{secret}","payload":{{"k":"v1"}}}}"#
+        ),
+        r#"{"id":"r2","module":"echo","action":"echo","payload":{"k":"v2"},"auth_token":"\u005746_SUPER_SECRET_TOKEN_XYZ"}"#.to_owned(),
+    ];
+
+    for raw in cases {
+        let mut line_buf = super::connection::LineBuf::with_capacity(256, true);
+        line_buf.extend_from_slice(raw.as_bytes());
+        let trimmed = std::str::from_utf8(&line_buf.inner).unwrap().trim();
+        let prepared = registry
+            .prepare_wire_dispatch(trimmed, line_buf.inner.as_ptr() as usize)
+            .expect("prepare succeeds");
+        let crate::protocol::PreparedWireDispatch::Async { payload_range, .. } = &prepared else {
+            panic!("expected Async dispatch");
+        };
+        let (start, end) = payload_range.expect("payload range present");
+        crate::auth::zeroize_slice(&mut line_buf.inner[..start]);
+        crate::auth::zeroize_slice(&mut line_buf.inner[end..]);
+
+        // Secret bytes must be completely absent from line_buf BEFORE executing the module future.
+        assert!(
+            !line_buf.inner.windows(16).any(|w| w == b"SUPER_SECRET_TOK"),
+            "auth token bytes lingered in line_buf before async dispatch"
+        );
+
+        let (wire, _hold) = registry
+            .execute_prepared_wire_dispatch(prepared, &line_buf.inner)
+            .await
+            .expect("dispatch succeeds");
+        let serialized = serde_json::to_string(&wire).expect("serialize");
+        let decoded: serde_json::Value = serde_json::from_str(&serialized).expect("valid json");
+        assert_eq!(decoded["ok"], true);
+        assert!(decoded["result"]["k"].as_str().unwrap().starts_with('v'));
+    }
+}

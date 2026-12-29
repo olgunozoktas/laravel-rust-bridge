@@ -80,8 +80,16 @@ fn pixel_count_cannot_overflow_with_the_largest_sides() {
         ..ImageLimits::default()
     };
 
-    // u32::MAX * u32::MAX fits in u64, so the check compares the exact product.
-    assert!(limits.check_dimensions(u32::MAX, u32::MAX).is_ok());
+    // Extreme limits clamp consistently to MAX_DIMENSION and MAX_SOURCE_PIXELS_LIMIT without overflow.
+    assert!(
+        limits
+            .check_dimensions(MAX_DIMENSION, MAX_DIMENSION)
+            .is_ok()
+    );
+    assert!(matches!(
+        limits.check_dimensions(u32::MAX, u32::MAX),
+        Err(ImageVariantError::LimitExceeded(_))
+    ));
 }
 
 #[test]

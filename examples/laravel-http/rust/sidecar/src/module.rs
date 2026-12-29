@@ -161,10 +161,43 @@ impl LaravelHttpModule {
             }
         };
 
-        let raw = serde_json::value::to_raw_value(&output).map_err(|error| RpcError {
-            code: "SERIALIZATION_ERROR".to_owned(),
-            message: format!("failed to serialize batch output: {error}"),
-        });
+        // Pre-size the JSON buffer from total body and metadata lengths to avoid ~15 geometric-growth
+        // Vec reallocations/copies on multi-megabyte HTTP batch responses.
+        let estimated_bytes: usize = output
+            .responses
+            .iter()
+            .map(|r| {
+                let header_bytes: usize = r
+                    .headers
+                    .iter()
+                    .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(8))
+                    .sum();
+                r.body
+                    .as_deref()
+                    .map_or(0, str::len)
+                    .saturating_add(r.url.len())
+                    .saturating_add(header_bytes)
+                    .saturating_add(192)
+            })
+            .sum::<usize>()
+            .saturating_add(128);
+
+        let mut json_buf = Vec::with_capacity(estimated_bytes);
+        let raw = serde_json::to_writer(&mut json_buf, &output)
+            .map_err(|error| RpcError {
+                code: "SERIALIZATION_ERROR".to_owned(),
+                message: format!("failed to serialize batch output: {error}"),
+            })
+            .and_then(|()| {
+                let json_str = String::from_utf8(json_buf).map_err(|error| RpcError {
+                    code: "SERIALIZATION_ERROR".to_owned(),
+                    message: format!("serialized batch output was not valid UTF-8: {error}"),
+                })?;
+                RawValue::from_string(json_str).map_err(|error| RpcError {
+                    code: "SERIALIZATION_ERROR".to_owned(),
+                    message: format!("failed to wrap serialized batch output: {error}"),
+                })
+            });
         (raw, Some(ReplyHold::new(hold)))
     }
 }

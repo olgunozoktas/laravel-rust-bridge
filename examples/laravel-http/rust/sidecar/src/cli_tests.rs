@@ -176,3 +176,65 @@ fn v070_validates_timeout_ms_and_connect_timeout_ms_ranges() {
         assert!(parse_args(strings(&[flag, &max_ok]), &no_env).is_ok());
     }
 }
+
+#[test]
+fn v0140_validates_user_agent_zero_response_bytes_and_policy_flags() {
+    // Reject CR/LF/NUL and invalid HTTP header value bytes in --user-agent.
+    for bad_ua in [
+        "Bad\r\nX-Injected: 1",
+        "Bad\nAgent",
+        "Bad\rAgent",
+        "Bad\0Agent",
+        "Bad\x7fAgent",
+    ] {
+        let err = parse_args(strings(&["--user-agent", bad_ua]), &no_env)
+            .expect_err("invalid --user-agent must fail");
+        assert!(
+            err.contains("invalid --user-agent value"),
+            "unexpected error for {bad_ua:?}: {err}"
+        );
+    }
+
+    // Reject --max-response-bytes 0 and non-numeric values.
+    for bad_bytes in ["0", "-1", "abc"] {
+        let err = parse_args(strings(&["--max-response-bytes", bad_bytes]), &no_env)
+            .expect_err("invalid --max-response-bytes must fail");
+        assert!(
+            err.contains("expected a byte count above 0"),
+            "unexpected error for {bad_bytes}: {err}"
+        );
+    }
+
+    // Reject leading dot and empty DNS labels in --allowed-hosts.
+    for bad_host in [".example.com", "*..example.com", "api..example.com"] {
+        let err = parse_args(strings(&["--allowed-hosts", bad_host]), &no_env)
+            .expect_err("invalid --allowed-hosts pattern must fail");
+        assert!(
+            err.contains("invalid host pattern"),
+            "unexpected error for {bad_host}: {err}"
+        );
+    }
+
+    // Validate --max-batch-timeout-ms and --max-response-headers-bytes.
+    let too_high_batch = (bridge_laravel_http::MAX_BATCH_TIMEOUT_MS + 1).to_string();
+    for bad in ["0", too_high_batch.as_str(), "nope"] {
+        assert!(parse_args(strings(&["--max-batch-timeout-ms", bad]), &no_env).is_err());
+    }
+    for bad in ["0", "-5", "nope"] {
+        assert!(parse_args(strings(&["--max-response-headers-bytes", bad]), &no_env).is_err());
+    }
+
+    let Ok(Command::Run(config)) = parse_args(
+        strings(&[
+            "--max-batch-timeout-ms",
+            "45000",
+            "--max-response-headers-bytes",
+            "16384",
+        ]),
+        &no_env,
+    ) else {
+        panic!("expected Run");
+    };
+    assert_eq!(config.max_batch_timeout_ms, 45_000);
+    assert_eq!(config.max_response_headers_bytes, 16_384);
+}

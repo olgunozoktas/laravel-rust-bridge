@@ -22,15 +22,16 @@ final class AsyncFanoutServiceProvider extends ServiceProvider
 
     public function boot(BridgeManager $bridge): void
     {
-        /** @var ConfigRepository $config */
-        $config = $this->app->make('config');
-        $connection = (string) $config->get('rust_bridge.async_fanout.sidecar_connection', 'default');
-
         $bridge->registerSidecarModule(new SidecarModuleDefinition(
             name: self::MODULE_NAME,
             factory: static fn (Application $app, SidecarTransportInterface $transport): object => new TokioConcurrentTaskRunner($transport),
             contract: ConcurrentTaskRunner::class,
-            sidecarConnection: $connection,
+            sidecarConnection: static function (Application $app): string {
+                /** @var ConfigRepository $cfg */
+                $cfg = $app->make('config');
+
+                return (string) $cfg->get('rust_bridge.async_fanout.sidecar_connection', 'default');
+            },
             package: 'examples/async-fanout',
         ));
     }

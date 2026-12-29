@@ -19,6 +19,7 @@ final readonly class HttpBatchRequest
         public string $method = 'GET',
         #[\SensitiveParameter]
         public array $headers = [],
+        #[\SensitiveParameter]
         public ?string $body = null,
         public ?string $contentType = null,
         public ?int $timeoutMs = null,
@@ -84,6 +85,7 @@ final readonly class HttpBatchRequest
         string $key,
         #[\SensitiveParameter]
         string $url,
+        #[\SensitiveParameter]
         array $payload,
         #[\SensitiveParameter]
         array $headers = [],
@@ -256,8 +258,18 @@ final readonly class HttpBatchRequest
                 continue;
             }
 
-            if ($ch === ' ' || $ch === "\t" || $ch === '/' || $ch === '?' || $ch === '#') {
+            if ($ch === ' ' || $ch === "\t") {
                 break;
+            }
+
+            if ($ch === '/' || $ch === '?' || $ch === '#') {
+                if ($sawAt) {
+                    break;
+                }
+                $idx++;
+                $end = $idx;
+
+                continue;
             }
 
             if ($idx + 3 <= $limit && substr($text, $idx, 3) === '://') {

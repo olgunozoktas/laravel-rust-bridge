@@ -28,9 +28,20 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     black_box(diff) == 0
 }
 
-/// Volatile-zeroizes a mutable byte slice in place so secrets do not linger in heap memory.
+/// Volatile-zeroizes a mutable byte slice in place using word-sized volatile stores for the
+/// aligned interior and byte-sized volatile stores for unaligned prefix/suffix bytes, so secrets
+/// do not linger in heap memory while maximizing memory bandwidth on multi-MiB frames.
 pub(crate) fn zeroize_slice(buf: &mut [u8]) {
-    for byte in buf.iter_mut() {
+    // SAFETY: `usize` has no invalid bit patterns and `align_to_mut` guarantees proper alignment
+    // and non-overlapping disjoint sub-slices covering every byte of `buf`.
+    let (prefix, words, suffix) = unsafe { buf.align_to_mut::<usize>() };
+    for byte in prefix {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    for word in words {
+        unsafe { std::ptr::write_volatile(word, 0) };
+    }
+    for byte in suffix {
         unsafe { std::ptr::write_volatile(byte, 0) };
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
@@ -223,5 +234,28 @@ mod tests {
         let from_with = AuthGuard::with_token("\n secret-token \t".to_owned());
         assert!(from_with.verify(Some("secret-token")));
         assert!(!from_with.verify(Some("\n secret-token \t")));
+    }
+
+    #[test]
+    fn v0140_zeroize_slice_clears_aligned_and_unaligned_buffers() {
+        for len in [0usize, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 4097] {
+            let mut buf = vec![0xA5u8; len + 16];
+            for offset in 0..=8usize.min(buf.len().saturating_sub(len)) {
+                buf.fill(0xA5);
+                zeroize_slice(&mut buf[offset..offset + len]);
+                assert!(
+                    buf[..offset].iter().all(|&b| b == 0xA5),
+                    "prefix sentinel disturbed for len={len}, offset={offset}"
+                );
+                assert!(
+                    buf[offset..offset + len].iter().all(|&b| b == 0),
+                    "target slice not zeroized for len={len}, offset={offset}"
+                );
+                assert!(
+                    buf[offset + len..].iter().all(|&b| b == 0xA5),
+                    "suffix sentinel disturbed for len={len}, offset={offset}"
+                );
+            }
+        }
     }
 }

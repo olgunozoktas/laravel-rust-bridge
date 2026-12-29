@@ -368,13 +368,25 @@ fn decode_once(
         .map_err(|error| ImageVariantError::Decode(error.to_string()))?;
 
     // Use `into_rgb8`/`into_rgba8` so RGB8/RGBA8 decodes move ownership with zero pixel copy.
+    // Screenshots (macOS/Chrome/Playwright) are frequently saved as 32-bit RGBA8 with alpha == 255
+    // on every pixel; compacting fully opaque RGBA8 in place to RGB8 cuts resize work by 25% and
+    // lets libwebp skip lossless alpha plane compression without allocating a second pixel buffer.
     let source = if decoded.color().has_alpha() {
         let rgba = decoded.into_rgba8();
         let (width, height) = rgba.dimensions();
-        DecodedPixels::Rgba {
-            width,
-            height,
-            data: rgba.into_raw(),
+        let raw = rgba.into_raw();
+        if is_fully_opaque_rgba(&raw) {
+            DecodedPixels::Rgb {
+                width,
+                height,
+                data: compact_rgba_to_rgb_in_place(raw),
+            }
+        } else {
+            DecodedPixels::Rgba {
+                width,
+                height,
+                data: raw,
+            }
         }
     } else {
         let rgb = decoded.into_rgb8();
@@ -390,6 +402,32 @@ fn decode_once(
     limits.check_dimensions(source_width, source_height)?;
 
     Ok(source)
+}
+
+/// Returns `true` when every pixel in an RGBA8 buffer has `alpha == 255`, scanning 4 pixels
+/// (16 bytes) per step with bitwise AND so LLVM auto-vectorizes the check on SSE2/AVX2/NEON.
+fn is_fully_opaque_rgba(rgba: &[u8]) -> bool {
+    let (chunks, rem) = rgba.as_chunks::<16>();
+    for c in chunks {
+        if (c[3] & c[7] & c[11] & c[15]) != 255 {
+            return false;
+        }
+    }
+    rem.as_chunks::<4>().0.iter().all(|px| px[3] == 255)
+}
+
+/// Compacts a tightly packed RGBA8 buffer in place to RGB8 (25% smaller, zero extra allocation).
+fn compact_rgba_to_rgb_in_place(mut rgba: Vec<u8>) -> Vec<u8> {
+    let pixel_count = rgba.len() / 4;
+    for i in 0..pixel_count {
+        let src = i * 4;
+        let dst = i * 3;
+        rgba[dst] = rgba[src];
+        rgba[dst + 1] = rgba[src + 1];
+        rgba[dst + 2] = rgba[src + 2];
+    }
+    rgba.truncate(pixel_count * 3);
+    rgba
 }
 
 /// Holds the thread's scratch buffer and shrinks it to [`MAX_RETAINED_SCRATCH_BYTES`] when dropped (RAII guard).
@@ -434,10 +472,10 @@ pub(crate) fn validate_target_variant(
 
     let target_height = proportional_height(source_width, source_height, target_width);
     let target_pixels = u64::from(target_width).saturating_mul(u64::from(target_height));
-    if target_pixels > limits.max_source_pixels {
+    let max_pixels = limits.effective_max_source_pixels();
+    if target_pixels > max_pixels {
         return Err(ImageVariantError::LimitExceeded(format!(
-            "variant {target_width}x{target_height} has {target_pixels} pixels, exceeding pixel limit {}",
-            limits.max_source_pixels
+            "variant {target_width}x{target_height} has {target_pixels} pixels, exceeding pixel limit {max_pixels}"
         )));
     }
 
@@ -1160,5 +1198,87 @@ mod tests {
             matches!(profile_err, Err(ImageVariantError::LimitExceeded(_))),
             "profile_webp_variants must also fail pre-decode with LimitExceeded, got: {profile_err:?}"
         );
+    }
+
+    #[test]
+    fn v0140_compacts_opaque_rgba8_to_rgb8_and_clamps_effective_limits() {
+        // Perf-4: Fully opaque RGBA8 PNG compacts in place to Rgb8 without extra allocation,
+        // while semi-transparent RGBA8 stays Rgba8 and preserves alpha.
+        let mut opaque_img = RgbaImage::new(64, 36);
+        for (x, y, px) in opaque_img.enumerate_pixels_mut() {
+            *px = Rgba([(x * 3) as u8, (y * 5) as u8, ((x + y) * 2) as u8, 255]);
+        }
+        let mut opaque_png = Vec::new();
+        DynamicImage::ImageRgba8(opaque_img)
+            .write_to(&mut Cursor::new(&mut opaque_png), ImageFormat::Png)
+            .expect("encode opaque RGBA PNG");
+
+        let decoded_opaque =
+            decode_once(&opaque_png, &[32], ImageLimits::default()).expect("decode opaque RGBA");
+        assert!(
+            !decoded_opaque.has_alpha(),
+            "fully opaque RGBA8 PNG should compact to Rgb8 fast path"
+        );
+        assert_eq!(decoded_opaque.raw().len(), 64 * 36 * 3);
+
+        let batch = generate_webp_variants_with_effort(&opaque_png, &[32], 80, 2)
+            .expect("encode opaque compacted variants");
+        assert_eq!(batch.variants.len(), 1);
+        assert_eq!(batch.variants[0].width, 32);
+
+        let mut semi_img = RgbaImage::new(64, 36);
+        for (x, y, px) in semi_img.enumerate_pixels_mut() {
+            let a = if x == 63 && y == 35 { 128 } else { 255 };
+            *px = Rgba([(x * 3) as u8, (y * 5) as u8, ((x + y) * 2) as u8, a]);
+        }
+        let mut semi_png = Vec::new();
+        DynamicImage::ImageRgba8(semi_img)
+            .write_to(&mut Cursor::new(&mut semi_png), ImageFormat::Png)
+            .expect("encode semi-transparent RGBA PNG");
+
+        let decoded_semi =
+            decode_once(&semi_png, &[32], ImageLimits::default()).expect("decode semi RGBA");
+        assert!(
+            decoded_semi.has_alpha(),
+            "semi-transparent RGBA8 PNG must retain alpha channel"
+        );
+        assert_eq!(decoded_semi.raw().len(), 64 * 36 * 4);
+
+        // F7: Extreme ImageLimits values clamp consistently via effective getters.
+        let extreme = ImageLimits {
+            max_input_bytes: usize::MAX,
+            max_source_width: u32::MAX,
+            max_source_height: u32::MAX,
+            max_source_pixels: u64::MAX,
+            max_variants: usize::MAX,
+            max_total_output_pixels: u64::MAX,
+        };
+        assert_eq!(extreme.effective_max_source_width(), MAX_DIMENSION);
+        assert_eq!(extreme.effective_max_source_height(), MAX_DIMENSION);
+        assert_eq!(
+            extreme.effective_max_source_pixels(),
+            MAX_SOURCE_PIXELS_LIMIT
+        );
+        assert_eq!(extreme.effective_max_variants(), MAX_ALLOWED_VARIANTS);
+        assert_eq!(
+            extreme.effective_max_total_output_pixels(),
+            MAX_TOTAL_OUTPUT_PIXELS_LIMIT
+        );
+        assert!(extreme.check_dimensions(MAX_DIMENSION + 1, 10).is_err());
+        assert!(extreme.check_dimensions(10, MAX_DIMENSION + 1).is_err());
+
+        let zeroed = ImageLimits {
+            max_input_bytes: 0,
+            max_source_width: 0,
+            max_source_height: 0,
+            max_source_pixels: 0,
+            max_variants: 0,
+            max_total_output_pixels: 0,
+        };
+        assert_eq!(zeroed.effective_max_source_width(), 0);
+        assert_eq!(zeroed.effective_max_source_height(), 0);
+        assert_eq!(zeroed.effective_max_source_pixels(), 0);
+        assert_eq!(zeroed.effective_max_variants(), 0);
+        assert_eq!(zeroed.effective_max_total_output_pixels(), 0);
     }
 }

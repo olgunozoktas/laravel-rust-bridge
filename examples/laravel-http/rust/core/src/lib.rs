@@ -152,9 +152,9 @@ fn default_method() -> String {
 
 /// Typed outcome for one request in the batch.
 ///
-/// Implements a manual [`fmt::Debug`] that redacts URL userinfo credentials and sensitive response
-/// header values (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`,
-/// `*token*`, `*secret*`, `*key*`) as `"[REDACTED]"`.
+/// Implements a manual [`fmt::Debug`] that redacts URL userinfo credentials in `url` and
+/// `error_message` and sensitive response header values (`authorization`, `proxy-authorization`,
+/// `cookie`, `set-cookie`, `x-api-key`, `*token*`, `*secret*`, `*key*`) as `"[REDACTED]"`.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct HttpBatchItemResponse {
     pub key: String,
@@ -172,6 +172,10 @@ impl fmt::Debug for HttpBatchItemResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let safe_url = policy::redact_url_credentials(&self.url);
         let redacted_headers = redact_headers_for_debug(&self.headers);
+        let safe_error_message = self
+            .error_message
+            .as_deref()
+            .map(|m| policy::scrub_error_credentials(m, "", ""));
 
         f.debug_struct("HttpBatchItemResponse")
             .field("key", &self.key)
@@ -181,7 +185,7 @@ impl fmt::Debug for HttpBatchItemResponse {
             .field("headers", &redacted_headers)
             .field("body", &self.body)
             .field("error_kind", &self.error_kind)
-            .field("error_message", &self.error_message)
+            .field("error_message", &safe_error_message)
             .field("duration_ms", &self.duration_ms)
             .finish()
     }
@@ -1375,5 +1379,45 @@ mod tests {
         assert!(rendered.contains("application/json"));
         assert!(rendered.contains("resp-visible-77"));
         assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn v0140_http_batch_item_response_debug_redacts_error_message_credentials() {
+        let response = HttpBatchItemResponse {
+            key: "err-item".to_owned(),
+            ok: false,
+            status: None,
+            url: "https://api.example.com/v1".to_owned(),
+            headers: BTreeMap::new(),
+            body: None,
+            error_kind: Some("connect".to_owned()),
+            error_message: Some(
+                "error sending request for https://alice:ERR_MSG_SECRET_PW@api.example.com/v1 and https://bob:8080 /slash_pw@internal.svc/v2"
+                    .to_owned(),
+            ),
+            duration_ms: 4.2,
+        };
+
+        let rendered = format!("{response:?}");
+        assert!(
+            !rendered.contains("ERR_MSG_SECRET_PW"),
+            "Debug leaked error_message secret: {rendered}"
+        );
+        assert!(
+            !rendered.contains("slash_pw"),
+            "Debug leaked space+slash secret: {rendered}"
+        );
+        assert!(
+            !rendered.contains("alice:"),
+            "Debug leaked username: {rendered}"
+        );
+        assert!(
+            rendered.contains("https://api.example.com/v1"),
+            "Debug dropped sanitized URL: {rendered}"
+        );
+        assert!(
+            rendered.contains("https://internal.svc/v2"),
+            "Debug dropped second sanitized URL: {rendered}"
+        );
     }
 }
