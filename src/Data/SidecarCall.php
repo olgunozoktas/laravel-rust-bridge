@@ -17,6 +17,7 @@ final readonly class SidecarCall
     public function __construct(
         public string $module,
         public string $action,
+        #[\SensitiveParameter]
         public array $payload = [],
     ) {
         if ($this->module === '' || $this->action === '') {

@@ -164,16 +164,20 @@ final readonly class HttpBatchRequest
 
         while (($sepPos = strpos($result, '://', $cursor)) !== false) {
             $authStart = $sepPos + 3;
-            $nextSep = strpos($result, '://', $authStart);
-            $segmentEnd = $nextSep !== false ? $nextSep : strlen($result);
+            [$segmentEnd, $hasMalformedSepInUserinfo] = self::authorityScanBound($result, $authStart);
             $segment = substr($result, $authStart, $segmentEnd - $authStart);
 
             $delimRel = strcspn($segment, "/?# \t\r\n");
             $authority = substr($segment, 0, $delimRel);
             $atRel = strrpos($authority, '@');
 
-            if ($atRel === false) {
-                $rawAt = strrpos($segment, '@');
+            if ($hasMalformedSepInUserinfo) {
+                $tokenEnd = strcspn($segment, " \t\r\n\v\f");
+                $tokenAt = strrpos(substr($segment, 0, $tokenEnd), '@');
+                $atRel = $tokenAt !== false ? $tokenAt : strrpos($segment, '@');
+            } elseif ($atRel === false) {
+                $lineSegment = substr($segment, 0, strcspn($segment, "\r\n"));
+                $rawAt = strrpos($lineSegment, '@');
                 if ($rawAt !== false) {
                     // Locate the inner scheme immediately preceding `$sepPos` so `@parse_url()` inspects
                     // only this inner URL slice (never an outer chained URL).
@@ -207,5 +211,56 @@ final readonly class HttpBatchRequest
         }
 
         return $result;
+    }
+
+    /**
+     * Computes the exclusive end offset for scanning an authority after `://`, along with whether
+     * a nested `://` was treated as malformed userinfo rather than a separate chained URL.
+     *
+     * @return array{0: int, 1: bool}
+     */
+    private static function authorityScanBound(string $result, int $authStart): array
+    {
+        $len = strlen($result);
+        $lineEnd = $authStart + strcspn($result, "\r\n", $authStart);
+        $searchFrom = $authStart;
+        $firstSep = null;
+        $skippedMalformedSep = false;
+        $candidateEnd = $len;
+
+        while (($nextSep = strpos($result, '://', $searchFrom)) !== false) {
+            $firstSep ??= $nextSep;
+
+            if ($nextSep >= $lineEnd) {
+                $candidateEnd = $skippedMalformedSep ? $lineEnd : $nextSep;
+                break;
+            }
+
+            $between = substr($result, $searchFrom, $nextSep - $searchFrom);
+            if (strcspn($between, "/?# \t\r\n\v\f") < strlen($between)) {
+                $candidateEnd = $nextSep;
+                break;
+            }
+
+            $atAfter = strpos($result, '@', $nextSep + 3);
+            if ($atAfter === false || $atAfter >= $lineEnd) {
+                $candidateEnd = $nextSep;
+                break;
+            }
+
+            $skippedMalformedSep = true;
+            $searchFrom = $nextSep + 3;
+            $candidateEnd = $lineEnd;
+        }
+
+        if ($skippedMalformedSep) {
+            if (strpos(substr($result, $authStart, $candidateEnd - $authStart), '@') !== false) {
+                return [$candidateEnd, true];
+            }
+
+            return [$firstSep ?? $len, false];
+        }
+
+        return [$candidateEnd, false];
     }
 }

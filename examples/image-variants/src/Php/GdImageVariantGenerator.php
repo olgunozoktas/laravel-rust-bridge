@@ -29,8 +29,9 @@ final class GdImageVariantGenerator implements ImageVariantGenerator
     ): ImageVariantBatch {
         $this->assertGdWebpSupport();
         $this->validator->validateParameters($imageBytes, $widths, $quality, $effort);
-        // Check header dimensions before GD allocates a full pixel bitmap (decompression-bomb guard).
-        $this->validator->validateImageHeader($imageBytes);
+        // Check header dimensions and target/aggregate output budgets BEFORE GD allocates a full pixel bitmap.
+        [$headerWidth, $headerHeight] = $this->validator->validateImageHeader($imageBytes);
+        $this->validateTargetVariants($headerWidth, $headerHeight, $widths);
 
         // Decode input bytes once and reuse the source GdImage across every target width.
         $source = @imagecreatefromstring($imageBytes);
@@ -47,18 +48,9 @@ final class GdImageVariantGenerator implements ImageVariantGenerator
         $sourceWidth = imagesx($source);
         $sourceHeight = imagesy($source);
 
-        // Re-check decoded dimensions post-decode in case header metadata disagreed with GD's decoded bitmap.
+        // Re-check decoded dimensions and target budgets post-decode in case header metadata disagreed with GD's bitmap.
         $this->validator->validateDecodedDimensions($sourceWidth, $sourceHeight);
-
-        $targetHeights = [];
-        $totalOutputPixels = 0;
-        foreach ($widths as $targetWidth) {
-            $targetHeight = $this->proportionalHeight($sourceWidth, $sourceHeight, $targetWidth);
-            $this->validator->validateTargetDimensions($sourceWidth, $sourceHeight, $targetWidth, $targetHeight);
-            $totalOutputPixels += $targetWidth * $targetHeight;
-            $this->validator->validateTotalOutputPixels($totalOutputPixels);
-            $targetHeights[$targetWidth] = $targetHeight;
-        }
+        $targetHeights = $this->validateTargetVariants($sourceWidth, $sourceHeight, $widths);
 
         $variants = [];
 
@@ -123,6 +115,28 @@ final class GdImageVariantGenerator implements ImageVariantGenerator
     public function backendName(): string
     {
         return 'php-gd';
+    }
+
+    /**
+     * Validates every target variant's proportional height and aggregate output pixels.
+     *
+     * @param  list<int>  $widths
+     * @return array<int, int>
+     */
+    private function validateTargetVariants(int $sourceWidth, int $sourceHeight, array $widths): array
+    {
+        $targetHeights = [];
+        $totalOutputPixels = 0;
+
+        foreach ($widths as $targetWidth) {
+            $targetHeight = $this->proportionalHeight($sourceWidth, $sourceHeight, $targetWidth);
+            $this->validator->validateTargetDimensions($sourceWidth, $sourceHeight, $targetWidth, $targetHeight);
+            $totalOutputPixels += $targetWidth * $targetHeight;
+            $this->validator->validateTotalOutputPixels($totalOutputPixels);
+            $targetHeights[$targetWidth] = $targetHeight;
+        }
+
+        return $targetHeights;
     }
 
     private function proportionalHeight(int $sourceWidth, int $sourceHeight, int $targetWidth): int

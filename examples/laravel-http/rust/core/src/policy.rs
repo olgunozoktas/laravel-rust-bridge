@@ -207,14 +207,77 @@ impl OutboundHttpPolicy {
     }
 }
 
+/// Returns `(scan_end, has_malformed_sep)` for scanning a URL authority immediately after `://`.
+///
+/// Normally bounds scanning at the next `://` so chained/embedded URLs (e.g.
+/// `http://proxy/https://alice:secret@internal.svc/v1`) are processed independently. However,
+/// when the slice before a `://` contains no `/`, `?`, `#`, or whitespace (for example
+/// `https://alice:foo://bar@badhost/v1` or `https://alice:a://b://c@badhost/v1`) and an `@`
+/// appears later before any newline, that `://` belongs to malformed userinfo rather than a
+/// separate URL — so scanning continues past it up to the next real URL boundary or newline.
+fn malformed_authority_scan_end(rest: &str) -> (usize, bool) {
+    let line_end = rest.find(['\n', '\r']).unwrap_or(rest.len());
+    let mut search_from = 0;
+    let mut first_sep: Option<usize> = None;
+    let mut skipped_malformed_sep = false;
+    let mut candidate_end = rest.len();
+
+    while let Some(rel_sep) = rest[search_from..].find("://") {
+        let sep_pos = search_from + rel_sep;
+        first_sep.get_or_insert(sep_pos);
+
+        if sep_pos >= line_end {
+            candidate_end = if skipped_malformed_sep {
+                line_end
+            } else {
+                sep_pos
+            };
+            break;
+        }
+
+        let segment = &rest[search_from..sep_pos];
+        if segment
+            .chars()
+            .any(|c| matches!(c, '/' | '?' | '#') || c.is_whitespace())
+        {
+            candidate_end = sep_pos;
+            break;
+        }
+
+        if !rest[sep_pos + 3..line_end].contains('@') {
+            candidate_end = sep_pos;
+            break;
+        }
+
+        skipped_malformed_sep = true;
+        search_from = sep_pos + 3;
+        candidate_end = line_end;
+    }
+
+    if skipped_malformed_sep {
+        if rest[..candidate_end].contains('@') {
+            return (candidate_end, true);
+        }
+        return (first_sep.unwrap_or(rest.len()), false);
+    }
+
+    (candidate_end, false)
+}
+
 /// Removes any embedded `user:pass@` credentials from a URL before placing it in response metadata.
 ///
 /// Falls back to scanning the full remainder after `://` with `rfind('@')` when `Url::parse` fails
-/// (for example `https://alice:pa ss@bad host/v1` or `https://alice:p?secret@badhost/v1`), ensuring
-/// malformed URLs with whitespace, control characters, `/`, `?`, or `#` in userinfo never leak secrets.
+/// or when `://` appears inside malformed userinfo (for example `https://alice:foo://bar@badhost/v1`,
+/// `https://alice:pa ss@bad host/v1`, or `https://alice:p?secret@badhost/v1`), ensuring malformed
+/// URLs with whitespace, control characters, `://`, `/`, `?`, or `#` in userinfo never leak secrets.
 #[must_use]
 pub(crate) fn redact_url_credentials(raw_url: &str) -> String {
-    let outer = if let Ok(mut parsed) = Url::parse(raw_url) {
+    let has_malformed_sep = raw_url.find("://").is_some_and(|sep_idx| {
+        let (_, malformed_sep) = malformed_authority_scan_end(&raw_url[sep_idx + 3..]);
+        malformed_sep
+    });
+
+    let outer = if !has_malformed_sep && let Ok(mut parsed) = Url::parse(raw_url) {
         if parsed.username().is_empty() && parsed.password().is_none() {
             raw_url.to_owned()
         } else {
@@ -223,13 +286,23 @@ pub(crate) fn redact_url_credentials(raw_url: &str) -> String {
             parsed.to_string()
         }
     } else if let Some(sep_idx) = raw_url.find("://") {
-        // Fallback raw stripper for unparseable URLs containing `scheme://userinfo@host...`.
+        // Fallback raw stripper for unparseable URLs or malformed `://`-in-userinfo credentials.
         // Do NOT truncate at whitespace/control chars before `rfind('@')` so passwords containing
-        // spaces or control characters (e.g. `https://alice:pa ss@bad host/v1`) are always redacted.
+        // spaces, control characters, or `://` are always redacted.
         let auth_start = sep_idx + 3;
         let rest = &raw_url[auth_start..];
-        let next_sep = rest.find("://").unwrap_or(rest.len());
-        if let Some(at_idx) = rest[..next_sep].rfind('@') {
+        let (scan_end, malformed_sep) = malformed_authority_scan_end(rest);
+        let at_idx = if malformed_sep {
+            let token_end = rest[..scan_end]
+                .find(|c: char| c.is_whitespace() || c.is_control())
+                .unwrap_or(scan_end);
+            rest[..token_end]
+                .rfind('@')
+                .or_else(|| rest[..scan_end].rfind('@'))
+        } else {
+            rest[..scan_end].rfind('@')
+        };
+        if let Some(at_idx) = at_idx {
             let mut out = String::with_capacity(raw_url.len().saturating_sub(at_idx + 1));
             out.push_str(&raw_url[..auth_start]);
             out.push_str(&rest[at_idx + 1..]);
@@ -256,8 +329,8 @@ pub(crate) fn redact_url_credentials(raw_url: &str) -> String {
 /// authority (advancing `cursor` only past the current authority so embedded/chained URLs such as
 /// `http://127.0.0.1:45503/proxy/https://alice:secret@internal.svc/v1` are still scanned): valid
 /// URLs without credentials preserve their path/query verbatim (never corrupting `@` in query
-/// parameters), while URLs with credentials or malformed URLs that fail `Url::parse` strip up to
-/// `rfind('@')`.
+/// parameters), while URLs with credentials or malformed URLs (including `://` inside userinfo)
+/// strip up to `rfind('@')`.
 #[must_use]
 pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &str) -> String {
     let mut cleaned = if !raw_url.is_empty() && raw_url != safe_url {
@@ -284,8 +357,9 @@ pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &s
             .unwrap_or(rest.len());
         let token = &rest[..token_end_rel];
         let full_token = &cleaned[scheme_start..auth_start + token_end_rel];
+        let (scan_end, has_malformed_sep) = malformed_authority_scan_end(rest);
 
-        if let Ok(parsed) = Url::parse(full_token) {
+        if !has_malformed_sep && let Ok(parsed) = Url::parse(full_token) {
             let auth_end_rel = token.find(['/', '?', '#']).unwrap_or(token.len());
             let authority = &token[..auth_end_rel];
             if parsed.username().is_empty() && parsed.password().is_none() {
@@ -299,21 +373,21 @@ pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &s
             // non-whitespace token are still scanned and redacted on subsequent iterations.
             cursor = auth_start + auth_end_rel;
         } else {
-            let next_sep = rest.find("://").unwrap_or(rest.len());
-            let token_until_next_sep = &token[..token.len().min(next_sep)];
-            if let Some(at_idx) = token_until_next_sep.rfind('@') {
-                // Malformed URL: fail closed and strip everything up to the last `@` before whitespace/next `://`.
-                out.push_str(&token_until_next_sep[at_idx + 1..]);
-                cursor = auth_start + token_until_next_sep.len();
-            } else if let Some(at_idx) = rest[..next_sep].rfind('@')
+            let token_until_scan_end = &token[..token.len().min(scan_end)];
+            if let Some(at_idx) = token_until_scan_end.rfind('@') {
+                // Malformed URL: fail closed and strip everything up to the last `@` before whitespace/next URL.
+                out.push_str(&token_until_scan_end[at_idx + 1..]);
+                cursor = auth_start + token_until_scan_end.len();
+            } else if let Some(at_idx) = rest[..scan_end].rfind('@')
                 && !rest[..at_idx].contains(['\n', '\r'])
             {
-                // Malformed userinfo containing spaces/tabs (e.g. `https://alice:pa ss@badhost/v1`):
-                // strip up to `@` and resume right after `@` so any later `://` URL is still scanned.
+                // Malformed userinfo containing spaces/tabs (e.g. `https://alice:pa ss@badhost/v1`
+                // or `https://alice:foo://b ar@badhost/v1`): strip up to `@` and resume right after `@`
+                // so any later `://` URL is still scanned.
                 cursor = auth_start + at_idx + 1;
             } else {
-                out.push_str(token_until_next_sep);
-                cursor = auth_start + token_until_next_sep.len();
+                out.push_str(token_until_scan_end);
+                cursor = auth_start + token_until_scan_end.len();
             }
         }
     }
@@ -931,5 +1005,73 @@ mod tests {
         assert!(!host_matches_allowlist("..example.com", &patterns));
         assert!(!host_matches_allowlist("", &patterns));
         assert!(!host_matches_allowlist(".", &patterns));
+    }
+
+    #[test]
+    fn v0120_redacts_malformed_scheme_separator_inside_password_without_breaking_chained_urls() {
+        for (raw, expected) in [
+            ("https://alice:foo://bar@badhost/v1", "https://badhost/v1"),
+            ("https://alice://bar@badhost/v1", "https://badhost/v1"),
+            ("https://alice:a://b://c@badhost/v1", "https://badhost/v1"),
+            ("https://alice:p@ss://word@badhost/v1", "https://badhost/v1"),
+            (
+                "https://alice:foo://b ar@bad host/v1",
+                "https://bad host/v1",
+            ),
+            (
+                "https://alice:foo://bar@badhost/proxy/https://bob:pw2@internal.svc/v1",
+                "https://badhost/proxy/https://internal.svc/v1",
+            ),
+            (
+                "http://127.0.0.1:45503/proxy/https://alice:foo://bar@internal.svc/v1",
+                "http://127.0.0.1:45503/proxy/https://internal.svc/v1",
+            ),
+        ] {
+            let redacted = redact_url_credentials(raw);
+            assert_eq!(redacted, expected, "redact_url_credentials({raw})");
+            assert!(!redacted.contains("alice"), "leaked user in {redacted}");
+            assert!(!redacted.contains("foo"), "leaked secret in {redacted}");
+            assert!(
+                !redacted.contains("pw2"),
+                "leaked inner secret in {redacted}"
+            );
+
+            let err = format!("request failed for {raw} (invalid host)");
+            let scrubbed = scrub_error_credentials(&err, "", "");
+            assert!(
+                scrubbed.contains(expected),
+                "scrub_error_credentials({err}) => {scrubbed}"
+            );
+            assert!(!scrubbed.contains("alice"), "leaked user in {scrubbed}");
+            assert!(!scrubbed.contains("foo"), "leaked secret in {scrubbed}");
+            assert!(
+                !scrubbed.contains("pw2"),
+                "leaked inner secret in {scrubbed}"
+            );
+        }
+
+        // Trailing email in the same error line stays intact when malformed URL token has `@`.
+        let err_with_email =
+            "failed on https://alice:foo://bar@badhost/v1 (contact ops@example.com)";
+        let scrubbed_email = scrub_error_credentials(err_with_email, "", "");
+        assert_eq!(
+            scrubbed_email,
+            "failed on https://badhost/v1 (contact ops@example.com)"
+        );
+
+        // Must never cross a newline to match an `@` on a subsequent line.
+        let multiline = "https://alice:foo://bar\ncontact ops@example.com";
+        let scrubbed_multiline = scrub_error_credentials(multiline, "", "");
+        assert!(
+            scrubbed_multiline.contains("contact ops@example.com"),
+            "newline boundary crossed: {scrubbed_multiline}"
+        );
+
+        // Legitimate chained URLs with `/` or `?` before inner `://` remain intact while scrubbing inner credentials.
+        let valid_chained = "https://proxy.example.com/fetch?next=https://alice:secret@internal.svc/v1&email=bob@example.com";
+        assert_eq!(
+            redact_url_credentials(valid_chained),
+            "https://proxy.example.com/fetch?next=https://internal.svc/v1&email=bob@example.com"
+        );
     }
 }

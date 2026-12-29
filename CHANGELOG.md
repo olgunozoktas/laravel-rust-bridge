@@ -4,6 +4,20 @@ All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-29
+
+### Security, Reliability & Hardening (Wave 44: Pipeline Socket Desync Guard, Octane Precedence, URL Credential Redaction & Pre-Decode Image Limits)
+
+- **Pipelined socket write-complete cleanliness guard (`src/Sidecar/PipelinedExchange.php`):** Requires `$allWritten = $frameIdx === $frameCount && $frameOffset === 0;` in `PipelinedExchange::run()`'s `$clean` calculation so early peer replies arriving before all request frames finish writing force `SidecarTransport` to disconnect rather than reuse a desynchronized socket.
+- **Octane sandbox boot-time `register()` precedence (`src/Sidecar/SidecarManager.php`):** Compares sandbox `rust_bridge.sidecars.<name>` against root's config array when `$this->registeredConfigs[$name]` exists; unchanged sandboxes (`$raw === $rootRaw`) inherit boot-time programmatic overrides and share root's persistent transport and `CircuitBreakerTransport`, while true tenant config overrides remain isolated per sandbox.
+- **Malformed `://`-in-password URL credential redaction (`examples/laravel-http/rust/core/src/policy.rs`, `examples/laravel-http/src/Data/HttpBatchRequest.php`):** Checks whether the slice before any nested `://` contains `/`, `?`, `#`, or whitespace; if not and an `@` appears later on the same non-newline line (e.g. `https://alice:foo://bar@badhost/v1`, `https://alice://bar@badhost/v1`, `https://alice:a://b://c@badhost/v1`), treats `://` as malformed userinfo and strips up to that `@` without breaking chained URLs or crossing newlines.
+- **Pre-decode image target & aggregate output pixel limits (`examples/image-variants/rust/core/src/lib.rs`, `examples/image-variants/src/Php/GdImageVariantGenerator.php`):** Runs `validate_target_variants(header_w, header_h, widths, limits)?` inside `decode_once()` immediately after `limits.check_dimensions()` (before `DynamicImage::from_decoder()`) in Rust, and validates target dimensions & aggregate output pixels from `validateImageHeader()` BEFORE `imagecreatefromstring()` in PHP GD, keeping post-decode validation as defense-in-depth.
+- **`#[\SensitiveParameter]` on pipelined & response DTOs (`src/Data/SidecarCall.php`, `src/Sidecar/SidecarTransport.php`, `src/Support/CircuitBreakerTransport.php`, `examples/laravel-http/src/Data/HttpBatchResponse.php`):** Annotates `$payload` (`SidecarCall::__construct`, `HttpBatchResponse::fromPayload`), `$calls` (`SidecarTransport::callMany`, `CircuitBreakerTransport::callMany`/`callOneByOne`), and `$url`/`$headers` (`HttpBatchResponse::__construct`) with `#[\SensitiveParameter]`.
+- **Numeric string header key safety (`examples/laravel-http/src/LaravelRustHttpClient.php`):** Casts `(string) $name` and `(string) $value` before `preg_match()` in `sendBatch()` to prevent `TypeError` on numeric string header keys under `strict_types=1`.
+- **Descriptive `SidecarPipelineInterface` sandbox error (`src/RustBridgeServiceProvider.php`):** Aligns return types on `SidecarTransportInterface` and `SidecarPipelineInterface` bindings and throws a descriptive `SidecarTransportException` when a sandbox overrides `SidecarTransportInterface` with a non-pipeline transport.
+- **Unix stale-socket UID ownership check & empty `unix://` path guard (`rust/sidecar/src/server.rs`):** Verifies `metadata.uid() == libc::geteuid()` (and re-checks on `latest` before `remove_file`) returning `PermissionDenied` before probing/unlinking stale sockets, and rejects empty/whitespace `unix://` paths with `InvalidInput` before acquiring `UnixSocketBindLock`.
+- **Domain-agnostic `NativeFallbackTriggered` (`src/Events/NativeFallbackTriggered.php`):** Changes default `$fallbackBackend` from `'php-gd'` to `'php'` and keeps the event docblock domain-agnostic.
+
 ## [0.11.0] - 2026-12-28
 
 ### Security, Reliability, Performance & Formal Verification (Wave 43: Memory Retention, Octane Sandbox Reuse, Secret Redaction & Bounded Streaming)

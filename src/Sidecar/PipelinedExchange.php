@@ -157,7 +157,8 @@ final class PipelinedExchange
      * It keeps at most one line per frame: a byte after the last expected reply makes `clean` `false`, and is dropped.
      * So the memory it uses stays under `min(count($frames) * $maxLineBytes, $maxBatchResponseBytes)` plus one chunk.
      *
-     * `clean` is `false` when the socket holds data that no request asked for: the caller must close it.
+     * `clean` is `false` when the socket holds data that no request asked for or when not all request
+     * frames were fully written: the caller must close it.
      *
      * @param  resource  $stream  a connected, blocking stream; it is blocking again when this method returns.
      * @param  list<string>  $frames  request frames, each ending in "\n".
@@ -403,7 +404,8 @@ final class PipelinedExchange
             }
         }
 
-        $clean = $stop === null && ! $unexpectedBytes && $buffer === '' && count($lines) === $frameCount;
+        $allWritten = $frameIdx === $frameCount && $frameOffset === 0;
+        $clean = $stop === null && $allWritten && ! $unexpectedBytes && $buffer === '' && count($lines) === $frameCount;
 
         return ['lines' => $lines, 'stop' => $stop, 'clean' => $clean];
     }

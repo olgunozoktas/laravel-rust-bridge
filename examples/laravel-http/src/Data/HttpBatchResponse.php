@@ -15,7 +15,9 @@ final readonly class HttpBatchResponse
         public string $key,
         public bool $ok,
         public ?int $status,
+        #[\SensitiveParameter]
         public string $url,
+        #[\SensitiveParameter]
         public array $headers,
         public ?string $body,
         public ?string $errorKind,
@@ -26,8 +28,10 @@ final readonly class HttpBatchResponse
     /**
      * @param  array<string, mixed>  $payload
      */
-    public static function fromPayload(array $payload): self
-    {
+    public static function fromPayload(
+        #[\SensitiveParameter]
+        array $payload,
+    ): self {
         $rawHeaders = is_array($payload['headers'] ?? null) ? $payload['headers'] : [];
         $headers = [];
         foreach ($rawHeaders as $name => $value) {
