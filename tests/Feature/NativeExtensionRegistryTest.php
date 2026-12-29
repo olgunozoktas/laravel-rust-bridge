@@ -50,7 +50,7 @@ it('dispatches NativeFallbackTriggered once for each extension name', function (
     Event::assertDispatchedTimes(NativeFallbackTriggered::class, 2);
     Event::assertDispatched(
         NativeFallbackTriggered::class,
-        fn (NativeFallbackTriggered $event): bool => $event->status->extension === 'acme_ext' && $event->fallbackBackend === 'php-gd',
+        fn (NativeFallbackTriggered $event): bool => $event->status->extension === 'acme_ext' && $event->fallbackBackend === 'php',
     );
     Event::assertDispatched(
         NativeFallbackTriggered::class,

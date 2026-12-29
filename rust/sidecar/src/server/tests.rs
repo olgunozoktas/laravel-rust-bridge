@@ -1094,3 +1094,73 @@ async fn v0100_tier3_empty_id_response_too_large_flushes_and_closes_connection()
     assert_eq!(decoded["ok"], false);
     assert_eq!(decoded["error"]["code"], "RESPONSE_TOO_LARGE");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn v0120_clear_stale_socket_rejects_mismatched_uid_without_unlinking() {
+    let dir = socket_dir("uid-check");
+    let sock_path = dir.join("foreign.sock");
+
+    // Bind and immediately drop a Unix listener to leave a genuine stale socket file on disk.
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    drop(listener);
+    assert!(sock_path.exists());
+
+    let euid = unsafe { libc::geteuid() };
+    let wrong_uid = euid.wrapping_add(1);
+
+    let err = clear_stale_socket_for_uid(&sock_path, wrong_uid)
+        .await
+        .expect_err("stale socket owned by a different UID must fail with PermissionDenied");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(
+        sock_path.exists(),
+        "clear_stale_socket_for_uid must NEVER unlink a socket owned by a different UID"
+    );
+
+    // Matching effective UID clears the stale socket cleanly.
+    clear_stale_socket(&sock_path)
+        .await
+        .expect("stale socket owned by current effective UID should be cleared");
+    assert!(!sock_path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn v0120_empty_unix_listen_path_rejected_before_bind_lock() {
+    let registry = Arc::new(ModuleRegistry::new(
+        AuthGuard::disabled(),
+        serde_json::json!({}),
+    ));
+
+    for listen in ["unix://", "unix://   ", "unix://\t\n"] {
+        let err = serve_with_config(
+            &ServerConfig {
+                listen: listen.to_owned(),
+                max_connections: 4,
+                idle_timeout: Duration::from_secs(1),
+                allow_unauthenticated_network: false,
+                max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            },
+            Arc::clone(&registry),
+        )
+        .await
+        .expect_err("empty unix:// path must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    // Direct serve_unix() calls with empty/whitespace paths must also fail before acquiring bind lock.
+    let permits = Arc::new(Semaphore::new(4));
+    for empty_path in ["", "   "] {
+        let err = serve_unix(
+            PathBuf::from(empty_path),
+            Arc::clone(&registry),
+            Arc::clone(&permits),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("serve_unix must reject empty path");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}

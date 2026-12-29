@@ -230,7 +230,7 @@ pub fn generate_webp_variants_with_limits(
     limits: ImageLimits,
 ) -> Result<VariantBatch, ImageVariantError> {
     validate_args(input_bytes, widths, quality, effort, limits)?;
-    let source = Arc::new(decode_once(input_bytes, limits)?);
+    let source = Arc::new(decode_once(input_bytes, widths, limits)?);
     let (source_width, source_height) = source.dimensions();
     let variants = pool::render_all_parallel(source, widths, quality, effort, limits)?;
 
@@ -257,7 +257,7 @@ pub fn profile_webp_variants(
 
     let total_started = Instant::now();
     let decode_started = Instant::now();
-    let source = decode_once(input_bytes, limits)?;
+    let source = decode_once(input_bytes, widths, limits)?;
     let decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
     let (source_width, source_height) = source.dimensions();
     validate_target_variants(source_width, source_height, widths, limits)?;
@@ -333,6 +333,7 @@ fn validate_args(
 
 fn decode_once(
     input_bytes: &[u8],
+    widths: &[u32],
     limits: ImageLimits,
 ) -> Result<DecodedPixels, ImageVariantError> {
     let mut reader = ImageReader::new(Cursor::new(input_bytes))
@@ -346,6 +347,9 @@ fn decode_once(
         .map_err(|error| ImageVariantError::Decode(error.to_string()))?;
     let (header_w, header_h) = decoder.dimensions();
     limits.check_dimensions(header_w, header_h)?;
+    // Validate every target variant and aggregate output pixels from the header BEFORE decoding
+    // pixel buffers so oversized upscale/multi-variant requests fail fast with zero pixel allocation.
+    validate_target_variants(header_w, header_h, widths, limits)?;
 
     // The decoder's own buffer, plus a second buffer when the pixels are not already RGB8/RGBA8.
     let color = decoder.color_type();
@@ -1048,6 +1052,113 @@ mod tests {
             resizer_buffer_bytes(),
             0,
             "THREAD_RESIZER must reset oversized RGB internal buffers on exit"
+        );
+    }
+
+    fn png_with_corrupt_idat(width: u32, height: u32) -> Vec<u8> {
+        let mut png = Vec::new();
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+
+        // Valid IHDR chunk so header parsing succeeds with (width, height), RGB8.
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(2); // color type: truecolor RGB
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        let crc = crc32_png(b"IHDR", &ihdr);
+        png.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&crc.to_be_bytes());
+
+        // Corrupt IDAT chunk: if DynamicImage::from_decoder() runs, it MUST fail with Decode error.
+        let bad_idat = [0xDE, 0xAD, 0xBE, 0xEF];
+        let idat_crc = crc32_png(b"IDAT", &bad_idat);
+        png.extend_from_slice(&(bad_idat.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.extend_from_slice(&bad_idat);
+        png.extend_from_slice(&idat_crc.to_be_bytes());
+
+        let iend_crc = crc32_png(b"IEND", &[]);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&iend_crc.to_be_bytes());
+
+        png
+    }
+
+    fn crc32_png(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in chunk_type.iter().chain(data.iter()) {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn v0120_rejects_oversized_target_and_aggregate_output_pixels_before_decode() {
+        let corrupt_100x100 = png_with_corrupt_idat(100, 100);
+        let limits = ImageLimits {
+            max_source_pixels: 50_000,
+            max_total_output_pixels: 60_000,
+            ..ImageLimits::default()
+        };
+
+        // Non-tautological baseline: an in-budget target width reaches DynamicImage::from_decoder()
+        // and fails with Decode on the corrupt IDAT payload.
+        let baseline = generate_webp_variants_with_limits(&corrupt_100x100, &[50], 80, 0, limits);
+        assert!(
+            matches!(baseline, Err(ImageVariantError::Decode(_))),
+            "in-budget request should proceed to decode and fail on corrupt IDAT, got: {baseline:?}"
+        );
+
+        // Single target exceeding max_source_pixels (300x300 = 90_000 > 50_000) MUST fail with
+        // LimitExceeded BEFORE DynamicImage::from_decoder() runs.
+        let single_over =
+            generate_webp_variants_with_limits(&corrupt_100x100, &[300], 80, 0, limits);
+        assert!(
+            matches!(single_over, Err(ImageVariantError::LimitExceeded(_))),
+            "single oversized target must fail pre-decode with LimitExceeded, got: {single_over:?}"
+        );
+
+        // Multi-variant batch where each target is <= 50_000 (200x200 = 40_000, 180x180 = 32_400)
+        // but aggregate (72_400 > 60_000) exceeds max_total_output_pixels MUST fail pre-decode.
+        let agg_over =
+            generate_webp_variants_with_limits(&corrupt_100x100, &[200, 180], 80, 0, limits);
+        assert!(
+            matches!(agg_over, Err(ImageVariantError::LimitExceeded(_))),
+            "aggregate oversized batch must fail pre-decode with LimitExceeded, got: {agg_over:?}"
+        );
+
+        // Extreme portrait aspect ratio (10x1000): target width 200 implies 20_000px height (> MAX_DIMENSION)
+        // MUST fail pre-decode in both generate_webp_variants_with_limits and profile_webp_variants.
+        let corrupt_tall = png_with_corrupt_idat(10, 1000);
+        let tall_err = generate_webp_variants_with_limits(
+            &corrupt_tall,
+            &[200],
+            80,
+            0,
+            ImageLimits::default(),
+        );
+        assert!(
+            matches!(tall_err, Err(ImageVariantError::LimitExceeded(_))),
+            "tall variant exceeding MAX_DIMENSION must fail pre-decode, got: {tall_err:?}"
+        );
+
+        let profile_err = profile_webp_variants(&corrupt_tall, &[200], 80, 0);
+        assert!(
+            matches!(profile_err, Err(ImageVariantError::LimitExceeded(_))),
+            "profile_webp_variants must also fail pre-decode with LimitExceeded, got: {profile_err:?}"
         );
     }
 }

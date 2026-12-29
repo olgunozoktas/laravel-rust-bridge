@@ -78,8 +78,11 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
      * @param  list<SidecarCall>  $calls
      * @return list<SidecarReply>
      */
-    public function callMany(array $calls, bool $idempotent = false): array
-    {
+    public function callMany(
+        #[\SensitiveParameter]
+        array $calls,
+        bool $idempotent = false,
+    ): array {
         $calls = array_values($calls);
         if ($calls === []) {
             return [];
@@ -198,8 +201,11 @@ final class CircuitBreakerTransport implements SidecarPipelineInterface
      * @param  list<SidecarCall>  $calls
      * @return list<SidecarReply>
      */
-    private function callOneByOne(array $calls, bool $idempotent): array
-    {
+    private function callOneByOne(
+        #[\SensitiveParameter]
+        array $calls,
+        bool $idempotent,
+    ): array {
         $replies = [];
         $transportFailure = null;
 

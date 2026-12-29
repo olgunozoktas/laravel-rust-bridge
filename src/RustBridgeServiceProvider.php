@@ -10,6 +10,7 @@ use Illuminate\Support\ServiceProvider;
 use Olgun\RustBridge\Console\RustBridgeStatusCommand;
 use Olgun\RustBridge\Contracts\SidecarPipelineInterface;
 use Olgun\RustBridge\Contracts\SidecarTransportInterface;
+use Olgun\RustBridge\Exceptions\SidecarTransportException;
 use Olgun\RustBridge\Native\NativeExtensionRegistry;
 use Olgun\RustBridge\Sidecar\SidecarManager;
 use Olgun\RustBridge\Sidecar\SidecarTransport;
@@ -58,12 +59,9 @@ final class RustBridgeServiceProvider extends ServiceProvider
             );
         });
 
-        $resolveActiveTransport = function (Application $app): SidecarPipelineInterface {
+        $this->app->bind(SidecarTransportInterface::class, function (Application $app): SidecarTransportInterface {
             if ($app !== $this->app) {
-                /** @var SidecarPipelineInterface $transport */
-                $transport = $this->app->make(SidecarManager::class)->connection('default', $app);
-
-                return $transport;
+                return $this->app->make(SidecarManager::class)->connection('default', $app);
             }
 
             /** @var ConfigRepository $config */
@@ -74,10 +72,24 @@ final class RustBridgeServiceProvider extends ServiceProvider
             }
 
             return $app->make(SidecarTransport::class);
-        };
+        });
 
-        $this->app->bind(SidecarTransportInterface::class, $resolveActiveTransport);
-        $this->app->bind(SidecarPipelineInterface::class, $resolveActiveTransport);
+        $this->app->bind(SidecarPipelineInterface::class, static function (Application $app): SidecarPipelineInterface {
+            $transport = $app->make(SidecarTransportInterface::class);
+
+            if (! $transport instanceof SidecarPipelineInterface) {
+                throw SidecarTransportException::invalidRequest(
+                    'default',
+                    sprintf(
+                        'The active SidecarTransportInterface binding (%s) does not implement %s.',
+                        $transport::class,
+                        SidecarPipelineInterface::class,
+                    ),
+                );
+            }
+
+            return $transport;
+        });
 
         $this->app->singleton(BridgeManager::class, function (Application $app): BridgeManager {
             return new BridgeManager(

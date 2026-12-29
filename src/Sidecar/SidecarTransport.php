@@ -175,8 +175,11 @@ final class SidecarTransport implements SidecarPipelineInterface
      *
      * @throws SidecarTransportException
      */
-    public function callMany(array $calls, bool $idempotent = false): array
-    {
+    public function callMany(
+        #[\SensitiveParameter]
+        array $calls,
+        bool $idempotent = false,
+    ): array {
         $calls = array_values($calls);
         if ($calls === []) {
             return [];

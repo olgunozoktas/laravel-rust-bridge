@@ -120,10 +120,17 @@ pub async fn serve_with_config(
         )
         .await
     } else if let Some(path) = config.listen.strip_prefix("unix://") {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unix:// listen address requires a non-empty socket path",
+            ));
+        }
         #[cfg(unix)]
         {
             serve_unix_with_limit(
-                PathBuf::from(path),
+                PathBuf::from(trimmed),
                 registry,
                 permits,
                 idle_timeout,
@@ -133,7 +140,7 @@ pub async fn serve_with_config(
         }
         #[cfg(not(unix))]
         {
-            let _ = path;
+            let _ = trimmed;
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "unix:// transport is only supported on Unix platforms",
@@ -560,10 +567,16 @@ impl Drop for SocketFileGuard {
 }
 
 /// Makes `path` free for a new listener. A socket file that no process listens on (left by a crash or
-/// `SIGKILL`) is probed asynchronously with a short timeout and removed only after re-verifying its
-/// `(st_dev, st_ino)` under the sibling `<socket>.lock` advisory lock.
+/// `SIGKILL`) is verified to be owned by our effective UID, probed asynchronously with a short timeout,
+/// and removed only after re-verifying its owner UID and `(st_dev, st_ino)` under the sibling
+/// `<socket>.lock` advisory lock.
 #[cfg(unix)]
 async fn clear_stale_socket(path: &std::path::Path) -> io::Result<()> {
+    clear_stale_socket_for_uid(path, unsafe { libc::geteuid() }).await
+}
+
+#[cfg(unix)]
+async fn clear_stale_socket_for_uid(path: &std::path::Path, expected_uid: u32) -> io::Result<()> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     let metadata = match std::fs::symlink_metadata(path) {
@@ -577,6 +590,15 @@ async fn clear_stale_socket(path: &std::path::Path) -> io::Result<()> {
             format!("path exists and is not a socket: {}", path.display()),
         ));
     }
+    if metadata.uid() != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "stale Unix socket is not owned by effective uid {expected_uid}: {}",
+                path.display()
+            ),
+        ));
+    }
     let orig_dev = metadata.dev();
     let orig_ino = metadata.ino();
 
@@ -586,12 +608,22 @@ async fn clear_stale_socket(path: &std::path::Path) -> io::Result<()> {
             format!("another process listens on socket: {}", path.display()),
         )),
         Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
-            // Re-verify the exact socket inode before unlinking so a concurrent restart's fresh socket is never deleted.
+            // Re-verify the exact socket owner UID and inode before unlinking so a concurrent
+            // restart's fresh socket or another user's socket is never deleted.
             let latest = match std::fs::symlink_metadata(path) {
                 Ok(latest) => latest,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(err) => return Err(err),
             };
+            if latest.uid() != expected_uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Unix socket owner changed concurrently during stale cleanup (expected uid {expected_uid}): {}",
+                        path.display()
+                    ),
+                ));
+            }
             if !latest.file_type().is_socket()
                 || latest.dev() != orig_dev
                 || latest.ino() != orig_ino
@@ -648,6 +680,12 @@ async fn serve_unix_with_limit(
     idle_timeout: Duration,
     max_response_bytes: usize,
 ) -> io::Result<()> {
+    if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unix:// listen address requires a non-empty socket path",
+        ));
+    }
     let max_permits = u32::try_from(permits.available_permits()).unwrap_or(u32::MAX);
     let (listener, _socket_file) = {
         let _bind_lock = UnixSocketBindLock::acquire(&path)?;

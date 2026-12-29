@@ -276,6 +276,17 @@ final class SidecarManager
             $configured = $config->get('rust_bridge.sidecars', []);
             $raw = is_array($configured) ? ($configured[$name] ?? null) : null;
 
+            if (isset($this->registeredConfigs[$name])) {
+                /** @var ConfigRepository $rootConfig */
+                $rootConfig = $this->app->make('config');
+                $rootConfigured = $rootConfig->get('rust_bridge.sidecars', []);
+                $rootRaw = is_array($rootConfigured) ? ($rootConfigured[$name] ?? null) : null;
+
+                if ($raw === $rootRaw) {
+                    return $this->registeredConfigs[$name];
+                }
+            }
+
             if (is_array($raw)) {
                 return SidecarEndpointConfig::fromArray($raw);
             }

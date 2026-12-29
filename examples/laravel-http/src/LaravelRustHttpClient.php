@@ -51,9 +51,11 @@ final class LaravelRustHttpClient implements ConcurrentHttpClient
             }
 
             foreach ($request->headers as $name => $value) {
-                if (preg_match('/[\r\n\0]/', $name) === 1 || preg_match('/[\r\n\0]/', $value) === 1) {
+                $headerName = (string) $name;
+                $headerValue = (string) $value;
+                if (preg_match('/[\r\n\0]/', $headerName) === 1 || preg_match('/[\r\n\0]/', $headerValue) === 1) {
                     throw new InvalidArgumentException(
-                        sprintf('Request "%s" header "%s" contains invalid control characters.', $request->key, $name),
+                        sprintf('Request "%s" header "%s" contains invalid control characters.', $request->key, $headerName),
                     );
                 }
             }
