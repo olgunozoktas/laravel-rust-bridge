@@ -22,7 +22,7 @@ use ext_php_rs::types::{ZendHashTable, Zval};
 /// Increment whenever exported function signatures or return array shapes change incompatibly.
 pub const ABI_VERSION: i64 = 1;
 
-/// Returns the compiled extension crate version (e.g. `"0.13.0"`).
+/// Returns the compiled extension crate version (e.g. `"0.14.0"`).
 #[php_function]
 pub fn laravel_rust_image_variants_version() -> PhpResult<&'static str> {
     catch_unwind(|| env!("CARGO_PKG_VERSION")).map_err(|_| {

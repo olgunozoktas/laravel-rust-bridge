@@ -17,6 +17,7 @@ final readonly class SidecarReply
      * @param  array<string, mixed>|null  $value
      */
     private function __construct(
+        #[\SensitiveParameter]
         private ?array $value,
         private ?SidecarTransportException $error,
     ) {}
@@ -24,14 +25,30 @@ final readonly class SidecarReply
     /**
      * @param  array<string, mixed>  $result
      */
-    public static function success(array $result): self
-    {
+    public static function success(
+        #[\SensitiveParameter]
+        array $result,
+    ): self {
         return new self($result, null);
     }
 
     public static function failure(SidecarTransportException $error): self
     {
         return new self(null, $error);
+    }
+
+    /**
+     * Prevents sensitive RPC response payloads from leaking into dumps, logs, or error trackers.
+     *
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        return [
+            'ok' => $this->error === null,
+            'value' => $this->value !== null ? '[REDACTED]' : null,
+            'error' => $this->error,
+        ];
     }
 
     public function isOk(): bool

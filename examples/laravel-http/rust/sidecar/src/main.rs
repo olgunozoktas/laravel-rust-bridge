@@ -8,8 +8,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use bridge_laravel_http::{
-    DEFAULT_MAX_RESPONSE_BODY_BYTES, DEFAULT_MAX_TOTAL_RESPONSE_BYTES, LaravelHttpBridge,
-    MAX_ITEM_TIMEOUT_MS, OutboundHttpPolicy,
+    DEFAULT_MAX_BATCH_TIMEOUT_MS, DEFAULT_MAX_RESPONSE_BODY_BYTES,
+    DEFAULT_MAX_RESPONSE_HEADERS_BYTES, DEFAULT_MAX_TOTAL_RESPONSE_BYTES, LaravelHttpBridge,
+    MAX_BATCH_TIMEOUT_MS, MAX_ITEM_TIMEOUT_MS, OutboundHttpPolicy,
 };
 use laravel_rust_bridge_sidecar::{
     COMMON_USAGE, CommonOptions, MAX_LINE_BYTES, ModuleRegistry, serve_with_config,
@@ -27,7 +28,9 @@ struct CliConfig {
     block_private_networks: bool,
     allowed_hosts: Vec<String>,
     max_response_body_bytes: usize,
+    max_response_headers_bytes: usize,
     max_total_response_bytes: usize,
+    max_batch_timeout_ms: u64,
 }
 
 /// What the command line asks for.
@@ -50,7 +53,9 @@ fn parse_args(
         block_private_networks: false,
         allowed_hosts: Vec::new(),
         max_response_body_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
+        max_response_headers_bytes: DEFAULT_MAX_RESPONSE_HEADERS_BYTES,
         max_total_response_bytes: DEFAULT_MAX_TOTAL_RESPONSE_BYTES,
+        max_batch_timeout_ms: DEFAULT_MAX_BATCH_TIMEOUT_MS,
     };
     let mut args = args.into_iter();
 
@@ -86,9 +91,13 @@ fn parse_args(
                 config.connect_timeout_ms = parsed;
             }
             "--user-agent" => {
-                config.user_agent = args
+                let raw = args
                     .next()
                     .ok_or_else(|| "--user-agent requires a value".to_owned())?;
+                if let Err(reason) = OutboundHttpPolicy::validate_header_value("user-agent", &raw) {
+                    return Err(format!("invalid --user-agent value: {reason}"));
+                }
+                config.user_agent = raw;
             }
             "--block-private-networks" => config.block_private_networks = true,
             "--allowed-hosts" => {
@@ -121,7 +130,27 @@ fn parse_args(
                     .ok_or_else(|| "--max-response-bytes requires a byte count".to_owned())?;
                 config.max_response_body_bytes = raw
                     .parse::<usize>()
-                    .map_err(|_| format!("invalid --max-response-bytes value: {raw}"))?;
+                    .ok()
+                    .filter(|bytes| *bytes > 0)
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid --max-response-bytes value: {raw} (expected a byte count above 0)"
+                        )
+                    })?;
+            }
+            "--max-response-headers-bytes" => {
+                let raw = args.next().ok_or_else(|| {
+                    "--max-response-headers-bytes requires a byte count".to_owned()
+                })?;
+                config.max_response_headers_bytes = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|bytes| *bytes > 0)
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid --max-response-headers-bytes value: {raw} (expected a byte count above 0)"
+                        )
+                    })?;
             }
             "--max-total-response-bytes" => {
                 let raw = args
@@ -136,6 +165,20 @@ fn parse_args(
                             "invalid --max-total-response-bytes value: {raw} (expected a byte count above 0)"
                         )
                     })?;
+            }
+            "--max-batch-timeout-ms" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--max-batch-timeout-ms requires a value".to_owned())?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-batch-timeout-ms value: {raw}"))?;
+                if !(1..=MAX_BATCH_TIMEOUT_MS).contains(&parsed) {
+                    return Err(format!(
+                        "invalid --max-batch-timeout-ms value: {raw} (expected 1 to {MAX_BATCH_TIMEOUT_MS})"
+                    ));
+                }
+                config.max_batch_timeout_ms = parsed;
             }
             other => {
                 if !config.common.accept(other, &mut args, env)? {
@@ -161,7 +204,9 @@ fn main() -> ExitCode {
                  --block-private-networks\n  \
                  --allowed-hosts <api.example.com,*.trusted.test>\n  \
                  --max-response-bytes <8388608>\n  \
-                 --max-total-response-bytes <268435456>\n{COMMON_USAGE}"
+                 --max-response-headers-bytes <65536>\n  \
+                 --max-total-response-bytes <268435456>\n  \
+                 --max-batch-timeout-ms <300000>\n{COMMON_USAGE}"
             );
             return ExitCode::SUCCESS;
         }
@@ -194,7 +239,9 @@ async fn run(mut config: CliConfig) -> std::io::Result<()> {
         block_private_networks: config.block_private_networks,
         allowed_hosts: config.allowed_hosts.clone(),
         max_response_body_bytes: config.max_response_body_bytes,
+        max_response_headers_bytes: config.max_response_headers_bytes,
         max_total_response_bytes: config.max_total_response_bytes,
+        max_batch_timeout_ms: config.max_batch_timeout_ms,
         ..OutboundHttpPolicy::default()
     };
 
@@ -209,7 +256,9 @@ async fn run(mut config: CliConfig) -> std::io::Result<()> {
         "block_private_networks": config.block_private_networks,
         "allowed_hosts_count": config.allowed_hosts.len(),
         "max_response_body_bytes": config.max_response_body_bytes,
+        "max_response_headers_bytes": config.max_response_headers_bytes,
         "max_total_response_bytes": config.max_total_response_bytes,
+        "max_batch_timeout_ms": config.max_batch_timeout_ms,
         "max_connections": config.common.max_connections,
         "max_frame_bytes": MAX_LINE_BYTES,
         "max_frame_response_bytes": config.common.max_response_bytes,

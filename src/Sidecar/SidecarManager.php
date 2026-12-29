@@ -172,6 +172,24 @@ final class SidecarManager
                 if ($concreteOverride !== null) {
                     return $concreteOverride;
                 }
+
+                // Decorator: when circuit_breaker.enabled = true and a sandbox overrides SidecarTransport::class
+                // directly without overriding CircuitBreakerTransport::class, wrap that sandbox inner transport in
+                // a sandbox-scoped CircuitBreakerTransport instead of delegating back to root.
+                if ($sandboxConfig->circuitBreakerEnabled) {
+                    $innerOverride = $this->resolveDistinctSandboxTransport($container, SidecarTransport::class);
+                    if ($innerOverride !== null) {
+                        $wrapped = new CircuitBreakerTransport(
+                            inner: $innerOverride,
+                            failureThreshold: $sandboxConfig->circuitBreakerFailureThreshold,
+                            cooldownSeconds: $sandboxConfig->circuitBreakerCooldownSeconds,
+                        );
+                        $sandboxMap[$name] = $wrapped;
+                        $this->sandboxTransports[$container] = $sandboxMap;
+
+                        return $wrapped;
+                    }
+                }
             }
 
             $rootConfig = $this->tryResolveRootConfig($name);
@@ -293,13 +311,13 @@ final class SidecarManager
             }
 
             $configured = $config->get('rust_bridge.sidecars', []);
-            $raw = is_array($configured) ? ($configured[$name] ?? null) : null;
+            $raw = $this->findConfiguredSidecar($configured, $name);
 
             if (isset($this->registeredConfigs[$name])) {
                 /** @var ConfigRepository $rootConfig */
                 $rootConfig = $this->app->make('config');
                 $rootConfigured = $rootConfig->get('rust_bridge.sidecars', []);
-                $rootRaw = is_array($rootConfigured) ? ($rootConfigured[$name] ?? null) : null;
+                $rootRaw = $this->findConfiguredSidecar($rootConfigured, $name);
 
                 if ($raw === $rootRaw) {
                     return $this->registeredConfigs[$name];
@@ -328,7 +346,7 @@ final class SidecarManager
         /** @var ConfigRepository $config */
         $config = $this->app->make('config');
         $configured = $config->get('rust_bridge.sidecars', []);
-        $raw = is_array($configured) ? ($configured[$name] ?? null) : null;
+        $raw = $this->findConfiguredSidecar($configured, $name);
 
         if (is_array($raw)) {
             return $this->configs[$name] = SidecarEndpointConfig::fromArray($raw);
@@ -339,6 +357,29 @@ final class SidecarManager
             $name,
             $name,
         ));
+    }
+
+    /**
+     * Looks up a named sidecar entry from `rust_bridge.sidecars` with exact-key precedence and
+     * trimmed-key fallback, matching `allNamedConfigs()`.
+     */
+    private function findConfiguredSidecar(mixed $configured, string $name): mixed
+    {
+        if (! is_array($configured)) {
+            return null;
+        }
+
+        if (array_key_exists($name, $configured)) {
+            return $configured[$name];
+        }
+
+        foreach ($configured as $key => $value) {
+            if (is_string($key) && trim($key) === $name) {
+                return $value;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -365,7 +406,7 @@ final class SidecarManager
             /** @var ConfigRepository $config */
             $config = $this->app->make('config');
             $configured = $config->get('rust_bridge.sidecars', []);
-            $raw = is_array($configured) ? ($configured[$name] ?? null) : null;
+            $raw = $this->findConfiguredSidecar($configured, $name);
 
             return is_array($raw) ? SidecarEndpointConfig::fromArray($raw) : null;
         } catch (InvalidArgumentException) {
@@ -385,6 +426,17 @@ final class SidecarManager
         $configured = $config->get('rust_bridge.sidecars', []);
 
         if (is_array($configured)) {
+            // Exact non-padded keys take precedence over whitespace-padded keys (matching findConfiguredSidecar()).
+            foreach ($configured as $name => $raw) {
+                if (! is_string($name)) {
+                    continue;
+                }
+                $trimmed = trim($name);
+                if ($trimmed === $name && $trimmed !== '' && $trimmed !== 'default' && is_array($raw) && ! isset($all[$trimmed])) {
+                    $all[$trimmed] = SidecarEndpointConfig::fromArray($raw);
+                }
+            }
+
             foreach ($configured as $name => $raw) {
                 if (! is_string($name)) {
                     continue;

@@ -69,16 +69,30 @@ Any standalone daemon (written in Rust or any other language) that implements th
 
 ### Standard Error Codes
 
-| Code | Meaning | Circuit Breaker Behaviour |
-| --- | --- | --- |
-| `UNAUTHORIZED` | Missing or invalid `auth_token` | Does **not** trip circuit breaker |
-| `UNKNOWN_MODULE` | Requested `module` is not registered | Does **not** trip circuit breaker |
-| `UNKNOWN_ACTION` | Requested `action` is not supported | Does **not** trip circuit breaker |
-| `INVALID_INPUT` | Malformed or out-of-range payload | Does **not** trip circuit breaker |
-| `FRAME_TOO_LARGE` | Request exceeded 4 MiB line limit (server closes socket) | Does **not** trip circuit breaker |
-| `MALFORMED_JSON` | Request line was not valid JSON (server closes socket) | Does **not** trip circuit breaker |
-| `INVALID_REQUEST_ID` | Request `id` exceeded 128 bytes (empty `id`; server closes socket) | Does **not** trip circuit breaker |
-| `RESPONSE_TOO_LARGE` | Response exceeded `--max-frame-response-bytes` (empty `id` Tier-3 fallback closes socket) | Does **not** trip circuit breaker |
+| Code | Meaning | Connection Lifecycle | Circuit Breaker Behaviour |
+| --- | --- | --- | --- |
+| `UNAUTHORIZED` | Missing or invalid `auth_token` | Server closes socket after **3 consecutive** `UNAUTHORIZED` frames | Does **not** trip circuit breaker |
+| `UNKNOWN_MODULE` | Requested `module` is not registered | Kept open | Does **not** trip circuit breaker |
+| `UNKNOWN_ACTION` | Requested `action` is not supported | Kept open | Does **not** trip circuit breaker |
+| `INVALID_INPUT` | Malformed or out-of-range domain argument | Kept open | Does **not** trip circuit breaker |
+| `INVALID_PAYLOAD` | Module payload failed JSON schema/type deserialization | Kept open | Does **not** trip circuit breaker |
+| `SERIALIZATION_ERROR` | Module response failed JSON serialization or raw CR/LF validation | Kept open | Does **not** trip circuit breaker |
+| `BUSY` | Module concurrency/capacity limiter rejected the request (e.g., `async-fanout` concurrent batch cap) | Kept open | Does **not** trip circuit breaker |
+| `RUNTIME_ERROR` | Unexpected internal runtime failure while executing the module (e.g., task join failure) | Kept open | Does **not** trip circuit breaker |
+| `FRAME_TOO_LARGE` | Request exceeded 4 MiB line limit (`id: ""`) | **Server closes socket** | Does **not** trip circuit breaker |
+| `MALFORMED_JSON` | Request line was not valid UTF-8 / JSON envelope (`id: ""`) | **Server closes socket** | Does **not** trip circuit breaker |
+| `INVALID_REQUEST_ID` | Request `id` exceeded 128 bytes (`id: ""`) | **Server closes socket** | Does **not** trip circuit breaker |
+| `RESPONSE_TOO_LARGE` | Response exceeded `--max-frame-response-bytes` | Tier-2 preserves `id` and keeps socket open; Tier-3 minimal fallback (`id: ""`) **closes socket** | Does **not** trip circuit breaker |
+
+### Server Connection-Close Rules
+
+The server closes a client connection immediately (after flushing any buffered error frame) on any of the following conditions:
+- Any empty-`id` request/framing rejection: `FRAME_TOO_LARGE`, `MALFORMED_JSON`, `INVALID_REQUEST_ID`, or Tier-3 empty-`id` `RESPONSE_TOO_LARGE`.
+- **3 consecutive `UNAUTHORIZED`** frames on the same connection (never resets blank-line counter).
+- **16 consecutive blank lines** without an authenticated frame.
+- **Unterminated NDJSON frame on EOF** (trailing bytes without `\n` are discarded without execution).
+- **Pre-authentication timeout** (`5s` hard deadline before the first valid authenticated RPC completes) or **idle timeout** (`--idle-timeout-secs`, default `60s`).
+- **Graceful shutdown drain deadline** (`5s` global budget on `SIGINT`/`SIGTERM`).
 
 Transport-level failures (refused connection, socket closed mid-exchange, read timeout) trip `CircuitBreakerTransport` when enabled.
 
@@ -97,12 +111,20 @@ Servers must respond with:
   "result": {
     "status": "ok",
     "protocol_version": 1,
-    "sidecar_version": "0.1.0",
+    "sidecar_version": "0.14.0",
     "auth_enabled": true,
     "modules": ["acme-search"],
     "actions": {
       "acme-search": ["query"]
+    },
+    "security": {
+      "max_connections": 256,
+      "max_frame_bytes": 4194304,
+      "max_frame_response_bytes": 16777216,
+      "worker_threads": 2
     }
   }
 }
 ```
+
+The optional `security` object reports daemon-enforced resource and policy ceilings (for example `block_private_networks`, `allowed_hosts_count`, `max_response_body_bytes`, `max_response_headers_bytes`, `max_total_response_bytes`, `max_batch_timeout_ms`, `max_connections`, `max_frame_bytes`, `max_frame_response_bytes`, and `worker_threads`) for operator diagnostics without exposing secrets.

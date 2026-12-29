@@ -4,6 +4,29 @@ All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-29
+
+### Security, Reliability, Performance & Formal Verification (Wave 46: Octane Sandbox CB Isolation, IPv6 Global Allowlist, Redaction & Hot-Path Perf)
+
+- **Octane sandbox `SidecarTransport::class` override under `circuit_breaker.enabled = true` (`src/Sidecar/SidecarManager.php`):** When `$name === 'default'` and `$sandboxConfig->circuitBreakerEnabled` is `true` and no distinct sandbox `CircuitBreakerTransport::class` is bound, checks `resolveDistinctSandboxTransport($container, SidecarTransport::class)` and wraps that sandbox inner transport in a sandbox-scoped `CircuitBreakerTransport` (cached in `$this->sandboxTransports[$container]['default']`) instead of delegating back to root.
+- **Dynamic `sidecarConnection` closures (`src/Modules/SidecarModuleDefinition.php`, `examples/laravel-http/src/LaravelHttpServiceProvider.php`, `examples/async-fanout/src/AsyncFanoutServiceProvider.php`):** Updates `SidecarModuleDefinition::__construct()` to accept `string|Closure $sidecarConnection = 'default'`, adds `resolveSidecarConnection(Application $app): string` used in both `resolve()` and `diagnose()`, and passes per-container config-reading closures from both example providers so Octane tenants can override `sidecar_connection` dynamically.
+- **Fail-closed IPv6 Global Unicast (`2000::/3`) SSRF allowlist (`examples/laravel-http/rust/core/src/policy.rs`):** After `to_ipv4_mapped()` and `embedded_ipv4()` checks (preserving allowed public `64:ff9b::8.8.8.8`, `::ffff:0:8.8.8.8`, `2002:808:808::1`), rejects any IPv6 address outside IANA Global Unicast `2000::/3` (`(segments[0] & 0xe000) != 0x2000`) plus the existing `2000::/3` special-purpose carve-outs (`2001::/23`, `2001:db8::/32`, `3fff::/20`).
+- **Secret redaction & pre-await zeroization (`examples/laravel-http/rust/core/src/{lib,policy}.rs`, `examples/laravel-http/src/Data/HttpBatchRequest.php`, `rust/sidecar/src/{protocol,server/connection}.rs`, `src/Data/SidecarReply.php`):**
+  - Scrubs `error_message` via `policy::scrub_error_credentials(m, "", "")` inside `HttpBatchItemResponse::fmt::Debug`.
+  - Fixes space+`/` credential leaks in Rust `scrub_error_credentials()` and CRLF+`/` credential leaks (plus WHATWG `Url::parse` control-char stripping bypass) in both Rust and PHP while preserving query `@` and multiline prose (`\ncontact ops@example.com`).
+  - Immediately zeroizes owned `auth_token` right after `self.auth.verify(...)` in `protocol.rs` and scrubs all non-payload raw frame bytes in `line_buf` before awaiting slow async module futures in `connection.rs`.
+  - Adds `#[\SensitiveParameter]` to `HttpBatchRequest::__construct($body)`, `HttpBatchRequest::postJson($payload)`, and `SidecarReply::success($result)`, plus `SidecarReply::__debugInfo()` redacting `$value` as `'[REDACTED]'`.
+- **CLI, protocol, config-key & `ImageLimits` hardening:**
+  - Rejects leading `.` and empty DNS labels (`host_part.starts_with('.') || host_part.split('.').any(str::is_empty)`) in `is_valid_host_pattern()`.
+  - Validates `--user-agent` against CR/LF/NUL/`HeaderValue::from_str`, rejects `--max-response-bytes 0`, and exposes `--max-batch-timeout-ms` and `--max-response-headers-bytes` in `laravel-rust-http-sidecar`.
+  - Masks `async-fanout` `checksum` to 63 bits (`& (i64::MAX as u64)`) for lossless PHP signed 64-bit `int` decoding; updates `docs/protocol-v1.md` with all error codes (`INVALID_PAYLOAD`, `SERIALIZATION_ERROR`, `BUSY`, `RUNTIME_ERROR`), server connection-close rules, and `"security"` health summary; aligns trimmed config keys in `SidecarManager::resolveConfig()` / `tryResolveRootConfig()` / `allNamedConfigs()`; exposes and uses clamped effective `ImageLimits` getters consistently across `limits.rs` and `lib.rs`.
+- **Verified performance upgrades:**
+  - Word-aligned `zeroize_slice` (`align_to_mut::<usize>()` + volatile stores, **`7.93x` faster** on 4 MiB buffers: `2,105.03 µs → 265.50 µs`, `15.80 GB/s`).
+  - Eliminates duplicate full-buffer CR/LF scan on `handle_raw_held` (single pass in `BoundedFrameWriter`, compacting only on rare `InvalidData` fallback) and pre-sizes `LaravelHttpModule::run_raw()` JSON output buffers.
+  - Reusable static error-handler closures in `SidecarTransport` and `PipelinedExchange` (**`2.24x` faster** hook setup over 100k calls, zero per-RPC closures, zero GC cycles).
+  - Vectorized `as_chunks::<16>()` opaque-alpha check + zero-alloc in-place `Rgba8 → Rgb8` compaction for opaque screenshots (**`1.52x` faster** vs `v0.13.0` on opaque 1080p RGBA8 PNG at `effort = 4`, `-25%` pixel RAM).
+- **Formal verification:** Extends `ClientConnectionPool.tla` with `NoInnerOverrideBypassUnderCircuitBreaker` + `client-pool-buggy-octane-inner-override-cb.cfg` (**68,667 states / 25,236 distinct**, 0 violations; **11/11** buggy cfgs exit 12; **48 domain invariants / 47 buggy counterexamples** across all 4 specs) and passes **73 AnTT Polyglot proofs** (`0` refused, `0` error diagnostics), **184/184** Rust release tests, and **264/264** PHP Pest tests with native `.so`.
+
 ## [0.13.0] - 2026-12-29
 
 ### Security, Reliability & Hardening (Wave 45: Octane Sandbox Auto-Resolution, Root Singleton Isolation, URL Control-Char/CRLF Redaction & Sidecar Frame/EOF Hardening)

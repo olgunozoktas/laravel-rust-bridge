@@ -119,8 +119,12 @@ impl OutboundHttpPolicy {
         }
     }
 
-    /// Validates a single header value (such as `content_type`) for CR/LF/NUL injection and HTTP header syntax.
-    pub(crate) fn validate_header_value(name: &str, value: &str) -> Result<(), String> {
+    /// Validates a single header value (such as `content_type` or `user-agent`) for CR/LF/NUL injection and HTTP header syntax.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable validation error if `value` contains CR/LF/NUL or invalid HTTP header characters.
+    pub fn validate_header_value(name: &str, value: &str) -> Result<(), String> {
         if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
             return Err(format!(
                 "header `{name}` contains invalid control characters"
@@ -225,7 +229,14 @@ fn crlf_authority_continuation_end(rest: &str, nl_pos: usize) -> Option<usize> {
             b'\r' | b'\n' => {
                 idx += 1;
             }
-            b' ' | b'\t' | b'/' | b'?' | b'#' => break,
+            b' ' | b'\t' => break,
+            b'/' | b'?' | b'#' => {
+                if saw_at {
+                    break;
+                }
+                idx += 1;
+                end = idx;
+            }
             _ => {
                 if rest[idx..].starts_with("://") {
                     idx += 3;
@@ -319,8 +330,20 @@ pub(crate) fn redact_url_credentials(raw_url: &str) -> String {
         let (_, malformed_sep) = malformed_authority_scan_end(&raw_url[sep_idx + 3..]);
         malformed_sep
     });
+    // WHATWG `Url::parse` silently strips ASCII tabs/CR/LF before parsing, which can turn
+    // malformed userinfo like `https://alice:p@ss\r\n/word@example.com/v1` or
+    // `https://alice:8080\r\n/ss@example.com/v1` into a credential-free path. Bypass `Url::parse`
+    // whenever control characters appear inside the first authority segment.
+    let has_control_in_first_segment = raw_url.find("://").is_some_and(|sep_idx| {
+        let rest = &raw_url[sep_idx + 3..];
+        let (scan_end, _) = malformed_authority_scan_end(rest);
+        rest[..scan_end].bytes().any(|b| b.is_ascii_control())
+    });
 
-    let outer = if !has_malformed_sep && let Ok(mut parsed) = Url::parse(raw_url) {
+    let outer = if !has_malformed_sep
+        && !has_control_in_first_segment
+        && let Ok(mut parsed) = Url::parse(raw_url)
+    {
         if parsed.username().is_empty() && parsed.password().is_none() {
             raw_url.to_owned()
         } else {
@@ -329,23 +352,22 @@ pub(crate) fn redact_url_credentials(raw_url: &str) -> String {
             parsed.to_string()
         }
     } else if let Some(sep_idx) = raw_url.find("://") {
-        // Fallback raw stripper for unparseable URLs or malformed `://`-in-userinfo credentials.
+        // Fallback raw stripper for unparseable URLs, control-char URLs, or malformed `://`-in-userinfo.
         // Do NOT truncate at whitespace/control chars before `rfind('@')` so passwords containing
-        // spaces, control characters, or `://` are always redacted.
+        // spaces, control characters, `\r`/`\n`, or `://` are always redacted.
         let auth_start = sep_idx + 3;
         let rest = &raw_url[auth_start..];
         let (scan_end, malformed_sep) = malformed_authority_scan_end(rest);
-        let at_idx = if malformed_sep {
-            let mut token_end = rest[..scan_end]
+        let at_idx = if let Some(nl_pos) = rest[..scan_end].find(['\r', '\n']) {
+            if let Some(cont_end) = crlf_authority_continuation_end(&rest[..scan_end], nl_pos) {
+                rest[..cont_end].rfind('@')
+            } else {
+                rest[..nl_pos].rfind('@')
+            }
+        } else if malformed_sep {
+            let token_end = rest[..scan_end]
                 .find(|c: char| c.is_whitespace() || c.is_control())
                 .unwrap_or(scan_end);
-            if token_end < scan_end
-                && matches!(rest.as_bytes()[token_end], b'\r' | b'\n')
-                && let Some(cont_end) =
-                    crlf_authority_continuation_end(&rest[..scan_end], token_end)
-            {
-                token_end = cont_end;
-            }
             rest[..token_end]
                 .rfind('@')
                 .or_else(|| rest[..scan_end].rfind('@'))
@@ -411,15 +433,25 @@ pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &s
 
         // Before accepting `Url::parse(full_token)` as credential-free, check whether
         // `rest[token_end_rel..scan_end]` contains an `@` in the continuation of this URL's
-        // authority (same line before `/`, `?`, `#`, or embedded `\r`/`\n` inside userinfo).
+        // authority (same line up to the first `/`, `?`, `#` AFTER `@`, or embedded `\r`/`\n`
+        // inside userinfo).
         let token_has_path_delim = token.contains(['/', '?', '#']);
         let trailing_authority_end = if !token_has_path_delim && token_end_rel < scan_end {
             let trailing = &rest[token_end_rel..scan_end];
             let nl_rel = trailing.find(['\n', '\r']).unwrap_or(trailing.len());
             let same_line = &trailing[..nl_rel];
-            let delim_rel = same_line.find(['/', '?', '#']).unwrap_or(same_line.len());
-            if same_line[..delim_rel].contains('@') {
-                Some(token_end_rel + delim_rel)
+            let mut saw_at = false;
+            let mut same_line_end = same_line.len();
+            for (idx, &b) in same_line.as_bytes().iter().enumerate() {
+                if b == b'@' {
+                    saw_at = true;
+                } else if matches!(b, b'/' | b'?' | b'#') && saw_at {
+                    same_line_end = idx;
+                    break;
+                }
+            }
+            if saw_at {
+                Some(token_end_rel + same_line_end)
             } else if nl_rel < trailing.len() {
                 crlf_authority_continuation_end(&rest[..scan_end], token_end_rel + nl_rel)
             } else {
@@ -451,8 +483,16 @@ pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &s
                 && let Some(at_idx) = rest[..auth_tail_end].rfind('@')
             {
                 // Whitespace/control-char/CRLF-split userinfo (e.g. `https://secret_tok en@example.com/v1`,
-                // `https://alice:8080 pw@example.com/v1`, `https://alice:pa\r\nss@example.com/v1`):
-                // strip up to the last `@` in the authority tail and resume right after `@`.
+                // `https://alice:8080 pw@example.com/v1`, `https://alice:8080 /secret@example.com/v1`,
+                // `https://alice:pa\r\nss@example.com/v1`): strip up to the last `@` in the authority tail.
+                cursor = auth_start + at_idx + 1;
+            } else if token_end_rel < scan_end
+                && matches!(rest.as_bytes()[token_end_rel], b'\r' | b'\n')
+                && let Some(cont_end) =
+                    crlf_authority_continuation_end(&rest[..scan_end], token_end_rel)
+                && let Some(at_idx) = rest[..cont_end].rfind('@')
+            {
+                // Malformed userinfo containing `/` or `@` followed by `\r`/`\n` continuation.
                 cursor = auth_start + at_idx + 1;
             } else if let Some(at_idx) = token_until_scan_end.rfind('@') {
                 // Malformed URL: fail closed and strip everything up to the last `@` before whitespace/next URL.
@@ -495,7 +535,11 @@ pub fn is_valid_host_pattern(pattern: &str) -> bool {
         return false;
     }
     let host_part = p.strip_prefix("*.").unwrap_or(&p);
-    if host_part.is_empty() || host_part.contains('*') {
+    if host_part.is_empty()
+        || host_part.contains('*')
+        || host_part.starts_with('.')
+        || host_part.split('.').any(str::is_empty)
+    {
         return false;
     }
     !host_part.bytes().any(|b| {
@@ -528,7 +572,8 @@ fn host_matches_allowlist(host: &str, patterns: &[String]) -> bool {
 }
 
 /// Returns `true` for loopback, private, link-local (AWS/GCP/Azure metadata), CGNAT, multicast,
-/// unspecified, special-purpose RFC ranges, or IPv4-mapped private IPv6 addresses.
+/// unspecified, special-purpose RFC ranges, non-Global-Unicast IPv6 addresses, or IPv4-mapped/embedded
+/// private IPv6 addresses.
 #[must_use]
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
@@ -569,32 +614,22 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
     }
 
     let segments = ip.segments();
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        // Discard-Only Address Block (100::/64, RFC 6666)
-        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
-        // Dummy IPv6 Prefix for Translators (100:0:0:1::/64, RFC 9780)
-        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0x0001)
-        // Segment Routing (SRv6) SIDs (5f00::/16, RFC 9602)
-        || segments[0] == 0x5f00
-        // Unique Local Addresses (fc00::/7)
-        || (segments[0] & 0xfe00) == 0xfc00
-        // Reserved IETF block (fe00::/9)
-        || (segments[0] & 0xff80) == 0xfe00
-        // Link-local unicast (fe80::/10)
-        || (segments[0] & 0xffc0) == 0xfe80
-        // Deprecated site-local (fec0::/10)
-        || (segments[0] & 0xffc0) == 0xfec0
-        // Local-use NAT64 translation prefix (64:ff9b:1::/48, RFC 8215):
-        // embedding position is operator-defined, so block unconditionally.
-        || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001)
-        // IETF Protocol Assignments (2001::/23, RFC 2928), which encompasses:
-        //   - Teredo (2001::/32, RFC 4380)
-        //   - Benchmarking (2001:2::/48, RFC 5180)
-        //   - Deprecated ORCHID (2001:10::/28, RFC 4843)
-        //   - ORCHIDv2 (2001:20::/28, RFC 7343)
-        || (segments[0] == 0x2001 && (segments[1] & 0xfe00) == 0x0000)
+    // Fail-closed IANA Global Unicast (`2000::/3`) allowlist: rejects loopback (`::1`), unspecified
+    // (`::`), multicast (`ff00::/8`), ULA (`fc00::/7`), link-local (`fe80::/10`), site-local
+    // (`fec0::/10`), reserved IETF (`fe00::/9`), Discard-Only (`100::/64`), Dummy Translator
+    // (`100:0:0:1::/64`), SRv6 (`5f00::/16`), local-use NAT64 (`64:ff9b:1::/48`), and all other
+    // unassigned/reserved IPv6 prefixes outside `2000::/3`.
+    if (segments[0] & 0xe000) != 0x2000 {
+        return true;
+    }
+
+    // Special-purpose non-global blocks carved out inside `2000::/3`:
+    // IETF Protocol Assignments (2001::/23, RFC 2928), which encompasses:
+    //   - Teredo (2001::/32, RFC 4380)
+    //   - Benchmarking (2001:2::/48, RFC 5180)
+    //   - Deprecated ORCHID (2001:10::/28, RFC 4843)
+    //   - ORCHIDv2 (2001:20::/28, RFC 7343)
+    (segments[0] == 0x2001 && (segments[1] & 0xfe00) == 0x0000)
         // Documentation (2001:db8::/32, RFC 3849)
         || (segments[0] == 0x2001 && segments[1] == 0x0db8)
         // Documentation (3fff::/20, RFC 9637)
@@ -973,10 +1008,20 @@ mod tests {
             let ip: IpAddr = raw.parse().expect("valid IPv6");
             assert!(is_blocked_ip(ip), "expected {raw} to be blocked");
         }
-        // Adjacent non-blocked public ranges stay allowed
-        for raw in ["5f01::1", "100:0:0:2::1", "2606:4700:4700::1111"] {
+        // Non-Global-Unicast prefixes outside 2000::/3 are blocked; Global Unicast remains allowed.
+        for raw in ["5f01::1", "100:0:0:2::1", "4000::1", "1fff::1"] {
             let ip: IpAddr = raw.parse().expect("valid IPv6");
-            assert!(!is_blocked_ip(ip), "expected {raw} to remain allowed");
+            assert!(
+                is_blocked_ip(ip),
+                "expected {raw} outside 2000::/3 to be blocked"
+            );
+        }
+        for raw in ["2001:200::1", "2606:4700:4700::1111", "3fff:1000::1"] {
+            let ip: IpAddr = raw.parse().expect("valid IPv6");
+            assert!(
+                !is_blocked_ip(ip),
+                "expected Global Unicast {raw} to remain allowed"
+            );
         }
     }
 
@@ -1268,5 +1313,152 @@ mod tests {
 
         let multiline = "https://alice:foo://bar\ncontact ops@example.com";
         assert!(scrub_error_credentials(multiline, "", "").contains("contact ops@example.com"));
+    }
+
+    #[test]
+    fn v0140_ipv6_global_unicast_allowlist_redaction_and_host_patterns() {
+        // F3: Fail-closed IANA Global Unicast (2000::/3) allowlist blocks all non-2000::/3 prefixes
+        // while preserving allowed public IPv4-mapped/embedded addresses and public 2000::/3 hosts.
+        for raw in [
+            "::",
+            "::1",
+            "0100::1",
+            "1fff:ffff::1",
+            "4000::1",
+            "5f00::1",
+            "5f01::1",
+            "6000::1",
+            "8000::1",
+            "a000::1",
+            "c000::1",
+            "e000::1",
+            "fc00::1",
+            "fe80::1",
+            "fec0::1",
+            "ff00::1",
+            "2001::1",
+            "2001:1ff:ffff::1",
+            "2001:db8::1",
+            "3fff::1",
+            "3fff:0fff:ffff::1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::8.8.8.8",
+            "::ffff:0:127.0.0.1",
+            "2002:7f00:1::1",
+        ] {
+            let ip: IpAddr = raw.parse().expect("valid IPv6");
+            assert!(is_blocked_ip(ip), "expected {raw} to be blocked");
+        }
+
+        for raw in [
+            "64:ff9b::8.8.8.8",
+            "::ffff:0:8.8.8.8",
+            "::ffff:8.8.8.8",
+            "2002:808:808::1",
+            "2000::1",
+            "2001:200::1",
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+            "3fff:1000::1",
+        ] {
+            let ip: IpAddr = raw.parse().expect("valid IPv6");
+            assert!(!is_blocked_ip(ip), "expected {raw} to be allowed");
+        }
+
+        // F4b: space+slash and CRLF+slash passwords must NEVER leak while preserving normal prose & query emails.
+        for (raw, expected) in [
+            (
+                "https://alice:8080 /secret@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:8080 pa/ss@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://secret_tok /en@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:8080 pa?sec@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:8080 pa#sec@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:pa\r\n/ss@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:8080\r\n/ss@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:pa\n/ss@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:pa\r\nss/word@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:p@ss\r\n/word@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:p/a@ss\r\n/word@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:pa\r\nss?sec@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:pa\r\nss#sec@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:pa\r\nss@example.com/users?email=bob@example.com",
+                "https://example.com/users?email=bob@example.com",
+            ),
+        ] {
+            let redacted = redact_url_credentials(raw);
+            assert_eq!(redacted, expected, "redact_url_credentials({raw:?})");
+            assert!(!redacted.contains("alice"), "leaked in {redacted}");
+            assert!(!redacted.contains("secret_tok"), "leaked in {redacted}");
+
+            let err = format!("failed on {raw} (contact ops@example.com)");
+            let scrubbed = scrub_error_credentials(&err, "", "");
+            assert_eq!(
+                scrubbed,
+                format!("failed on {expected} (contact ops@example.com)"),
+                "scrub_error_credentials({err:?})"
+            );
+        }
+
+        let multiline = "https://alice:foo://bar\ncontact ops@example.com";
+        assert!(scrub_error_credentials(multiline, "", "").contains("contact ops@example.com"));
+
+        // F5: Reject leading dot and empty DNS labels in host allowlist patterns.
+        for invalid in [
+            ".example.com",
+            "..example.com",
+            "*..example.com",
+            "api..example.com",
+            "*.api..example.com",
+        ] {
+            assert!(
+                !is_valid_host_pattern(invalid),
+                "expected invalid host pattern `{invalid}` to be rejected"
+            );
+        }
+        for valid in ["api.example.com", "*.example.com", "api.example.com."] {
+            assert!(
+                is_valid_host_pattern(valid),
+                "expected valid host pattern `{valid}` to be accepted"
+            );
+        }
     }
 }

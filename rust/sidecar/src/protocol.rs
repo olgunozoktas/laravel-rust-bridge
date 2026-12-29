@@ -150,6 +150,18 @@ impl WireResponse {
     }
 }
 
+/// Synchronously authenticated dispatch plan produced by [`ModuleRegistry::prepare_wire_dispatch`]
+/// so the connection loop can volatile-zeroize raw frame auth bytes before awaiting async modules.
+pub(crate) enum PreparedWireDispatch {
+    Immediate(WireResponse),
+    Async {
+        id: String,
+        module: Arc<dyn SidecarModule>,
+        action: String,
+        payload_range: Option<(usize, usize)>,
+    },
+}
+
 /// Structured error returned inside an [`RpcResponse`].
 #[derive(Debug, Serialize)]
 pub struct RpcError {
@@ -213,7 +225,11 @@ impl ModuleRegistry {
 
     /// Authenticates and dispatches a decoded RPC request to the matching registered module.
     pub async fn dispatch(&self, mut request: RpcRequest) -> RpcResponse {
-        if !self.auth.verify(request.auth_token.as_deref()) {
+        let auth_ok = self.auth.verify(request.auth_token.as_deref());
+        if let Some(mut tok) = request.auth_token.take() {
+            crate::auth::zeroize_string(&mut tok);
+        }
+        if !auth_ok {
             return unauthorized(&request.id);
         }
         if request.id.len() > MAX_REQUEST_ID_BYTES {
@@ -245,9 +261,13 @@ impl ModuleRegistry {
         &self,
         frame: &str,
     ) -> Result<(RpcResponse, Option<ReplyHold>), serde_json::Error> {
-        let envelope: RequestEnvelope<'_> = serde_json::from_str(frame)?;
+        let mut envelope: RequestEnvelope<'_> = serde_json::from_str(frame)?;
+        let auth_ok = self.auth.verify(envelope.auth_token.as_deref());
+        if let Some(Cow::Owned(mut tok)) = envelope.auth_token.take() {
+            crate::auth::zeroize_string(&mut tok);
+        }
 
-        if !self.auth.verify(envelope.auth_token.as_deref()) {
+        if !auth_ok {
             return Ok((unauthorized(envelope.id.as_ref()), None));
         }
         if envelope.id.len() > MAX_REQUEST_ID_BYTES {
@@ -269,22 +289,29 @@ impl ModuleRegistry {
             .await)
     }
 
-    /// Zero-DOM connection hot path: dispatches via [`SidecarModule::handle_raw_held`] when the target
-    /// module opts in, falling back to `Value` + [`SidecarModule::handle_held`] for all other modules.
-    pub(crate) async fn dispatch_frame_wire_held(
+    /// Synchronously parses the NDJSON envelope, verifies `auth_token`, immediately zeroizes any
+    /// owned token allocation, and resolves the target module so the connection loop can scrub
+    /// raw frame auth bytes in `line_buf` BEFORE awaiting any slow async module future.
+    pub(crate) fn prepare_wire_dispatch(
         &self,
         frame: &str,
-    ) -> Result<(WireResponse, Option<ReplyHold>), serde_json::Error> {
-        let envelope: RequestEnvelope<'_> = serde_json::from_str(frame)?;
+        frame_buf_base_ptr: usize,
+    ) -> Result<PreparedWireDispatch, serde_json::Error> {
+        let mut envelope: RequestEnvelope<'_> = serde_json::from_str(frame)?;
+        let auth_ok = self.auth.verify(envelope.auth_token.as_deref());
+        if let Some(Cow::Owned(mut tok)) = envelope.auth_token.take() {
+            crate::auth::zeroize_string(&mut tok);
+        }
 
-        if !self.auth.verify(envelope.auth_token.as_deref()) {
-            return Ok((
-                WireResponse::Value(unauthorized(envelope.id.as_ref())),
-                None,
-            ));
+        if !auth_ok {
+            return Ok(PreparedWireDispatch::Immediate(WireResponse::Value(
+                unauthorized(envelope.id.as_ref()),
+            )));
         }
         if envelope.id.len() > MAX_REQUEST_ID_BYTES {
-            return Ok((WireResponse::Value(invalid_request_id()), None));
+            return Ok(PreparedWireDispatch::Immediate(WireResponse::Value(
+                invalid_request_id(),
+            )));
         }
 
         let id = envelope.id.as_ref().to_owned();
@@ -292,7 +319,9 @@ impl ModuleRegistry {
         let action = envelope.action.as_ref();
 
         if module_name == "system" && action == "health" {
-            return Ok((WireResponse::Value(self.health_response(id)), None));
+            return Ok(PreparedWireDispatch::Immediate(WireResponse::Value(
+                self.health_response(id),
+            )));
         }
 
         let Some(module) = self.modules.get(module_name) else {
@@ -301,52 +330,96 @@ impl ModuleRegistry {
                 "UNKNOWN_MODULE",
                 format!("unsupported module `{module_name}`"),
             );
-            return Ok((WireResponse::Value(unknown), None));
+            return Ok(PreparedWireDispatch::Immediate(WireResponse::Value(
+                unknown,
+            )));
         };
 
-        let raw_payload: &RawValue = envelope.payload.unwrap_or(&NULL_RAW_PAYLOAD);
+        let payload_range = envelope.payload.map(|raw| {
+            let raw_str = raw.get();
+            let start = raw_str.as_ptr() as usize - frame_buf_base_ptr;
+            (start, start + raw_str.len())
+        });
 
-        if let Some(raw_fut) = module.handle_raw_held(action, raw_payload) {
+        Ok(PreparedWireDispatch::Async {
+            id,
+            module: Arc::clone(module),
+            action: action.to_owned(),
+            payload_range,
+        })
+    }
+
+    /// Executes an already-authenticated [`PreparedWireDispatch`] against the (auth-scrubbed) frame buffer.
+    ///
+    /// Returns [`WireResponse::Raw`] directly without a redundant pre-scan for CR/LF: `BoundedFrameWriter`
+    /// enforces single-line NDJSON in a single pass while copying into `write_buf`, and the connection loop
+    /// compacts only on the rare `InvalidData` fallback when a custom module emits pretty-printed JSON.
+    pub(crate) async fn execute_prepared_wire_dispatch(
+        &self,
+        prepared: PreparedWireDispatch,
+        frame_buf: &[u8],
+    ) -> Result<(WireResponse, Option<ReplyHold>), serde_json::Error> {
+        let PreparedWireDispatch::Async {
+            id,
+            module,
+            action,
+            payload_range,
+        } = prepared
+        else {
+            let PreparedWireDispatch::Immediate(resp) = prepared else {
+                unreachable!()
+            };
+            return Ok((resp, None));
+        };
+
+        let raw_payload: &RawValue = match payload_range {
+            Some((start, end)) => {
+                let payload_str = std::str::from_utf8(&frame_buf[start..end])
+                    .expect("validated UTF-8 payload slice inside frame_buf");
+                serde_json::from_str(payload_str)?
+            }
+            None => &NULL_RAW_PAYLOAD,
+        };
+
+        if let Some(raw_fut) = module.handle_raw_held(&action, raw_payload) {
             let (result, hold) = raw_fut.await;
             let response = match result {
-                Ok(raw_result) => {
-                    if raw_result
-                        .get()
-                        .as_bytes()
-                        .iter()
-                        .any(|&b| b == b'\n' || b == b'\r')
-                    {
-                        match serde_json::from_str::<Value>(raw_result.get()) {
-                            Ok(compacted) => WireResponse::Value(RpcResponse::ok(id, compacted)),
-                            Err(_) => WireResponse::Value(RpcResponse::err(
-                                id,
-                                "SERIALIZATION_ERROR",
-                                "module raw JSON response contained unescaped CR/LF",
-                            )),
-                        }
-                    } else {
-                        WireResponse::Raw(RawRpcResponse {
-                            id,
-                            ok: true,
-                            result: raw_result,
-                        })
-                    }
-                }
+                Ok(raw_result) => WireResponse::Raw(RawRpcResponse {
+                    id,
+                    ok: true,
+                    result: raw_result,
+                }),
                 Err(error) => WireResponse::Value(RpcResponse::err(id, error.code, error.message)),
             };
             return Ok((response, hold));
         }
 
-        let payload = match envelope.payload {
-            Some(raw) => serde_json::from_str(raw.get())?,
+        let payload = match payload_range {
+            Some((start, end)) => {
+                let payload_str = std::str::from_utf8(&frame_buf[start..end])
+                    .expect("validated UTF-8 payload slice inside frame_buf");
+                serde_json::from_str(payload_str)?
+            }
             None => Value::Null,
         };
-        let (result, hold) = module.handle_held(action, payload).await;
+        let (result, hold) = module.handle_held(&action, payload).await;
         let response = match result {
             Ok(value) => RpcResponse::ok(id, value),
             Err(error) => RpcResponse::err(id, error.code, error.message),
         };
         Ok((WireResponse::Value(response), hold))
+    }
+
+    /// Zero-DOM connection hot path: dispatches via [`SidecarModule::handle_raw_held`] when the target
+    /// module opts in, falling back to `Value` + [`SidecarModule::handle_held`] for all other modules.
+    #[cfg(test)]
+    pub(crate) async fn dispatch_frame_wire_held(
+        &self,
+        frame: &str,
+    ) -> Result<(WireResponse, Option<ReplyHold>), serde_json::Error> {
+        let prepared = self.prepare_wire_dispatch(frame, frame.as_ptr() as usize)?;
+        self.execute_prepared_wire_dispatch(prepared, frame.as_bytes())
+            .await
     }
 
     fn health_response(&self, id: String) -> RpcResponse {

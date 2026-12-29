@@ -111,9 +111,39 @@ pub const fn clamp_total_output_pixels_limit(requested: u64) -> u64 {
 const _: () = assert!(MAX_TOTAL_OUTPUT_PIXELS_LIMIT == 1_073_610_756);
 
 impl ImageLimits {
+    /// Returns the effective upper-clamped `max_source_width` bound (0 remains 0).
+    #[must_use]
+    pub const fn effective_max_source_width(&self) -> u32 {
+        if self.max_source_width == 0 {
+            0
+        } else {
+            clamp_dimension_limit(self.max_source_width, MAX_DIMENSION)
+        }
+    }
+
+    /// Returns the effective upper-clamped `max_source_height` bound (0 remains 0).
+    #[must_use]
+    pub const fn effective_max_source_height(&self) -> u32 {
+        if self.max_source_height == 0 {
+            0
+        } else {
+            clamp_dimension_limit(self.max_source_height, MAX_DIMENSION)
+        }
+    }
+
+    /// Returns the effective upper-clamped `max_source_pixels` bound (0 remains 0).
+    #[must_use]
+    pub const fn effective_max_source_pixels(&self) -> u64 {
+        if self.max_source_pixels == 0 {
+            0
+        } else {
+            clamp_source_pixels_limit(self.max_source_pixels)
+        }
+    }
+
     /// Returns the effective upper-clamped `max_variants` bound (0 remains 0).
     #[must_use]
-    pub(crate) const fn effective_max_variants(&self) -> usize {
+    pub const fn effective_max_variants(&self) -> usize {
         if self.max_variants == 0 {
             0
         } else {
@@ -123,7 +153,7 @@ impl ImageLimits {
 
     /// Returns the effective upper-clamped `max_total_output_pixels` bound (0 remains 0).
     #[must_use]
-    pub(crate) const fn effective_max_total_output_pixels(&self) -> u64 {
+    pub const fn effective_max_total_output_pixels(&self) -> u64 {
         if self.max_total_output_pixels == 0 {
             0
         } else {
@@ -169,24 +199,25 @@ impl ImageLimits {
             ));
         }
 
-        if self.max_source_width == 0 || self.max_source_height == 0 {
+        let max_width = self.effective_max_source_width();
+        let max_height = self.effective_max_source_height();
+        if max_width == 0 || max_height == 0 {
             return Err(ImageVariantError::LimitExceeded(
                 "configured source dimension limits must be positive".to_owned(),
             ));
         }
 
-        if width > self.max_source_width || height > self.max_source_height {
+        if width > max_width || height > max_height {
             return Err(ImageVariantError::LimitExceeded(format!(
-                "source dimensions {width}x{height} exceed limit {}x{}",
-                self.max_source_width, self.max_source_height
+                "source dimensions {width}x{height} exceed limit {max_width}x{max_height}"
             )));
         }
 
+        let max_pixels = self.effective_max_source_pixels();
         let pixels = u64::from(width).saturating_mul(u64::from(height));
-        if pixels > self.max_source_pixels {
+        if pixels > max_pixels {
             return Err(ImageVariantError::LimitExceeded(format!(
-                "source image has {pixels} pixels, exceeding decompression-bomb limit {}",
-                self.max_source_pixels
+                "source image has {pixels} pixels, exceeding decompression-bomb limit {max_pixels}"
             )));
         }
 
@@ -196,12 +227,7 @@ impl ImageLimits {
     /// The memory budget for one decode: 4 bytes/pixel RGBA (capped at `MAX_DIMENSION^2`) plus modest decoder headroom.
     #[must_use]
     pub(crate) fn max_alloc_bytes(&self) -> u64 {
-        let effective_pixels = if self.max_source_pixels == 0 {
-            0
-        } else {
-            clamp_source_pixels_limit(self.max_source_pixels)
-        };
-        effective_pixels
+        self.effective_max_source_pixels()
             .saturating_mul(4)
             .saturating_add(32 * 1024 * 1024)
     }
@@ -229,16 +255,8 @@ impl ImageLimits {
     #[must_use]
     pub(crate) fn to_codec_limits(self) -> image::Limits {
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(if self.max_source_width == 0 {
-            0
-        } else {
-            clamp_dimension_limit(self.max_source_width, MAX_DIMENSION)
-        });
-        limits.max_image_height = Some(if self.max_source_height == 0 {
-            0
-        } else {
-            clamp_dimension_limit(self.max_source_height, MAX_DIMENSION)
-        });
+        limits.max_image_width = Some(self.effective_max_source_width());
+        limits.max_image_height = Some(self.effective_max_source_height());
         limits.max_alloc = Some(self.max_alloc_bytes());
         limits
     }

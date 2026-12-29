@@ -20,19 +20,20 @@ final readonly class SidecarModuleDefinition implements RustModuleDefinition
     /**
      * @param  class-string|null  $contract  Optional interface FQCN to bind in the Laravel container.
      * @param  Closure(Application, SidecarTransportInterface): object  $factory
+     * @param  string|Closure(Application): string  $sidecarConnection
      */
     public function __construct(
         public string $name,
         public Closure $factory,
         public ?string $contract = null,
-        public string $sidecarConnection = 'default',
+        public string|Closure $sidecarConnection = 'default',
         public ?string $package = null,
     ) {
         if (trim($this->name) === '') {
             throw new InvalidArgumentException('Sidecar module name cannot be empty.');
         }
 
-        if (trim($this->sidecarConnection) === '') {
+        if (is_string($this->sidecarConnection) && trim($this->sidecarConnection) === '') {
             throw new InvalidArgumentException('Sidecar connection name cannot be empty.');
         }
     }
@@ -57,28 +58,43 @@ final readonly class SidecarModuleDefinition implements RustModuleDefinition
         return $this->package;
     }
 
+    public function resolveSidecarConnection(Application $app): string
+    {
+        $resolved = $this->sidecarConnection instanceof Closure
+            ? ($this->sidecarConnection)($app)
+            : $this->sidecarConnection;
+
+        if (! is_string($resolved) || trim($resolved) === '') {
+            throw new InvalidArgumentException('Sidecar connection name cannot be empty.');
+        }
+
+        return trim($resolved);
+    }
+
     public function resolve(Application $app, BridgeContext $context): object
     {
-        $transport = $context->sidecars->connection($this->sidecarConnection, $app);
+        $connection = $this->resolveSidecarConnection($app);
+        $transport = $context->sidecars->connection($connection, $app);
 
         return ($this->factory)($app, $transport);
     }
 
     public function diagnose(Application $app, BridgeContext $context): ModuleDiagnostic
     {
-        $health = $context->sidecarHealth($this->sidecarConnection);
+        $connection = $this->resolveSidecarConnection($app);
+        $health = $context->sidecarHealth($connection);
 
         if (! $context->probeSidecars) {
             $status = 'configured';
-            $detail = sprintf('sidecar:%s (probe skipped)', $this->sidecarConnection);
+            $detail = sprintf('sidecar:%s (probe skipped)', $connection);
         } elseif (is_array($health)) {
             $advertised = is_array($health['modules'] ?? null) ? $health['modules'] : [];
             $found = in_array($this->name, $advertised, true);
             $status = $found ? 'ready' : 'not advertised';
-            $detail = sprintf('sidecar:%s (v%s)', $this->sidecarConnection, (string) ($health['sidecar_version'] ?? 'unknown'));
+            $detail = sprintf('sidecar:%s (v%s)', $connection, (string) ($health['sidecar_version'] ?? 'unknown'));
         } else {
             $status = 'unreachable';
-            $detail = sprintf('sidecar:%s unreachable', $this->sidecarConnection);
+            $detail = sprintf('sidecar:%s unreachable', $connection);
         }
 
         return new ModuleDiagnostic(

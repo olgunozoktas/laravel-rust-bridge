@@ -23,10 +23,6 @@ final class LaravelHttpServiceProvider extends ServiceProvider
 
     public function boot(BridgeManager $bridge): void
     {
-        /** @var ConfigRepository $config */
-        $config = $this->app->make('config');
-        $connection = (string) $config->get('rust_bridge.laravel_http.sidecar_connection', 'default');
-
         $bridge->registerSidecarModule(new SidecarModuleDefinition(
             name: self::MODULE_NAME,
             factory: static function (Application $app, SidecarTransportInterface $transport): object {
@@ -39,7 +35,12 @@ final class LaravelHttpServiceProvider extends ServiceProvider
                 );
             },
             contract: ConcurrentHttpClient::class,
-            sidecarConnection: $connection,
+            sidecarConnection: static function (Application $app): string {
+                /** @var ConfigRepository $cfg */
+                $cfg = $app->make('config');
+
+                return (string) $cfg->get('rust_bridge.laravel_http.sidecar_connection', 'default');
+            },
             package: 'examples/laravel-http',
         ));
     }

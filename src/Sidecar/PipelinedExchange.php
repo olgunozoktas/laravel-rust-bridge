@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Olgun\RustBridge\Sidecar;
 
+use Closure;
 use InvalidArgumentException;
 use Olgun\RustBridge\Data\SidecarCall;
 use Olgun\RustBridge\Exceptions\SidecarTransportException;
@@ -30,6 +31,12 @@ final class PipelinedExchange
 
     /** Maximum slice written per non-blocking `fwrite()` call, bounding peak write buffer memory to 64 KiB. */
     private const WRITE_CHUNK_BYTES = 65_536;
+
+    /** Reusable error-handler closure shared across pipelined exchanges (zero per-batch closure allocations). */
+    private static ?Closure $ioErrorHandler = null;
+
+    /** Latest stream warning captured inside the active run(). */
+    private static ?string $lastIoWarning = null;
 
     /**
      * Floors the maximum response line length to at least 1 byte (formally verified by AnTT).
@@ -197,14 +204,16 @@ final class PipelinedExchange
         $unexpectedBytes = false;
         $usePollingFallback = false;
         $pollBackoffUs = 100;
-        $ioWarning = null;
 
         stream_set_blocking($stream, false);
-        set_error_handler(static function (int $severity, string $message) use (&$ioWarning): bool {
-            $ioWarning = $message;
+        self::$ioErrorHandler ??= static function (int $severity, string $message): bool {
+            self::$lastIoWarning = $message;
 
             return true;
-        });
+        };
+        $previousIoWarning = self::$lastIoWarning;
+        self::$lastIoWarning = null;
+        set_error_handler(self::$ioErrorHandler);
 
         try {
             while (count($lines) < $frameCount) {
@@ -229,15 +238,15 @@ final class PipelinedExchange
                     $write = $shouldWrite ? [$stream] : [];
                     $except = null;
 
-                    $ioWarning = null;
+                    self::$lastIoWarning = null;
                     $ready = stream_select($read, $write, $except, $seconds, $microseconds);
 
                     if ($ready === false) {
-                        if (self::isInterruptedSystemCall($ioWarning)) {
+                        if (self::isInterruptedSystemCall(self::$lastIoWarning)) {
                             // Retry EINTR cleanly under the shared monotonic $deadlineNs without clobbering error_get_last().
                             continue;
                         }
-                        if (self::isFdSetSizeError($ioWarning)) {
+                        if (self::isFdSetSizeError(self::$lastIoWarning)) {
                             // Switch to bounded non-blocking polling when the socket FD exceeds FD_SETSIZE (1024).
                             $usePollingFallback = true;
                         } else {
@@ -273,9 +282,9 @@ final class PipelinedExchange
                         }
                     }
 
-                    $ioWarning = null;
+                    self::$lastIoWarning = null;
                     $written = fwrite($stream, $chunk);
-                    if (($written === false || $written === 0) && self::isInterruptedSystemCall($ioWarning)) {
+                    if (($written === false || $written === 0) && self::isInterruptedSystemCall(self::$lastIoWarning)) {
                         // EINTR on fwrite: keep $canWrite enabled and retry cleanly under $deadlineNs.
                         $madeProgress = true;
                     } elseif ($written === false || ($written === 0 && (feof($stream) || (! $usePollingFallback && ++$zeroWrites >= 3)))) {
@@ -312,10 +321,10 @@ final class PipelinedExchange
                             break 2;
                         }
 
-                        $ioWarning = null;
+                        self::$lastIoWarning = null;
                         $chunk = fread($stream, self::READ_CHUNK_BYTES);
                         if ($chunk === false) {
-                            if (self::isInterruptedSystemCall($ioWarning)) {
+                            if (self::isInterruptedSystemCall(self::$lastIoWarning)) {
                                 continue;
                             }
                             $readError = true;
@@ -399,6 +408,7 @@ final class PipelinedExchange
             }
         } finally {
             restore_error_handler();
+            self::$lastIoWarning = $previousIoWarning;
             if (is_resource($stream)) {
                 stream_set_blocking($stream, true);
             }
