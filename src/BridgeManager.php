@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Olgun\RustBridge;
 
+use Illuminate\Container\Container;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Foundation\Application;
 use InvalidArgumentException;
@@ -115,7 +116,7 @@ final class BridgeManager
 
     /**
      * Resolves any registered Rust module by name (memoized per BridgeManager lifecycle on the root container;
-     * sandbox containers resolve directly against `$app` without leaking request state into root cache).
+     * sandbox containers resolve directly against the active sandbox without leaking request state into root cache).
      */
     public function module(string $name, ?Application $app = null): object
     {
@@ -123,7 +124,7 @@ final class BridgeManager
             throw new InvalidArgumentException(sprintf('Rust bridge module "%s" is not registered.', $name));
         }
 
-        $container = $app ?? $this->app;
+        $container = $this->resolveActiveApplication($app);
         if ($container !== $this->app) {
             return $this->modules[$name]->resolve($container, $this->runtimeContext());
         }
@@ -185,7 +186,7 @@ final class BridgeManager
      */
     public function sidecar(string $name = 'default', ?Application $app = null): SidecarTransportInterface
     {
-        return $this->sidecars->connection($name, $app);
+        return $this->sidecars->connection($name, $this->resolveActiveApplication($app));
     }
 
     /**
@@ -201,7 +202,7 @@ final class BridgeManager
         $sidecarError = null;
         if ($probeSidecar) {
             try {
-                $sidecarHealth = $this->sidecar('default')->call('system', 'health', [], idempotent: true);
+                $sidecarHealth = $this->sidecar('default', $this->app)->call('system', 'health', [], idempotent: true);
             } catch (Throwable $exception) {
                 $sidecarError = $exception->getMessage();
             }
@@ -233,6 +234,17 @@ final class BridgeManager
             modules: $moduleDiagnostics,
             sidecars: $namedSidecars,
         );
+    }
+
+    private function resolveActiveApplication(?Application $app): Application
+    {
+        if ($app !== null) {
+            return $app;
+        }
+
+        $active = Container::getInstance();
+
+        return $active instanceof Application ? $active : $this->app;
     }
 
     private function runtimeContext(): BridgeContext

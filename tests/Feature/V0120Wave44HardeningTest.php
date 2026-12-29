@@ -158,7 +158,7 @@ it('inherits boot-time SidecarManager::register() overrides in unmodified Octane
     );
     $manager->register('payments', $bootOverride);
 
-    $rootTransport = $manager->connection('payments');
+    $rootTransport = $manager->connection('payments', $root);
     expect($rootTransport)->toBeInstanceOf(CircuitBreakerTransport::class);
 
     // 1. Unmodified Octane sandbox has a cloned copy of the original config array (7001), identical to root's config.

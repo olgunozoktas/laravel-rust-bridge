@@ -7,17 +7,28 @@ namespace Olgun\RustBridge;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Support\ServiceProvider;
+use InvalidArgumentException;
 use Olgun\RustBridge\Console\RustBridgeStatusCommand;
 use Olgun\RustBridge\Contracts\SidecarPipelineInterface;
 use Olgun\RustBridge\Contracts\SidecarTransportInterface;
+use Olgun\RustBridge\Data\SidecarEndpointConfig;
 use Olgun\RustBridge\Exceptions\SidecarTransportException;
 use Olgun\RustBridge\Native\NativeExtensionRegistry;
 use Olgun\RustBridge\Sidecar\SidecarManager;
 use Olgun\RustBridge\Sidecar\SidecarTransport;
 use Olgun\RustBridge\Support\CircuitBreakerTransport;
+use Olgun\RustBridge\Support\ContainerInspector;
 
 final class RustBridgeServiceProvider extends ServiceProvider
 {
+    /** @var list<class-string> */
+    private const TRANSPORT_ABSTRACTS = [
+        SidecarTransport::class,
+        CircuitBreakerTransport::class,
+        SidecarTransportInterface::class,
+        SidecarPipelineInterface::class,
+    ];
+
     public function register(): void
     {
         $this->mergeConfigFrom(__DIR__.'/../config/rust_bridge.php', 'rust_bridge');
@@ -31,6 +42,10 @@ final class RustBridgeServiceProvider extends ServiceProvider
         });
 
         $this->app->singleton(SidecarTransport::class, function (Application $app): SidecarTransport {
+            if ($app !== $this->app && $this->sandboxMatchesRootDefaultConfig($app)) {
+                return $this->app->make(SidecarTransport::class);
+            }
+
             /** @var ConfigRepository $config */
             $config = $app->make('config');
             $rawToken = $config->get('rust_bridge.sidecar.auth_token');
@@ -49,6 +64,12 @@ final class RustBridgeServiceProvider extends ServiceProvider
         });
 
         $this->app->singleton(CircuitBreakerTransport::class, function (Application $app): CircuitBreakerTransport {
+            if ($app !== $this->app
+                && ! $this->hasDistinctSandboxSharedInstance($app, SidecarTransport::class)
+                && $this->sandboxMatchesRootDefaultConfig($app)) {
+                return $this->app->make(CircuitBreakerTransport::class);
+            }
+
             /** @var ConfigRepository $config */
             $config = $app->make('config');
 
@@ -114,11 +135,32 @@ final class RustBridgeServiceProvider extends ServiceProvider
 
         if ($this->app->bound('events')) {
             $events = $this->app->make('events');
-            $isResolvedShared = static fn (Application $container, string $abstract): bool => $container->resolved($abstract)
-                && method_exists($container, 'isShared')
-                && $container->isShared($abstract);
 
-            $flushResolved = function (mixed $event = null) use ($isResolvedShared): void {
+            // Clear cloned root transport singletons on incoming Octane sandboxes (without disconnecting
+            // root's live sockets) so per-tenant config overrides never silently reuse root singletons.
+            $prepareSandbox = function (mixed $event = null): void {
+                $sandbox = (is_object($event) && isset($event->sandbox) && $event->sandbox instanceof Application && $event->sandbox !== $this->app)
+                    ? $event->sandbox
+                    : null;
+
+                if ($sandbox === null || ! method_exists($sandbox, 'forgetInstance')) {
+                    return;
+                }
+
+                foreach (self::TRANSPORT_ABSTRACTS as $abstract) {
+                    $sandboxInstance = ContainerInspector::sharedInstance($sandbox, $abstract);
+                    if ($sandboxInstance === null) {
+                        continue;
+                    }
+
+                    $rootInstance = ContainerInspector::sharedInstance($this->app, $abstract);
+                    if ($sandboxInstance === $rootInstance) {
+                        $sandbox->forgetInstance($abstract);
+                    }
+                }
+            };
+
+            $flushResolved = function (mixed $event = null): void {
                 $sandbox = (is_object($event) && isset($event->sandbox) && $event->sandbox instanceof Application && $event->sandbox !== $this->app)
                     ? $event->sandbox
                     : null;
@@ -126,11 +168,29 @@ final class RustBridgeServiceProvider extends ServiceProvider
                 if ($sandbox !== null) {
                     $disconnectedManagers = [];
                     foreach ([$this->app, $sandbox] as $container) {
-                        if ($isResolvedShared($container, SidecarManager::class)) {
-                            $manager = $container->make(SidecarManager::class);
-                            if (! in_array($manager, $disconnectedManagers, true)) {
-                                $manager->disconnectSandbox($sandbox);
-                                $disconnectedManagers[] = $manager;
+                        $manager = ContainerInspector::sharedInstance($container, SidecarManager::class);
+                        if ($manager instanceof SidecarManager && ! in_array($manager, $disconnectedManagers, true)) {
+                            $manager->disconnectSandbox($sandbox);
+                            $disconnectedManagers[] = $manager;
+                        }
+                    }
+
+                    $disconnectedTransports = [];
+                    foreach (self::TRANSPORT_ABSTRACTS as $abstract) {
+                        $sandboxInstance = ContainerInspector::sharedInstance($sandbox, $abstract);
+                        if ($sandboxInstance === null) {
+                            continue;
+                        }
+
+                        $rootInstance = ContainerInspector::sharedInstance($this->app, $abstract);
+                        if ($sandboxInstance !== $rootInstance) {
+                            if ($sandboxInstance instanceof SidecarTransportInterface && ! in_array($sandboxInstance, $disconnectedTransports, true)) {
+                                $sandboxInstance->disconnect();
+                                $disconnectedTransports[] = $sandboxInstance;
+                            }
+
+                            if (method_exists($sandbox, 'forgetInstance')) {
+                                $sandbox->forgetInstance($abstract);
                             }
                         }
                     }
@@ -139,36 +199,30 @@ final class RustBridgeServiceProvider extends ServiceProvider
                 $flushedBridges = [];
                 $containers = $sandbox !== null ? [$this->app, $sandbox] : [$this->app];
                 foreach ($containers as $container) {
-                    if ($isResolvedShared($container, BridgeManager::class)) {
-                        $bridge = $container->make(BridgeManager::class);
-                        if (! in_array($bridge, $flushedBridges, true)) {
-                            $bridge->flushResolvedModules($sandbox);
-                            $flushedBridges[] = $bridge;
-                        }
+                    $bridge = ContainerInspector::sharedInstance($container, BridgeManager::class);
+                    if ($bridge instanceof BridgeManager && ! in_array($bridge, $flushedBridges, true)) {
+                        $bridge->flushResolvedModules($sandbox);
+                        $flushedBridges[] = $bridge;
                     }
                 }
             };
 
             // String-named Octane lifecycle hooks avoid a hard dependency on laravel/octane.
+            $events->listen('Laravel\Octane\Events\RequestReceived', $prepareSandbox);
+            $events->listen('Laravel\Octane\Events\TaskReceived', $prepareSandbox);
+            $events->listen('Laravel\Octane\Events\TickReceived', $prepareSandbox);
             $events->listen('Laravel\Octane\Events\RequestTerminated', $flushResolved);
             $events->listen('Laravel\Octane\Events\TaskTerminated', $flushResolved);
             $events->listen('Laravel\Octane\Events\TickTerminated', $flushResolved);
 
-            $events->listen('Laravel\Octane\Events\WorkerStopping', function (mixed $event = null) use ($flushResolved, $isResolvedShared): void {
-                if ($isResolvedShared($this->app, SidecarManager::class)) {
-                    $this->app->make(SidecarManager::class)->disconnectAll();
+            $events->listen('Laravel\Octane\Events\WorkerStopping', function (mixed $event = null) use ($flushResolved): void {
+                $manager = ContainerInspector::sharedInstance($this->app, SidecarManager::class);
+                if ($manager instanceof SidecarManager) {
+                    $manager->disconnectAll();
                 } else {
                     $disconnected = [];
-                    foreach ([
-                        SidecarTransport::class,
-                        CircuitBreakerTransport::class,
-                        SidecarTransportInterface::class,
-                        SidecarPipelineInterface::class,
-                    ] as $abstract) {
-                        if (! $isResolvedShared($this->app, $abstract)) {
-                            continue;
-                        }
-                        $instance = $this->app->make($abstract);
+                    foreach (self::TRANSPORT_ABSTRACTS as $abstract) {
+                        $instance = ContainerInspector::sharedInstance($this->app, $abstract);
                         if ($instance instanceof SidecarTransportInterface && ! in_array($instance, $disconnected, true)) {
                             $instance->disconnect();
                             $disconnected[] = $instance;
@@ -179,5 +233,32 @@ final class RustBridgeServiceProvider extends ServiceProvider
                 $flushResolved($event);
             });
         }
+    }
+
+    private function sandboxMatchesRootDefaultConfig(Application $sandbox): bool
+    {
+        try {
+            /** @var ConfigRepository $sandboxConfigRepo */
+            $sandboxConfigRepo = $sandbox->make('config');
+            /** @var ConfigRepository $rootConfigRepo */
+            $rootConfigRepo = $this->app->make('config');
+
+            $sandboxConfig = SidecarEndpointConfig::fromArray((array) $sandboxConfigRepo->get('rust_bridge.sidecar', []));
+            $rootConfig = SidecarEndpointConfig::fromArray((array) $rootConfigRepo->get('rust_bridge.sidecar', []));
+
+            return $sandboxConfig->equals($rootConfig);
+        } catch (InvalidArgumentException) {
+            return false;
+        }
+    }
+
+    private function hasDistinctSandboxSharedInstance(Application $sandbox, string $abstract): bool
+    {
+        $sandboxInstance = ContainerInspector::sharedInstance($sandbox, $abstract);
+        if ($sandboxInstance === null) {
+            return false;
+        }
+
+        return $sandboxInstance !== ContainerInspector::sharedInstance($this->app, $abstract);
     }
 }

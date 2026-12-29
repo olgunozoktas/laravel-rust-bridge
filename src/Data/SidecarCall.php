@@ -24,4 +24,18 @@ final readonly class SidecarCall
             throw new InvalidArgumentException('A sidecar call needs a module and an action.');
         }
     }
+
+    /**
+     * Prevents sensitive RPC payload data from leaking into dumps, logs, or error trackers.
+     *
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        return [
+            'module' => $this->module,
+            'action' => $this->action,
+            'payload' => '[REDACTED]',
+        ];
+    }
 }

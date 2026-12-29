@@ -31,6 +31,10 @@ final readonly class HttpBatchRequest
             throw new InvalidArgumentException(sprintf('HttpBatchRequest "%s" URL cannot be empty.', $this->key));
         }
 
+        if (preg_match('/[\x00-\x1F\x7F]/', $this->url) === 1) {
+            throw new InvalidArgumentException(sprintf('HttpBatchRequest "%s" URL contains invalid control characters.', $this->key));
+        }
+
         if (trim($this->method) === '' || preg_match('/[\r\n\0]/', $this->method) === 1) {
             throw new InvalidArgumentException(sprintf('HttpBatchRequest "%s" method is invalid or contains control characters.', $this->key));
         }
@@ -166,15 +170,35 @@ final readonly class HttpBatchRequest
             $authStart = $sepPos + 3;
             [$segmentEnd, $hasMalformedSepInUserinfo] = self::authorityScanBound($result, $authStart);
             $segment = substr($result, $authStart, $segmentEnd - $authStart);
+            $segmentLen = strlen($segment);
 
-            $delimRel = strcspn($segment, "/?# \t\r\n");
+            $delimRel = strcspn($segment, "/?# \t\r\n\0\x0B\x0C");
             $authority = substr($segment, 0, $delimRel);
             $atRel = strrpos($authority, '@');
 
+            // Detect embedded CR/LF splitting userinfo (e.g. `https://alice:pa\r\nss@example.com/v1`,
+            // `https://alice:p@ss\r\nword@example.com/v1`, or `https://alice:8080\r\npw@example.com/v1`)
+            // without crossing into unrelated multiline prose like `\ncontact ops@example.com`.
+            $crlfAtRel = false;
+            if ($delimRel < $segmentLen && ($segment[$delimRel] === "\r" || $segment[$delimRel] === "\n")) {
+                $contEnd = self::crlfAuthorityContinuationEnd($segment, $delimRel, $segmentLen);
+                if ($contEnd !== null) {
+                    $crlfAtRel = strrpos(substr($segment, 0, $contEnd), '@');
+                }
+            }
+
             if ($hasMalformedSepInUserinfo) {
                 $tokenEnd = strcspn($segment, " \t\r\n\v\f");
+                if ($tokenEnd < $segmentLen && ($segment[$tokenEnd] === "\r" || $segment[$tokenEnd] === "\n")) {
+                    $contEnd = self::crlfAuthorityContinuationEnd($segment, $tokenEnd, $segmentLen);
+                    if ($contEnd !== null) {
+                        $tokenEnd = $contEnd;
+                    }
+                }
                 $tokenAt = strrpos(substr($segment, 0, $tokenEnd), '@');
                 $atRel = $tokenAt !== false ? $tokenAt : strrpos($segment, '@');
+            } elseif ($crlfAtRel !== false) {
+                $atRel = $crlfAtRel;
             } elseif ($atRel === false) {
                 $lineSegment = substr($segment, 0, strcspn($segment, "\r\n"));
                 $rawAt = strrpos($lineSegment, '@');
@@ -214,6 +238,47 @@ final readonly class HttpBatchRequest
     }
 
     /**
+     * If `\r`/`\n` at `$nlPos` splits an embedded URL authority (rather than starting a separate
+     * prose line such as `\ncontact ops@example.com`), returns the exclusive end offset of the
+     * authority continuation containing `@`.
+     */
+    private static function crlfAuthorityContinuationEnd(string $text, int $nlPos, int $limit): ?int
+    {
+        $idx = $nlPos;
+        $sawAt = false;
+        $end = $nlPos;
+
+        while ($idx < $limit) {
+            $ch = $text[$idx];
+            if ($ch === "\r" || $ch === "\n") {
+                $idx++;
+
+                continue;
+            }
+
+            if ($ch === ' ' || $ch === "\t" || $ch === '/' || $ch === '?' || $ch === '#') {
+                break;
+            }
+
+            if ($idx + 3 <= $limit && substr($text, $idx, 3) === '://') {
+                $idx += 3;
+                $end = $idx;
+
+                continue;
+            }
+
+            if ($ch === '@') {
+                $sawAt = true;
+            }
+
+            $idx++;
+            $end = $idx;
+        }
+
+        return $sawAt ? $end : null;
+    }
+
+    /**
      * Computes the exclusive end offset for scanning an authority after `://`, along with whether
      * a nested `://` was treated as malformed userinfo rather than a separate chained URL.
      *
@@ -223,6 +288,12 @@ final readonly class HttpBatchRequest
     {
         $len = strlen($result);
         $lineEnd = $authStart + strcspn($result, "\r\n", $authStart);
+        if ($lineEnd < $len) {
+            $contEnd = self::crlfAuthorityContinuationEnd($result, $lineEnd, $len);
+            if ($contEnd !== null) {
+                $lineEnd = $contEnd;
+            }
+        }
         $searchFrom = $authStart;
         $firstSep = null;
         $skippedMalformedSep = false;

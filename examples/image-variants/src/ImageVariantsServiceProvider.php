@@ -40,7 +40,10 @@ final class ImageVariantsServiceProvider extends ServiceProvider
 
     public function register(): void
     {
-        $this->app->singleton(ImageInputValidator::class, function (Application $app): ImageInputValidator {
+        // Use bind() instead of singleton() so Octane sandbox clones never inherit a cached root
+        // validator/generator when per-request config overrides `rust_bridge.image_variants.limits.*`.
+        // Root resolution is still memoized by BridgeManager::module().
+        $this->app->bind(ImageInputValidator::class, function (Application $app): ImageInputValidator {
             /** @var ConfigRepository $config */
             $config = $app->make('config');
 
@@ -54,7 +57,7 @@ final class ImageVariantsServiceProvider extends ServiceProvider
             );
         });
 
-        $this->app->singleton(GdImageVariantGenerator::class, function (Application $app): GdImageVariantGenerator {
+        $this->app->bind(GdImageVariantGenerator::class, function (Application $app): GdImageVariantGenerator {
             return new GdImageVariantGenerator($app->make(ImageInputValidator::class));
         });
     }

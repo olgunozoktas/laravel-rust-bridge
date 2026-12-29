@@ -1164,3 +1164,181 @@ async fn v0120_empty_unix_listen_path_rejected_before_bind_lock() {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
+
+#[tokio::test]
+async fn v0130_unterminated_ndjson_frame_on_eof_is_dropped_without_dispatching() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingModule(Arc<AtomicUsize>);
+
+    impl crate::SidecarModule for CountingModule {
+        fn name(&self) -> &'static str {
+            "counter"
+        }
+
+        fn actions(&self) -> &'static [&'static str] {
+            &["bump"]
+        }
+
+        fn handle<'a>(
+            &'a self,
+            _action: &'a str,
+            _payload: serde_json::Value,
+        ) -> crate::ModuleFuture<'a> {
+            let calls = Arc::clone(&self.0);
+            Box::pin(async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(serde_json::json!({ "count": n }))
+            })
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = Arc::new(
+        ModuleRegistry::new(AuthGuard::disabled(), serde_json::json!({}))
+            .register(CountingModule(Arc::clone(&calls))),
+    );
+
+    // 1. Standalone unterminated valid JSON frame (missing trailing `\n`) followed by client EOF
+    // must NOT be dispatched and must produce zero replies.
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+    let task = tokio::spawn(handle_connection(
+        server,
+        Arc::clone(&registry),
+        Duration::from_secs(2),
+        shutdown_rx,
+    ));
+    client
+        .write_all(br#"{"id":"u1","module":"counter","action":"bump","payload":{}}"#)
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    task.await.unwrap().unwrap();
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "unterminated frame must not execute"
+    );
+    assert!(
+        reply.is_empty(),
+        "expected no reply for unterminated frame, got {reply:?}"
+    );
+
+    // 2. Complete frame followed by a pipelined unterminated frame on EOF:
+    // the complete frame executes and its buffered reply is flushed, while the unterminated tail is dropped.
+    let (mut client2, server2) = tokio::io::duplex(64 * 1024);
+    let (_tx2, shutdown_rx2) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+    let task2 = tokio::spawn(handle_connection(
+        server2,
+        Arc::clone(&registry),
+        Duration::from_secs(2),
+        shutdown_rx2,
+    ));
+    client2
+        .write_all(
+            concat!(
+                "{\"id\":\"c1\",\"module\":\"counter\",\"action\":\"bump\",\"payload\":{}}\n",
+                "{\"id\":\"c2\",\"module\":\"counter\",\"action\":\"bump\",\"payload\":{}}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    client2.shutdown().await.unwrap();
+    let mut reply2 = String::new();
+    client2.read_to_string(&mut reply2).await.unwrap();
+    task2.await.unwrap().unwrap();
+
+    let lines2: Vec<&str> = reply2.lines().collect();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "only the newline-terminated frame must execute"
+    );
+    assert_eq!(
+        lines2.len(),
+        1,
+        "expected exactly one reply flushed, got {lines2:?}"
+    );
+    let decoded: serde_json::Value = serde_json::from_str(lines2[0]).unwrap();
+    assert_eq!(decoded["id"], "c1");
+    assert_eq!(decoded["ok"], true);
+    assert_eq!(decoded["result"]["count"], 1);
+}
+
+#[tokio::test]
+async fn v0130_line_buf_caps_growth_at_max_line_bytes_and_rejects_oversized_without_doubling() {
+    use super::connection::{LineBuf, next_line_buf_capacity};
+
+    // Formally verified capacity cap helper never exceeds MAX_LINE_BYTES.
+    assert_eq!(next_line_buf_capacity(4096, 4097, MAX_LINE_BYTES), 8192);
+    assert_eq!(
+        next_line_buf_capacity(3 * 1024 * 1024, 3 * 1024 * 1024 + 1, MAX_LINE_BYTES),
+        MAX_LINE_BYTES
+    );
+    assert_eq!(
+        next_line_buf_capacity(MAX_LINE_BYTES / 2, MAX_LINE_BYTES / 2 + 1, MAX_LINE_BYTES),
+        MAX_LINE_BYTES
+    );
+
+    // Growing LineBuf in chunks up to MAX_LINE_BYTES never exceeds MAX_LINE_BYTES capacity
+    // under both zeroizing (auth enabled) and non-zeroizing modes.
+    for zeroize in [true, false] {
+        let mut buf = LineBuf::with_capacity(4096, zeroize);
+        let chunk = vec![b'a'; 64 * 1024];
+        while buf.inner.len() < MAX_LINE_BYTES {
+            let take = chunk.len().min(MAX_LINE_BYTES - buf.inner.len());
+            buf.extend_from_slice(&chunk[..take]);
+            assert!(
+                buf.inner.capacity() <= MAX_LINE_BYTES,
+                "zeroize={zeroize}: capacity {} exceeded MAX_LINE_BYTES ({MAX_LINE_BYTES})",
+                buf.inner.capacity()
+            );
+        }
+        assert_eq!(buf.inner.len(), MAX_LINE_BYTES);
+        assert_eq!(buf.inner.capacity(), MAX_LINE_BYTES);
+    }
+
+    // End-to-end oversized frame (MAX_LINE_BYTES + 1 bytes, both with and without auth) produces FRAME_TOO_LARGE.
+    let registry = Arc::new(ModuleRegistry::new(
+        AuthGuard::with_token("s3cret".to_owned()),
+        serde_json::json!({}),
+    ));
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+    let task = tokio::spawn(handle_connection(
+        server,
+        registry,
+        Duration::from_secs(5),
+        shutdown_rx,
+    ));
+
+    let writer = tokio::spawn(async move {
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut sent = 0usize;
+        while sent < MAX_LINE_BYTES {
+            let take = chunk.len().min(MAX_LINE_BYTES - sent);
+            if client.write_all(&chunk[..take]).await.is_err() {
+                break;
+            }
+            sent += take;
+        }
+        // One extra byte (even a newline at MAX_LINE_BYTES + 1) triggers FRAME_TOO_LARGE.
+        let _ = client.write_all(b"\n").await;
+        let _ = client.shutdown().await;
+        let mut reply = String::new();
+        let _ = client.read_to_string(&mut reply).await;
+        reply
+    });
+
+    let reply = writer.await.unwrap();
+    task.await.unwrap().unwrap();
+    let decoded: serde_json::Value = serde_json::from_str(reply.trim()).expect("valid error JSON");
+    assert_eq!(decoded["id"], "");
+    assert_eq!(decoded["ok"], false);
+    assert_eq!(decoded["error"]["code"], "FRAME_TOO_LARGE");
+}

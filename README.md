@@ -264,33 +264,66 @@ Full third-party authoring guide: **[`docs/building-a-third-party-package.md`](d
 
 ---
 
-## Benchmarks
+## Benchmarks (`v0.13.0`)
 
-Measured uncontended on 2026-12-02 (macOS `arm64`, PHP `8.4.24`, Rust `1.99.1 --release`):
+> **Latest release (`v0.13.0` — 2026-12-29):** Adds Laravel Octane active-sandbox auto-resolution (`Container::getInstance()`), fail-closed named sidecar revocation, Octane transport socket cleanup & root singleton bleed prevention (`RequestReceived`/`TaskReceived`/`TickReceived` + `RequestTerminated`/`TaskTerminated`/`TickTerminated`), ASCII control-char (`[\x00-\x1F\x7F]`) URL rejection & whitespace/CRLF credential redaction parity across PHP and Rust, unterminated NDJSON EOF frame rejection, AnTT-verified `4 MiB` `LineBuf` growth cap (`next_line_buf_capacity`, **73 AnTT Polyglot proofs**, 0 refused), and full `#[\SensitiveParameter]` / `__debugInfo()` / `catch_unwind` parity (**178/178** Rust tests, **259/259** PHP Pest tests with native `.so`). See [`CHANGELOG.md`](CHANGELOG.md).
 
-### 1. Native `ext-php-rs` (`examples/image-variants`, `1920x1080` PNG → `[768, 960, 1536]` WebP, 30 iterations)
+### Summary (`v0.13.0` — Linux `x86_64`, PHP `8.3.6`, Rust `1.100.0 --release`, measured 2026-12-29)
 
-Each preset (`effort = 4` and `effort = 2`) was run in its own paired three-tier benchmark (`benchmarks/results-latest.json` and `benchmarks/results-effort2.json`). Both paired PHP GD baselines are shown below so the speedup denominators stay explicit:
+| Workload | Pure PHP Baseline | Laravel Rust Bridge (`v0.13.0`) | Measured Gain |
+| --- | ---: | ---: | --- |
+| **WebP `1920x1080` → `[768, 960, 1536]` (`effort = 4`, GD parity)** | `650.41 ms` mean (`945.82 ms` p95) | **`182.83 ms` mean** (`289.56 ms` p95) | **`3.56x` faster** (`2.47x` less CPU) |
+| **WebP `1920x1080` → `[768, 960, 1536]` (`effort = 2`, fast Horizon)** | `610.08 ms` mean (`1336.71 ms` p95) | **`77.10 ms` mean** (`99.17 ms` p95) | **`7.91x` faster** (`13.48x` p95, `4.35x` CPU) |
+| **Async Fan-Out (`10,000 × 1s` concurrent jobs)** | `1,523.6 ms` · `168.00 MB` (PHP Fibers) | **`1,021.0 ms` · `5.75 MB` RSS** (Tokio) | **`1.49x` faster** · **`50.3x` smaller/job** (`346 B` vs `17,406 B`) |
+| **Async Fan-Out (`100,000 × 1s` concurrent jobs)** | `27h 46m` sequential | **`1,201.9 ms` · `42.37 MB` RSS** (`384 B/job`) | **`83,200x` faster** than sequential |
+| **Concurrent HTTP (`200 × 100ms`, `laravel-rust =0.1.4`)** | `1,167.0 ms` wall · `28.69 ms` PHP CPU (`curl_multi`) | **`189.6 ms` wall · `2.18 ms` PHP CPU** | **`6.16x` faster** · **`13.2x` less PHP CPU** |
+| **Pooled HTTP (`5 × 100 × 50ms`, 500 calls)** | `356.8 ms` wall · `44.07 ms` PHP CPU (`curl_multi`) | **`330.4 ms` wall · `4.53 ms` PHP CPU** | **`1.08x` faster** · **`9.7x` less PHP CPU** |
 
-| Run & Tier | Mean wall (ms) | p95 wall (ms) | CPU / iter (ms) | Gain vs Paired GD Baseline |
+```mermaid
+xychart-beta
+    title "WebP Variant Generation Latency (ms, lower is better) — v0.13.0 Linux x86_64"
+    x-axis ["PHP GD (e4)", "ext-php-rs (e4)", "PHP GD (e2)", "ext-php-rs (e2)", "Direct Rust (e2)"]
+    y-axis "Mean Wall Time (ms)" 0 --> 700
+    bar [650.41, 182.83, 610.08, 77.10, 71.80]
+```
+
+```mermaid
+xychart-beta
+    title "Sidecar Concurrency & HTTP Overhead (lower is better) — v0.13.0 Linux x86_64"
+    x-axis ["Fibers 10k (MB)", "Tokio 10k (MB)", "Tokio 100k (MB)", "curl_multi 200 (ms/10)", "laravel-rust 200 (ms/10)"]
+    y-axis "Memory (MB) / Wall Time (10ms units)" 0 --> 180
+    bar [168.00, 5.75, 42.37, 116.70, 18.96]
+```
+
+### 1. Native `ext-php-rs` (`examples/image-variants`, `1920x1080` PNG → `[768, 960, 1536]` WebP)
+
+Measured on Linux `x86_64` (PHP `8.3.6`, Rust `1.100.0 --release`, 15 iterations, warmup 3, 2026-12-29):
+
+| Run & Tier | Mean wall (ms) | Median (ms) | p95 wall (ms) | CPU / iter (ms) | Gain vs Paired GD Baseline |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Run A (`effort = 4`):** Pure PHP GD baseline | `650.406` | `595.775` | `945.816` | `582.110` | Run A baseline |
+| **Run A:** PHP → `ext-php-rs` (`effort = 4`, strict GD parity) | **`182.833`** | **`170.311`** | **`289.557`** | **`235.280`** | **`3.56x` mean** (`3.27x` p95, `2.47x` CPU) |
+| **Run B (`effort = 2`):** Pure PHP GD baseline | `610.076` | `530.595` | `1336.708` | `521.021` | Run B baseline |
+| **Run B:** PHP → `ext-php-rs` (`effort = 2`, fast Horizon preset) | **`77.101`** | **`74.077`** | **`99.166`** | **`119.694`** | **`7.91x` mean** (`13.48x` p95, `4.35x` CPU) |
+
+*(Reference macOS `arm64` uncontended measurement on PHP `8.4.24` / Rust `1.99.1 --release`, 30 iterations: `effort = 4` `57.793 ms` vs `131.205 ms` GD [`2.27x`]; `effort = 2` `35.512 ms` vs `146.227 ms` GD [`4.12x`], `+55 µs` FFI delta.)*
+
+### 2. Tokio Sidecar Concurrency (`examples/async-fanout`, `1s` Simulated I/O Jobs)
+
+| Runner | Jobs | Wall (ms) | CPU (ms) | Peak Mem (MB) | Bytes / Job |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PHP sequential (exact math) | `100,000` | `100,000,000` (`27h 46m`) | n/a | n/a | n/a |
+| PHP Fibers (`1k` / `10k`) | `10,000` | `1,523.6` | `826.3` | `168.00` | `17,406` |
+| **PHP → Tokio sidecar (`10k`)** | **`10,000`** | **`1,021.0`** | **`24.4`** | **`5.75`** | **`346` (`50.3x` smaller)** |
+| **PHP → Tokio sidecar (`100k`)** | **`100,000`** | **`1,201.9`** | **`256.2`** | **`42.37`** | **`384` (`45.3x` smaller)** |
+
+### 3. First-Party `laravel-rust =0.1.4` HTTP (`examples/laravel-http`)
+
+| Scenario | Requests | PHP `curl_multi` Wall / PHP CPU | `laravel-rust` Sidecar Wall / PHP CPU | Gain |
 | --- | ---: | ---: | ---: | --- |
-| **Run A (`effort = 4`):** Pure PHP GD baseline (`results-latest.json`) | `131.205` | `137.186` | `130.767` | Run A baseline |
-| **Run A:** PHP → `ext-php-rs` (`effort = 4`, strict GD parity) | **`57.793`** | **`58.419`** | **`94.724`** | **`2.27x` mean** (`2.35x` p95, `1.38x` CPU) |
-| **Run B (`effort = 2`):** Pure PHP GD baseline (`results-effort2.json`) | `146.227` | `290.091` | `136.822` | Run B baseline |
-| **Run B:** PHP → `ext-php-rs` (`effort = 2`, fast Horizon preset) | **`35.512`** | **`35.928`** | **`57.677`** | **`4.12x` vs Run B GD (`146.227 ms`)** · **`3.70x` vs Run A GD (`131.205 ms`)** · `+55 µs` FFI delta |
-
-### 2. Tokio Sidecar Concurrency (`examples/async-fanout`, `100,000 × 1s` Async Jobs)
-
-| Runner | Jobs | Wall (ms) | Peak Mem (MB) | Bytes / Job |
-| --- | ---: | ---: | ---: | ---: |
-| PHP sequential (exact math) | `100,000` | `100,000,000` (`27h 46m`) | n/a | n/a |
-| PHP 8.4 Fibers | `10,000` | `1,055.5` | `168.00` | `17,406` |
-| **PHP → Tokio sidecar** | **`100,000`** | **`1,079.3`** | **`48.34`** | **`368` (`47.3x` smaller)** |
-
-### 3. First-Party `laravel-rust =0.1.4` HTTP (`examples/laravel-http`, `200 × 100ms` Concurrent Requests)
-
-- **PHP `curl_multi` (`Http::pool`):** `138.9 ms` wall, `10.50 ms` PHP CPU.
-- **PHP → `laravel-rust-http-sidecar`:** **`112.8 ms` wall (`1.23x` faster)**, **`1.19 ms` PHP CPU (`8.8x` less PHP CPU)**.
+| `50 × 100ms` concurrent | `50` | `120.8 ms` / `6.85 ms` | `126.3 ms` / **`1.07 ms`** | **`6.4x` less PHP CPU** |
+| `200 × 100ms` concurrent | `200` | `1,167.0 ms` / `28.69 ms` | **`189.6 ms`** / **`2.18 ms`** | **`6.16x` faster** · **`13.2x` less PHP CPU** |
+| `5 × 100 × 50ms` pooled | `500` | `356.8 ms` / `44.07 ms` | **`330.4 ms`** / **`4.53 ms`** | **`1.08x` faster** · **`9.7x` less PHP CPU** |
 
 Run the benchmarks yourself:
 
