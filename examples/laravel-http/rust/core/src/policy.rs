@@ -226,6 +226,9 @@ impl OutboundHttpPolicy {
 /// If `\r`/`\n` at `nl_pos` splits an embedded URL authority (rather than starting a separate prose
 /// line such as `\ncontact ops@example.com`), returns the exclusive end offset in `rest` of the
 /// authority continuation containing `@`.
+///
+/// Skips ASCII `\t` (`0x09`) alongside `\r`/`\n` to match WHATWG `Url::parse` stripping while
+/// keeping ASCII space (`' '`) as a prose boundary.
 fn crlf_authority_continuation_end(rest: &str, nl_pos: usize) -> Option<usize> {
     let bytes = rest.as_bytes();
     let mut idx = nl_pos;
@@ -234,10 +237,10 @@ fn crlf_authority_continuation_end(rest: &str, nl_pos: usize) -> Option<usize> {
 
     while idx < bytes.len() {
         match bytes[idx] {
-            b'\r' | b'\n' => {
+            b'\r' | b'\n' | b'\t' => {
                 idx += 1;
             }
-            b' ' | b'\t' => break,
+            b' ' => break,
             b'/' | b'?' | b'#' => {
                 if saw_at {
                     break;
@@ -263,15 +266,57 @@ fn crlf_authority_continuation_end(rest: &str, nl_pos: usize) -> Option<usize> {
     saw_at.then_some(end)
 }
 
+/// Returns `true` when `segment` ends with a non-empty valid RFC 3986 scheme token
+/// (`[A-Za-z][A-Za-z0-9+.-]*`). Whitespace, control characters, digits, or punctuation immediately
+/// preceding `://` indicate a schemeless `://` rather than a separate chained URL.
+fn ends_with_rfc3986_scheme(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    start < bytes.len() && bytes[start].is_ascii_alphabetic()
+}
+
+/// Returns `true` when a post-whitespace `@` on the same line after a pathless URL token looks
+/// like malformed whitespace-split userinfo rather than an unrelated prose email (such as
+/// `"error connecting to https://api.service.internal (contact ops@example.com for help)"`).
+fn looks_like_trailing_userinfo(token: &str, before_first_at: &str) -> bool {
+    if before_first_at
+        .bytes()
+        .any(|b| matches!(b, b'(' | b')' | b',' | b';'))
+    {
+        return false;
+    }
+
+    if token.contains(':') {
+        return true;
+    }
+
+    if token.ends_with([',', ';', ')']) {
+        return false;
+    }
+
+    let trimmed = before_first_at.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// Returns `(scan_end, has_malformed_sep)` for scanning a URL authority immediately after `://`.
 ///
-/// Normally bounds scanning at the next `://` so chained/embedded URLs (e.g.
+/// Normally bounds scanning at the next `://` when it is preceded by a delimiter and a valid
+/// RFC 3986 scheme token so chained/embedded URLs (e.g.
 /// `http://proxy/https://alice:secret@internal.svc/v1`) are processed independently. However,
-/// when the slice before a `://` contains no `/`, `?`, `#`, or whitespace (for example
-/// `https://alice:foo://bar@badhost/v1` or `https://alice:a://b://c@badhost/v1`) and an `@`
-/// appears later before any newline (or inside an embedded `\r`/`\n` authority continuation), that
-/// `://` belongs to malformed userinfo rather than a separate URL — so scanning continues past it
-/// up to the next real URL boundary or line end.
+/// when the slice before a `://` contains no `/`, `?`, `#`, whitespace, or control chars (e.g.
+/// `https://alice:foo://bar@badhost/v1`), or when `://` is schemeless (e.g.
+/// `https://alice:secret ://foo@example.com/v1` or `https://alice:secret\t://foo@example.com/v1`),
+/// and an `@` appears later before any newline (or inside an embedded `\r`/`\n`/`\t` authority
+/// continuation), that `://` belongs to malformed userinfo rather than a separate URL — so
+/// scanning continues past it up to the next real URL boundary or line end.
 fn malformed_authority_scan_end(rest: &str) -> (usize, bool) {
     let raw_line_end = rest.find(['\n', '\r']).unwrap_or(rest.len());
     let line_end = if raw_line_end < rest.len() {
@@ -298,10 +343,10 @@ fn malformed_authority_scan_end(rest: &str) -> (usize, bool) {
         }
 
         let segment = &rest[search_from..sep_pos];
-        if segment
+        let has_delim = segment
             .chars()
-            .any(|c| matches!(c, '/' | '?' | '#') || c.is_whitespace())
-        {
+            .any(|c| matches!(c, '/' | '?' | '#') || c.is_whitespace() || c.is_control());
+        if has_delim && ends_with_rfc3986_scheme(segment) {
             candidate_end = sep_pos;
             break;
         }
@@ -448,18 +493,19 @@ pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &s
             let trailing = &rest[token_end_rel..scan_end];
             let nl_rel = trailing.find(['\n', '\r']).unwrap_or(trailing.len());
             let same_line = &trailing[..nl_rel];
-            let mut saw_at = false;
+            let mut first_at: Option<usize> = None;
             let mut same_line_end = same_line.len();
             for (idx, &b) in same_line.as_bytes().iter().enumerate() {
                 if b == b'@' {
-                    saw_at = true;
-                } else if matches!(b, b'/' | b'?' | b'#') && saw_at {
+                    first_at.get_or_insert(idx);
+                } else if matches!(b, b'/' | b'?' | b'#') && first_at.is_some() {
                     same_line_end = idx;
                     break;
                 }
             }
-            if saw_at {
-                Some(token_end_rel + same_line_end)
+            if let Some(first_at_idx) = first_at {
+                looks_like_trailing_userinfo(token, &same_line[..first_at_idx])
+                    .then_some(token_end_rel + same_line_end)
             } else if nl_rel < trailing.len() {
                 crlf_authority_continuation_end(&rest[..scan_end], token_end_rel + nl_rel)
             } else {
@@ -1573,6 +1619,120 @@ mod tests {
         ] {
             let ip: IpAddr = allowed.parse().expect("valid IPv6 literal");
             assert!(!is_blocked_ip(ip), "expected `{allowed}` to be allowed");
+        }
+    }
+
+    #[test]
+    fn v0170_wave49_redacts_tab_crlf_and_schemeless_sep_and_preserves_host_only_prose_emails() {
+        // P1-3(a): WHATWG Url::parse strips \r, \n, AND \t anywhere in a URL. Tab inside CRLF
+        // authority continuations must be skipped alongside \r/\n while space stays a prose boundary.
+        for (raw, expected) in [
+            (
+                "https://alice:secret\r\n\t@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:secret\r\n\tpw@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:secret\n\t\tpw@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:secret\r\n\tp\tw@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:secret \r\n\t@example.com/v1",
+                "https://example.com/v1",
+            ),
+            // P1-3(b): Schemeless `://` (preceded by space, tab, control char, punctuation, or
+            // digits rather than a valid RFC 3986 scheme) followed by `@` before line end must be
+            // scanned as malformed userinfo.
+            (
+                "https://alice:secret ://foo@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:secret\t://foo@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:secret 123://foo@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:secret/://foo@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:secret\r\n://foo@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:p@ss ://foo@example.com/v1",
+                "https://example.com/v1",
+            ),
+        ] {
+            let redacted = redact_url_credentials(raw);
+            assert_eq!(redacted, expected, "redact_url_credentials({raw:?})");
+            assert!(!redacted.contains("alice"), "leaked in {redacted:?}");
+            assert!(!redacted.contains("secret"), "leaked in {redacted:?}");
+
+            let err = format!("failed on {raw} (contact ops@example.com)");
+            let scrubbed = scrub_error_credentials(&err, "", "");
+            assert_eq!(
+                scrubbed,
+                format!("failed on {expected} (contact ops@example.com)"),
+                "scrub_error_credentials({err:?})"
+            );
+        }
+
+        // Valid chained URLs preceded by a valid RFC 3986 scheme remain independent boundaries.
+        let chained_prose =
+            "failed on https://api.example.com/v1 and https://bob:pw@other.example.com/v2";
+        assert_eq!(
+            scrub_error_credentials(chained_prose, "", ""),
+            "failed on https://api.example.com/v1 and https://other.example.com/v2"
+        );
+
+        // Tab-indented prose line after CRLF still stops at `' '` and stays intact.
+        let tab_prose = "failed on https://api.service.internal\r\n\tcontact ops@example.com";
+        assert_eq!(scrub_error_credentials(tab_prose, "", ""), tab_prose);
+
+        // P2-6: Valid credential-free host-only URL followed by prose email on the same line
+        // must NOT be corrupted.
+        for clean in [
+            "error connecting to https://api.service.internal (contact ops@example.com for help)",
+            "error connecting to https://api.service.internal:8443 (contact ops@example.com for help)",
+            "error connecting to https://api.service.internal contact ops@example.com",
+            "error connecting to https://api.service.internal, ops@example.com",
+            "see (https://api.service.internal) ops@example.com",
+        ] {
+            assert_eq!(
+                scrub_error_credentials(clean, "", ""),
+                clean,
+                "must preserve clean prose message: {clean:?}"
+            );
+        }
+
+        // Malformed userinfo with colon or single-word tail continues to be redacted.
+        for (raw, expected) in [
+            (
+                "https://alice:8080 pw@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:8080 pw1 pw2@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://secret_tok en@example.com/v1",
+                "https://example.com/v1",
+            ),
+        ] {
+            assert_eq!(scrub_error_credentials(raw, "", ""), expected);
         }
     }
 }

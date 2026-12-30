@@ -44,30 +44,18 @@ final class RustBridgeServiceProvider extends ServiceProvider
         $this->app->singleton(SidecarTransport::class, function (Application $app): SidecarTransport {
             if ($app !== $this->app
                 && ! ContainerInspector::hasDistinctBinding($app, $this->app, SidecarTransport::class)
+                && ! $this->hasDistinctSandboxOverride($app, CircuitBreakerTransport::class)
                 && $this->sandboxMatchesRootDefaultConfig($app)) {
                 return $this->app->make(SidecarTransport::class);
             }
 
-            /** @var ConfigRepository $config */
-            $config = $app->make('config');
-            $rawToken = $config->get('rust_bridge.sidecar.auth_token');
-            $authToken = is_string($rawToken) && trim($rawToken) !== '' ? trim($rawToken) : null;
-
-            return new SidecarTransport(
-                endpoint: (string) $config->get('rust_bridge.sidecar.endpoint', 'tcp://127.0.0.1:7878'),
-                connectTimeoutSeconds: (float) $config->get('rust_bridge.sidecar.connect_timeout_seconds', 2.0),
-                readTimeoutSeconds: (float) $config->get('rust_bridge.sidecar.read_timeout_seconds', 30.0),
-                persistent: (bool) $config->get('rust_bridge.sidecar.persistent', true),
-                authToken: $authToken,
-                maxResponseBytes: (int) $config->get('rust_bridge.sidecar.max_response_bytes', SidecarTransport::DEFAULT_MAX_RESPONSE_BYTES),
-                maxBatchCalls: (int) $config->get('rust_bridge.sidecar.max_batch_calls', SidecarTransport::DEFAULT_MAX_BATCH_CALLS),
-                maxBatchResponseBytes: (int) $config->get('rust_bridge.sidecar.max_batch_response_bytes', SidecarTransport::DEFAULT_MAX_BATCH_RESPONSE_BYTES),
-            );
+            return $this->buildSidecarTransport($app);
         });
 
         $this->app->singleton(CircuitBreakerTransport::class, function (Application $app): CircuitBreakerTransport {
             if ($app !== $this->app
                 && ! $this->hasDistinctSandboxOverride($app, SidecarTransport::class)
+                && ! ContainerInspector::hasDistinctBinding($app, $this->app, CircuitBreakerTransport::class)
                 && $this->sandboxMatchesRootDefaultConfig($app)) {
                 return $this->app->make(CircuitBreakerTransport::class);
             }
@@ -75,8 +63,15 @@ final class RustBridgeServiceProvider extends ServiceProvider
             /** @var ConfigRepository $config */
             $config = $app->make('config');
 
+            // When building a sandbox-isolated CircuitBreakerTransport, use the sandbox's own
+            // SidecarTransport override if present; otherwise construct a fresh sandbox-isolated
+            // inner SidecarTransport directly so RequestTerminated teardown NEVER closes root's socket.
+            $inner = ($app !== $this->app && ! $this->hasDistinctSandboxOverride($app, SidecarTransport::class))
+                ? $this->buildSidecarTransport($app)
+                : $app->make(SidecarTransport::class);
+
             return new CircuitBreakerTransport(
-                inner: $app->make(SidecarTransport::class),
+                inner: $inner,
                 failureThreshold: (int) $config->get('rust_bridge.sidecar.circuit_breaker.failure_threshold', 5),
                 cooldownSeconds: (float) $config->get('rust_bridge.sidecar.circuit_breaker.cooldown_seconds', 10.0),
             );
@@ -84,7 +79,12 @@ final class RustBridgeServiceProvider extends ServiceProvider
 
         $this->app->bind(SidecarTransportInterface::class, function (Application $app): SidecarTransportInterface {
             if ($app !== $this->app) {
-                return $this->app->make(SidecarManager::class)->connection('default', $app);
+                $manager = $this->app->make(SidecarManager::class);
+                if (ContainerInspector::hasDistinctExtenders($app, $this->app, SidecarTransportInterface::class)) {
+                    return $manager->resolveSandboxDefaultBaseTransport($app);
+                }
+
+                return $manager->connection('default', $app);
             }
 
             /** @var ConfigRepository $config */
@@ -95,6 +95,23 @@ final class RustBridgeServiceProvider extends ServiceProvider
             }
 
             return $app->make(SidecarTransport::class);
+        });
+
+        // Track any sandbox-isolated transport returned from `$sandbox->make(SidecarTransportInterface::class)`
+        // (including instances produced by `$sandbox->extend(SidecarTransportInterface::class, ...)`) so
+        // `RequestTerminated` always disconnects them without ever touching root's live transports.
+        $this->app->resolving(SidecarTransportInterface::class, function (mixed $resolved, Application $app): void {
+            if ($app === $this->app || ! $resolved instanceof SidecarTransportInterface) {
+                return;
+            }
+
+            foreach (self::TRANSPORT_ABSTRACTS as $abstract) {
+                if (ContainerInspector::sharedInstance($this->app, $abstract) === $resolved) {
+                    return;
+                }
+            }
+
+            $this->app->make(SidecarManager::class)->trackSandboxTransport($app, $resolved);
         });
 
         $this->app->bind(SidecarPipelineInterface::class, static function (Application $app): SidecarPipelineInterface {
@@ -235,6 +252,25 @@ final class RustBridgeServiceProvider extends ServiceProvider
                 $flushResolved($event);
             });
         }
+    }
+
+    private function buildSidecarTransport(Application $app): SidecarTransport
+    {
+        /** @var ConfigRepository $config */
+        $config = $app->make('config');
+        $rawToken = $config->get('rust_bridge.sidecar.auth_token');
+        $authToken = is_string($rawToken) && trim($rawToken) !== '' ? trim($rawToken) : null;
+
+        return new SidecarTransport(
+            endpoint: (string) $config->get('rust_bridge.sidecar.endpoint', 'tcp://127.0.0.1:7878'),
+            connectTimeoutSeconds: (float) $config->get('rust_bridge.sidecar.connect_timeout_seconds', 2.0),
+            readTimeoutSeconds: (float) $config->get('rust_bridge.sidecar.read_timeout_seconds', 30.0),
+            persistent: (bool) $config->get('rust_bridge.sidecar.persistent', true),
+            authToken: $authToken,
+            maxResponseBytes: (int) $config->get('rust_bridge.sidecar.max_response_bytes', SidecarTransport::DEFAULT_MAX_RESPONSE_BYTES),
+            maxBatchCalls: (int) $config->get('rust_bridge.sidecar.max_batch_calls', SidecarTransport::DEFAULT_MAX_BATCH_CALLS),
+            maxBatchResponseBytes: (int) $config->get('rust_bridge.sidecar.max_batch_response_bytes', SidecarTransport::DEFAULT_MAX_BATCH_RESPONSE_BYTES),
+        );
     }
 
     private function sandboxMatchesRootDefaultConfig(Application $sandbox): bool

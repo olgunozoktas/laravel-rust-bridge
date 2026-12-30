@@ -64,7 +64,8 @@ fn json_escape_extra_bytes(bytes: &[u8]) -> usize {
 
 /// The length of `text` as a JSON string, with its two quotes, as `serde_json` writes it: `"` and `\` and the
 /// control bytes `\n`, `\r`, `\t`, `\b`, `\f` take 2 bytes; the other control bytes take 6 (`\u00XX`).
-pub(crate) fn json_text_len(text: &str) -> usize {
+#[must_use]
+pub fn json_text_len(text: &str) -> usize {
     let bytes = text.as_bytes();
     2usize
         .saturating_add(bytes.len())

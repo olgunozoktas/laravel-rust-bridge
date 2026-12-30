@@ -266,8 +266,9 @@ async fn run(mut config: CliConfig) -> std::io::Result<()> {
     });
 
     let registry = Arc::new(
-        ModuleRegistry::new(config.common.take_auth_guard(), security_summary)
-            .register(LaravelHttpModule::new(http)),
+        ModuleRegistry::new(config.common.take_auth_guard(), security_summary).register(
+            LaravelHttpModule::with_max_response_bytes(http, config.common.max_response_bytes),
+        ),
     );
 
     serve_with_config(&config.common.server_config(), registry).await

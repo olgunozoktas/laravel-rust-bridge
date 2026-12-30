@@ -20,7 +20,10 @@ final class ContainerInspector
     private static ?Closure $reader = null;
 
     /** @var (Closure(Container, Container, string): bool)|null */
-    private static ?Closure $bindingComparator = null;
+    private static ?Closure $bindingDefinitionComparator = null;
+
+    /** @var (Closure(Container, Container, string): bool)|null */
+    private static ?Closure $extenderComparator = null;
 
     /**
      * Returns the currently live shared instance for `$abstract` if one exists in `$container`,
@@ -55,18 +58,17 @@ final class ContainerInspector
     }
 
     /**
-     * Returns `true` when `$sandbox` defines a lazy binding (`bind()`, `singleton()`, `scoped()`),
-     * alias, or extender for `$abstract` that differs from `$root`'s binding — without ever invoking
-     * any binding closure.
+     * Returns `true` when `$sandbox` replaces the lazy binding (`bind()`, `singleton()`, `scoped()`)
+     * or alias for `$abstract` relative to `$root`, ignoring extenders — without invoking any closure.
      */
-    public static function hasDistinctBinding(Application $sandbox, Application $root, string $abstract): bool
+    public static function hasDistinctBindingDefinition(Application $sandbox, Application $root, string $abstract): bool
     {
         if ($sandbox === $root) {
             return false;
         }
 
         if ($sandbox instanceof Container && $root instanceof Container) {
-            self::$bindingComparator ??= Closure::bind(
+            self::$bindingDefinitionComparator ??= Closure::bind(
                 static function (Container $sandboxContainer, Container $rootContainer, string $key): bool {
                     $sandboxAlias = $sandboxContainer->getAlias($key);
                     $rootAlias = $rootContainer->getAlias($key);
@@ -76,9 +78,34 @@ final class ContainerInspector
 
                     $sandboxBinding = $sandboxContainer->bindings[$sandboxAlias] ?? $sandboxContainer->bindings[$key] ?? null;
                     $rootBinding = $rootContainer->bindings[$rootAlias] ?? $rootContainer->bindings[$key] ?? null;
-                    if ($sandboxBinding !== $rootBinding) {
-                        return true;
-                    }
+
+                    return $sandboxBinding !== $rootBinding;
+                },
+                null,
+                Container::class,
+            );
+
+            return (self::$bindingDefinitionComparator)($sandbox, $root, $abstract);
+        }
+
+        return false;
+    }
+
+    /**
+     * Returns `true` when `$sandbox` registers container extenders (`extend()`) for `$abstract`
+     * that differ from `$root`'s extenders — without invoking any closure.
+     */
+    public static function hasDistinctExtenders(Application $sandbox, Application $root, string $abstract): bool
+    {
+        if ($sandbox === $root) {
+            return false;
+        }
+
+        if ($sandbox instanceof Container && $root instanceof Container) {
+            self::$extenderComparator ??= Closure::bind(
+                static function (Container $sandboxContainer, Container $rootContainer, string $key): bool {
+                    $sandboxAlias = $sandboxContainer->getAlias($key);
+                    $rootAlias = $rootContainer->getAlias($key);
 
                     $sandboxExtenders = $sandboxContainer->extenders[$sandboxAlias] ?? [];
                     $rootExtenders = $rootContainer->extenders[$rootAlias] ?? [];
@@ -89,9 +116,20 @@ final class ContainerInspector
                 Container::class,
             );
 
-            return (self::$bindingComparator)($sandbox, $root, $abstract);
+            return (self::$extenderComparator)($sandbox, $root, $abstract);
         }
 
         return false;
+    }
+
+    /**
+     * Returns `true` when `$sandbox` defines a lazy binding (`bind()`, `singleton()`, `scoped()`),
+     * alias, or extender for `$abstract` that differs from `$root`'s binding — without ever invoking
+     * any binding closure.
+     */
+    public static function hasDistinctBinding(Application $sandbox, Application $root, string $abstract): bool
+    {
+        return self::hasDistinctBindingDefinition($sandbox, $root, $abstract)
+            || self::hasDistinctExtenders($sandbox, $root, $abstract);
     }
 }

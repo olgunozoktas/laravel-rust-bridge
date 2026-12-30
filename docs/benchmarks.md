@@ -183,6 +183,24 @@ Measured uncontended on Linux `x86_64` (PHP `8.3.6`, Rust `1.100.0 --release`, 2
 
 ---
 
+## 9. Wave 49 (`v0.17.0`) Bounded HTTP Batch Serialization, Redaction Parity & Live Sidecar RTT Benchmarks (Linux `x86_64`)
+
+Measured uncontended on Linux `x86_64` (PHP `8.3.6`, Rust `1.100.0 --release`, 2026-12-30):
+
+| Benchmark | Before (`v0.16.0`) | After (`v0.17.0`) | Measured Gain |
+| --- | ---: | ---: | --- |
+| **HTTP Oversized Batch (`20 MiB > 16 MiB` wire cap, fail-fast)** | `40,100.89 µs` (`72.88 ms` p95, `20.00 MiB` cap) | **`0.29 µs` (`0.27 µs` p95, `0 B` allocated)** | **`138,279x` faster** · **`-20.00 MiB` wasted heap** |
+| **HTTP Escape-Heavy Batch (`2.04 MiB` raw → `2.75 MiB` JSON, 50 iters)** | `17,412.61 µs` (`24.47 ms` p95, `4.01 MiB` cap) | **`16,374.55 µs` (`22.94 ms` p95, `2.75 MiB` cap)** | **`1.06x` faster** · **`-31.4%` peak heap** (0 reallocs) |
+| **HTTP Bounded Batch (`512 KiB` normal, `BoundedJsonWriter`, 200 iters)** | — | **`655.66 µs` mean (`307.12 µs` p50, `514.04 KiB` cap)** | Bounded exact pre-size · zero 2x doubling |
+| **Persistent Unix `system.health` RTT (`20k` calls, 2k warmup)** | — | **`126.71 µs` mean** (`106.61 µs` p50, `213.90 µs` p95) | `50.0 µs` sidecar CPU/call |
+| **Persistent TCP `system.health` RTT (`20k` calls, 2k warmup)** | — | **`131.91 µs` mean** (`104.24 µs` p50, `239.34 µs` p95) | `50.0 µs` sidecar CPU/call |
+| **PHP `HttpBatchRequest::redactUrlCredentials()` (clean query email, 50k)** | — | **`6.026 µs/op`** (**`165,952 ops/s`**) | Query `@` preserved |
+| **PHP `HttpBatchRequest::redactUrlCredentials()` (schemeless `://`, 50k)** | Bypassed (`v0.16.0`) | **`6.065 µs/op`** (**`164,892 ops/s`**) | RFC 3986 scheme boundary |
+| **PHP `HttpBatchRequest::redactUrlCredentials()` (host-only + prose email, 50k)** | Corrupted prose (`v0.16.0`) | **`7.939 µs/op`** (**`125,960 ops/s`**) | Prose email preserved |
+| **PHP `HttpBatchRequest::redactUrlCredentials()` (tab-after-CRLF, 50k)** | Bypassed (`v0.16.0`) | **`9.450 µs/op`** (**`105,816 ops/s`**) | WHATWG `\r`/`\n`/`\t` parity |
+
+---
+
 ## Measurements Not Collected
 
 - **Live Redis + Laravel Horizon multi-worker throughput:** Horizon job classes and `tags()` were verified with `dispatch_sync`; live multi-worker Redis/Horizon saturation was not measured.
