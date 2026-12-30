@@ -603,6 +603,7 @@ async fn read_single(
 
     // Pass the canonicalized `url::Url` serialization that passed preflight validation so downstream
     // HTTP transport parsers see the exact same scheme, authority, and host.
+    let is_head = method == Method::HEAD;
     let mut pending = client::request(method, parsed_url.as_str().to_owned());
 
     let has_body = item.body.is_some();
@@ -724,14 +725,14 @@ async fn read_single(
             let raw_headers = response.headers().clone();
 
             let limit = policy.max_response_body_bytes;
-            let is_head = item.method.eq_ignore_ascii_case("HEAD");
+            let has_no_body = is_head || matches!(status, 100..=199 | 204 | 304);
             let mut body = Vec::new();
             if let Some(content_length) = raw_headers
                 .get("content-length")
                 .and_then(|value| value.to_str().ok())
                 .and_then(|text| text.trim().parse::<u64>().ok())
             {
-                if !is_head && content_length > limit as u64 {
+                if !has_no_body && content_length > limit as u64 {
                     return HttpBatchItemResponse {
                         key: item.key,
                         ok: false,
@@ -748,7 +749,7 @@ async fn read_single(
                         body_json_len: 0,
                     };
                 }
-                if !is_head && content_length > policy.max_total_response_bytes as u64 {
+                if !has_no_body && content_length > policy.max_total_response_bytes as u64 {
                     return HttpBatchItemResponse {
                         key: item.key,
                         ok: false,
@@ -766,8 +767,13 @@ async fn read_single(
                         body_json_len: 0,
                     };
                 }
-                let prealloc = (content_length as usize).min(limit).min(256 * 1024);
-                let _ = body.try_reserve_exact(prealloc);
+                if !has_no_body && content_length > 0 {
+                    let prealloc = (content_length as usize)
+                        .min(limit)
+                        .min(policy.max_total_response_bytes)
+                        .min(256 * 1024);
+                    let _ = body.try_reserve_exact(prealloc);
+                }
             }
             let mut chunks = response.chunks();
             loop {
@@ -895,6 +901,12 @@ async fn read_single(
                     }
                 }
                 body.extend_from_slice(&chunk);
+            }
+
+            if body.is_empty() && body.capacity() > 0 {
+                body = Vec::new();
+            } else if body.capacity() > body.len().saturating_mul(2) && body.capacity() > 4096 {
+                body.shrink_to_fit();
             }
 
             // Fast path: 99%+ of HTTP responses are valid UTF-8. `String::from_utf8` runs one SIMD

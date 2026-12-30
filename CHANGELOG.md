@@ -4,6 +4,17 @@ All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-12-30
+
+### Zero-Trust Red-Team Hardening, Bounded Batch Deserialization, Octane Extender/WeakMap Safety & ISATAP SSRF (Wave 51)
+
+- **Zero-body `Content-Length` preallocation DoS & untrimmed `HEAD` fix (`examples/laravel-http/rust/core/src/lib.rs`, `HttpBatchRequest.php`, `LaravelRustHttpClient.php`):** Uses parsed `method == Method::HEAD`, trims HTTP methods in PHP, skips `try_reserve_exact(256 KiB)` on zero-body `HEAD`/`1xx`/`204`/`304` responses, clamps preallocation by `policy.max_total_response_bytes`, and reclaims empty or over-reserved `Vec` capacity.
+- **Pre-validation bounded `SendBatchPayload` deserialization (`examples/laravel-http/rust/sidecar/src/module.rs`):** Replaces unbounded `Vec<HttpBatchItem>` deserialization with `SendBatchPayloadSeed` / `BoundedRequestsSeed` (`DeserializeSeed` + `SeqAccess`), failing fast with `INVALID_INPUT` at `max_batch_size + 1` before allocating oversized batches.
+- **Octane concrete extender `TypeError`/double-wrap, boot-time custom interface binding & full WeakMap cleanup (`src/RustBridgeServiceProvider.php`, `src/Sidecar/SidecarManager.php`, `src/Support/ContainerInspector.php`):** Relaxes concrete transport singleton closures to `SidecarTransportInterface`, guards root delegation with `!hasAnyExtenders`, tracks default `SidecarTransportInterface` binding closure identity via `ContainerInspector::bindingClosure()`, and clears all 5 sandbox WeakMaps in `disconnectAllSandboxes()`.
+- **Sidecar `line_buf` shrink & `BoundedFrameWriter` cap ordering (`rust/sidecar/src/server/connection.rs`):** Calls `line_buf.shrink_if_oversized()` on blank lines and immediately before awaiting async RPCs; enforces `max_frame_bytes` (`WriteZero`) before CR/LF scanning and bounds `InvalidData` compaction against `max_response_bytes`.
+- **RFC 5214 ISATAP SSRF defense (`examples/laravel-http/rust/core/src/policy.rs`):** Extracts embedded IPv4 from `::[0|200]:5efe:a.b.c.d` ISATAP addresses in `embedded_ipv4()`.
+- **Formal verification & tests:** Added `docs/formal/wave51-bridge-hardening/Wave51BridgeHardening.tla` (`Fixed.cfg` `0` errors, `3/3` buggy cfgs exit `12`), **44 AnTT Polyglot `v2.7.0` proofs** (`0` refused, `0` errors), **198/198** Rust release tests, and **285/285** PHP Pest tests with native `.so` (`3,092` assertions).
+
 ## [0.18.0] - 2026-12-30
 
 ### Zero-Trust Red-Team Hardening, Octane Root-Extender Safety, Null Revocation & Pipelined Flush (Wave 50)

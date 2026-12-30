@@ -98,7 +98,7 @@ final class LaravelRustHttpClient implements ConcurrentHttpClient
                 );
             }
 
-            if (! in_array(strtoupper($request->method), ['GET', 'HEAD', 'OPTIONS'], true)) {
+            if (! in_array(strtoupper(trim($request->method)), ['GET', 'HEAD', 'OPTIONS'], true)) {
                 $allSafeReadOnly = false;
             }
 

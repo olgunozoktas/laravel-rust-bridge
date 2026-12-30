@@ -135,7 +135,7 @@ final readonly class HttpBatchRequest
     {
         $payload = [
             'key' => $this->key,
-            'method' => strtoupper($this->method),
+            'method' => strtoupper(trim($this->method)),
             'url' => $this->url,
             'headers' => $this->headers === [] ? (object) [] : $this->headers,
         ];

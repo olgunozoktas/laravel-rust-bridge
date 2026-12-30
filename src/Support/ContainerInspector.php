@@ -148,6 +148,34 @@ final class ContainerInspector
         return false;
     }
 
+    /** @var (Closure(Container, string): ?Closure)|null */
+    private static ?Closure $bindingClosureReader = null;
+
+    /**
+     * Returns the registered lazy binding concrete Closure for `$abstract` (if any) without
+     * invoking it. Returns `null` when `$abstract` has no lazy binding (e.g., `instance()`).
+     */
+    public static function bindingClosure(Application $container, string $abstract): ?Closure
+    {
+        if ($container instanceof Container) {
+            self::$bindingClosureReader ??= Closure::bind(
+                static function (Container $c, string $key): ?Closure {
+                    $alias = $c->getAlias($key);
+                    $binding = $c->bindings[$alias] ?? $c->bindings[$key] ?? null;
+                    $concrete = is_array($binding) ? ($binding['concrete'] ?? null) : null;
+
+                    return $concrete instanceof Closure ? $concrete : null;
+                },
+                null,
+                Container::class,
+            );
+
+            return (self::$bindingClosureReader)($container, $abstract);
+        }
+
+        return null;
+    }
+
     /**
      * Returns `true` when `$sandbox` defines a lazy binding (`bind()`, `singleton()`, `scoped()`),
      * alias, or extender for `$abstract` that differs from `$root`'s binding — without ever invoking

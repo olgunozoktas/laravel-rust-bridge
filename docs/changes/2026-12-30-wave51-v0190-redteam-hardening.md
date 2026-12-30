@@ -1,0 +1,6 @@
+# 2026-12-30 — Wave 51 (`v0.19.0`): Zero-Trust Red-Team Hardening & Memory/Octane Safety
+
+- **HTTP Core & Sidecar (`examples/laravel-http/rust/{core,sidecar}`):** Skipped `256 KiB` `Content-Length` heap preallocation on `HEAD`/`1xx`/`204`/`304`, matched trimmed `Method::HEAD` across Rust + PHP, clamped preallocation by `max_total_response_bytes`, reclaimed unused `Vec` capacity, enforced pre-validation `max_batch_size` via `SendBatchPayloadSeed` (`DeserializeSeed`), and blocked RFC 5214 ISATAP embedded IPv4 SSRF in `policy.rs`.
+- **Sidecar Connection & Framing (`rust/sidecar/src/server/connection.rs`):** Shrunk oversized `line_buf` on blank lines and pre-RPC; moved `BoundedFrameWriter` size limit above CR/LF scan and bounded `InvalidData` compaction fallback against `max_response_bytes`.
+- **Octane Multi-Tenancy (`src/{RustBridgeServiceProvider,Sidecar/SidecarManager,Support/ContainerInspector}.php`):** Fixed concrete extender `TypeError`/double-wrapping, honored boot-time custom `SidecarTransportInterface` bindings on sandboxes, and cleared all 5 WeakMaps in `disconnectAllSandboxes()`.
+- **Formal Verification & Tests:** `Wave51BridgeHardening.tla` (`Fixed` 0 errors, `3/3` buggy cfgs exit `12`), `44` AnTT Polyglot `v2.7.0` proofs (`0` refused), `198/198` Rust release tests, `285/285` PHP Pest tests with native `.so` (`3,092` assertions).

@@ -1,5 +1,6 @@
 //! Unit tests of the `laravel-http` sidecar adapter: its name, its actions and the error code of each refusal.
 
+use bridge_laravel_http::OutboundHttpPolicy;
 use serde_json::{Value, json};
 
 use super::*;
@@ -100,4 +101,27 @@ fn every_bridge_error_kind_maps_to_invalid_input() {
     for error in &errors {
         assert_eq!(http_error_code(error), "INVALID_INPUT", "{error}");
     }
+}
+
+#[tokio::test]
+async fn wave51_bounded_deserialize_seed_rejects_oversized_batch_with_invalid_input() {
+    let mut policy = OutboundHttpPolicy::default();
+    policy.max_batch_size = 2;
+    let bridge = LaravelHttpBridge::with_policy(1_000, 1_000, "test-agent", policy);
+    let module = LaravelHttpModule::new(bridge);
+
+    let raw_json = r#"{"requests":[{"key":"a","method":"GET","url":"https://example.com"},{"key":"b","method":"GET","url":"https://example.com"},{"key":"c","method":"GET","url":"https://example.com"}]}"#;
+    let raw = serde_json::value::RawValue::from_string(raw_json.to_owned()).unwrap();
+    let (res_raw, hold_raw) = module.handle_raw_held("send_batch", &raw).unwrap().await;
+    assert!(hold_raw.is_none());
+    let err_raw =
+        res_raw.expect_err("raw oversized batch must fail during bounded deserialization");
+    assert_eq!(err_raw.code, "INVALID_INPUT");
+
+    let val: serde_json::Value = serde_json::from_str(raw_json).unwrap();
+    let (res_val, hold_val) = module.handle_held("send_batch", val).await;
+    assert!(hold_val.is_none());
+    let err_val =
+        res_val.expect_err("value oversized batch must fail during bounded deserialization");
+    assert_eq!(err_val.code, "INVALID_INPUT");
 }
