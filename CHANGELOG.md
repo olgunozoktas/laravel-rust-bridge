@@ -4,6 +4,17 @@ All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-30
+
+### Zero-Trust Red-Team Hardening, Octane Root-Extender Safety, Null Revocation & Pipelined Flush (Wave 50)
+
+- **Octane root-extender single-wrap + base memoization + root-socket protection (`src/Support/ContainerInspector.php`, `src/Sidecar/SidecarManager.php`, `src/RustBridgeServiceProvider.php`):** Added `ContainerInspector::hasAnyExtenders()`, memoized per-sandbox base transports (`$sandboxBaseTransports`, `$sandboxBaseUsesRoot`, `$sandboxRootBackedWrappers`), updated `SidecarManager::connection('default', $sandbox)` and `RustBridgeServiceProvider` `bind(SidecarTransportInterface::class)` to check `hasAnyExtenders()`, and gated `resolveSandboxDefaultBaseTransport()` on `! ContainerInspector::hasDistinctBinding(...)` so root-only extenders share root's undecorated base once without double-wrapping or closing root's live persistent socket on `RequestTerminated` (`sandboxUsesRootDefaultBase()`), while custom sandbox `bind()`/`extend()` stays isolated. Restricted `$prepareSandbox` to forget `[SidecarTransport::class, CircuitBreakerTransport::class]` so custom root `SidecarPipelineInterface` instances are preserved.
+- **Fail-closed Octane explicit `null` sidecar config revocation (`src/Sidecar/SidecarManager.php`):** Updated `findConfiguredSidecar()` to return `['found' => bool, 'value' => mixed]` so overriding `sidecars.<name> = null` or `sidecars = null` inside a sandbox fails closed instead of falling back to boot-registered connections.
+- **Lockstep Rust & PHP URL credential redaction bypass fixes (`examples/laravel-http/rust/core/src/policy.rs`, `examples/laravel-http/src/Data/HttpBatchRequest.php`):** Closed tab-split (`!contains(' ')`), punctuation-embedded (`failed(https://alice:secret@...)`), and WHATWG backslash-before-`@` (`has_backslash_before_at`) credential redaction bypasses while preserving prose emails (**`3.88–8.08 µs/op`**, **`123.8k–257.5k ops/s`** uncontended in PHP).
+- **Sidecar pipelined pre-async flush & hold release (`rust/sidecar/src/server/connection.rs`):** Flushes buffered `write_buf` and drops `pending_holds` immediately before awaiting `PreparedWireDispatch::Async` and whenever `hold.is_some()`, preventing earlier pipelined replies from stalling behind slow async frames or pinning response-budget holds.
+- **HTTP non-`HEAD` `Content-Length` fast-reject & fallible capped buffer reserve (`examples/laravel-http/rust/core/src/lib.rs`):** Rejects oversized non-`HEAD` responses based on `Content-Length` (`u64`) before streaming chunks and uses fallible capped `try_reserve_exact()` at `limit`.
+- **Formal verification & tests:** Added `docs/formal/Wave50BridgeHardening.tla` (`wave50-fixed.cfg`: **53 states / 16 distinct**, `0` errors; **3/3** `wave50-buggy-*.cfg` exit 12) — **56 TLA+ safety invariants** across 5 specs (**54/54** buggy counterexamples exit 12, `0` errors); **89 AnTT Polyglot `v2.7.0` proofs** (`26` contracts, `63` arithmetic guards, `0` refused, `0` error diagnostics); **196/196** Rust release tests; `cargo clippy --workspace --all-targets -- -D warnings` clean; **282/282** PHP Pest tests with native `.so` (`3,078` assertions).
+
 ## [0.17.0] - 2026-12-30
 
 ### Zero-Trust Red-Team Hardening & Octane/Redaction Parity (Wave 49)

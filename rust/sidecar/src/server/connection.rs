@@ -715,6 +715,26 @@ where
         // Scrub/clear the entire raw line buffer immediately BEFORE awaiting any slow async module future.
         line_buf.clear();
 
+        // Never trap already-completed pipelined replies (or their response-budget holds) behind a
+        // subsequent slow async module RPC.
+        if matches!(
+            prepared,
+            crate::protocol::PreparedWireDispatch::Async { .. }
+        ) && !write_buf.is_empty()
+        {
+            let Some(wt) = compute_write_timeout(
+                idle_timeout,
+                authenticated,
+                pre_auth_deadline,
+                drain_deadline,
+            ) else {
+                pending_holds.clear();
+                break;
+            };
+            flush_write_buf(reader.get_mut(), &mut write_buf, wt).await?;
+            pending_holds.clear();
+        }
+
         // Bound in-flight dispatch against the global `drain_deadline` if shutdown is already active
         // OR arrives while the RPC module is executing, ensuring graceful drain never stalls past deadline.
         let dispatch_outcome = {
@@ -889,6 +909,7 @@ where
                     return Err(error);
                 }
             };
+        let has_hold = hold.is_some();
         if let Some(h) = hold {
             pending_holds.push(h);
         }
@@ -897,6 +918,7 @@ where
             || is_invalid_request_id
             || used_empty_id_fallback
             || force_flush_error
+            || has_hold
             || shutting_down
             || reader.buffer().is_empty()
             || write_buf.len() >= CONNECTION_BUFFER_BYTES;

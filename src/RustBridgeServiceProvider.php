@@ -80,7 +80,7 @@ final class RustBridgeServiceProvider extends ServiceProvider
         $this->app->bind(SidecarTransportInterface::class, function (Application $app): SidecarTransportInterface {
             if ($app !== $this->app) {
                 $manager = $this->app->make(SidecarManager::class);
-                if (ContainerInspector::hasDistinctExtenders($app, $this->app, SidecarTransportInterface::class)) {
+                if (ContainerInspector::hasAnyExtenders($app, SidecarTransportInterface::class)) {
                     return $manager->resolveSandboxDefaultBaseTransport($app);
                 }
 
@@ -111,7 +111,12 @@ final class RustBridgeServiceProvider extends ServiceProvider
                 }
             }
 
-            $this->app->make(SidecarManager::class)->trackSandboxTransport($app, $resolved);
+            $manager = $this->app->make(SidecarManager::class);
+            if ($manager->sandboxUsesRootDefaultBase($app)) {
+                return;
+            }
+
+            $manager->trackSandboxTransport($app, $resolved);
         });
 
         $this->app->bind(SidecarPipelineInterface::class, static function (Application $app): SidecarPipelineInterface {
@@ -155,8 +160,10 @@ final class RustBridgeServiceProvider extends ServiceProvider
         if ($this->app->bound('events')) {
             $events = $this->app->make('events');
 
-            // Clear cloned root transport singletons on incoming Octane sandboxes (without disconnecting
-            // root's live sockets) so per-tenant config overrides never silently reuse root singletons.
+            // Clear cloned concrete root transport singletons on incoming Octane sandboxes (without
+            // disconnecting root's live sockets or wiping explicit root SidecarPipelineInterface /
+            // SidecarTransportInterface instances) so per-tenant config overrides never silently reuse
+            // root's concrete singletons.
             $prepareSandbox = function (mixed $event = null): void {
                 $sandbox = (is_object($event) && isset($event->sandbox) && $event->sandbox instanceof Application && $event->sandbox !== $this->app)
                     ? $event->sandbox
@@ -166,7 +173,7 @@ final class RustBridgeServiceProvider extends ServiceProvider
                     return;
                 }
 
-                foreach (self::TRANSPORT_ABSTRACTS as $abstract) {
+                foreach ([SidecarTransport::class, CircuitBreakerTransport::class] as $abstract) {
                     $sandboxInstance = ContainerInspector::sharedInstance($sandbox, $abstract);
                     if ($sandboxInstance === null) {
                         continue;

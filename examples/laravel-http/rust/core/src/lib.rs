@@ -724,14 +724,50 @@ async fn read_single(
             let raw_headers = response.headers().clone();
 
             let limit = policy.max_response_body_bytes;
+            let is_head = item.method.eq_ignore_ascii_case("HEAD");
             let mut body = Vec::new();
             if let Some(content_length) = raw_headers
                 .get("content-length")
                 .and_then(|value| value.to_str().ok())
-                .and_then(|text| text.trim().parse::<usize>().ok())
+                .and_then(|text| text.trim().parse::<u64>().ok())
             {
-                let prealloc = content_length.min(limit).min(256 * 1024);
-                let _ = body.try_reserve(prealloc);
+                if !is_head && content_length > limit as u64 {
+                    return HttpBatchItemResponse {
+                        key: item.key,
+                        ok: false,
+                        status: Some(status),
+                        url: safe_response_url,
+                        headers: BTreeMap::new(),
+                        header_values: BTreeMap::new(),
+                        body: None,
+                        error_kind: Some("response_too_large".to_owned()),
+                        error_message: Some(format!(
+                            "response Content-Length ({content_length} bytes) exceeds configured limit ({limit} bytes)"
+                        )),
+                        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        body_json_len: 0,
+                    };
+                }
+                if !is_head && content_length > policy.max_total_response_bytes as u64 {
+                    return HttpBatchItemResponse {
+                        key: item.key,
+                        ok: false,
+                        status: Some(status),
+                        url: safe_response_url,
+                        headers: BTreeMap::new(),
+                        header_values: BTreeMap::new(),
+                        body: None,
+                        error_kind: Some("response_budget_exceeded".to_owned()),
+                        error_message: Some(format!(
+                            "response Content-Length ({content_length} bytes) exceeds sidecar total response budget ({} bytes)",
+                            policy.max_total_response_bytes
+                        )),
+                        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        body_json_len: 0,
+                    };
+                }
+                let prealloc = (content_length as usize).min(limit).min(256 * 1024);
+                let _ = body.try_reserve_exact(prealloc);
             }
             let mut chunks = response.chunks();
             loop {
@@ -799,7 +835,8 @@ async fn read_single(
                         };
                     }
                 };
-                if body.len().saturating_add(chunk.len()) > limit {
+                let needed = body.len().saturating_add(chunk.len());
+                if needed > limit {
                     return HttpBatchItemResponse {
                         key: item.key,
                         ok: false,
@@ -833,6 +870,29 @@ async fn read_single(
                         duration_ms: started.elapsed().as_secs_f64() * 1000.0,
                         body_json_len: 0,
                     };
+                }
+                if body.capacity() < needed {
+                    let target = needed.max(body.capacity().saturating_mul(2)).min(limit);
+                    let reserve_res = body
+                        .try_reserve_exact(target.saturating_sub(body.len()))
+                        .or_else(|_| body.try_reserve_exact(chunk.len()));
+                    if reserve_res.is_err() {
+                        return HttpBatchItemResponse {
+                            key: item.key,
+                            ok: false,
+                            status: Some(status),
+                            url: safe_response_url,
+                            headers: BTreeMap::new(),
+                            header_values: BTreeMap::new(),
+                            body: None,
+                            error_kind: Some("response_budget_exceeded".to_owned()),
+                            error_message: Some(
+                                "failed to allocate bounded response body buffer".to_owned(),
+                            ),
+                            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            body_json_len: 0,
+                        };
+                    }
                 }
                 body.extend_from_slice(&chunk);
             }
