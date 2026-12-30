@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use bridge_laravel_http::{
     HttpBatchItem, HttpBatchOutput, HttpBridgeError, LaravelHttpBridge, json_text_len,
 };
-use serde::Deserialize;
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
@@ -15,11 +15,140 @@ use laravel_rust_bridge_sidecar::{
     next_write_buf_capacity,
 };
 
-#[derive(Debug, Deserialize)]
+const BATCH_LIMIT_MARKER: &str = "__RR_BATCH_LIMIT_EXCEEDED__:";
+
+#[derive(Debug)]
 struct SendBatchPayload {
     requests: Vec<HttpBatchItem>,
-    #[serde(default)]
     max_concurrency: Option<usize>,
+}
+
+struct BoundedRequestsSeed {
+    max_batch_size: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedRequestsSeed {
+    type Value = Vec<HttpBatchItem>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RequestsVisitor {
+            max_batch_size: usize,
+        }
+
+        impl<'de> Visitor<'de> for RequestsVisitor {
+            type Value = Vec<HttpBatchItem>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a sequence of HTTP batch request items")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let hint = seq
+                    .size_hint()
+                    .unwrap_or(0)
+                    .min(self.max_batch_size)
+                    .min(1024);
+                let mut items = Vec::with_capacity(hint);
+                while let Some(item) = seq.next_element::<HttpBatchItem>()? {
+                    if items.len() >= self.max_batch_size {
+                        return Err(de::Error::custom(format!(
+                            "{BATCH_LIMIT_MARKER}batch size exceeds maximum of {} requests",
+                            self.max_batch_size
+                        )));
+                    }
+                    items.push(item);
+                }
+                Ok(items)
+            }
+        }
+
+        deserializer.deserialize_seq(RequestsVisitor {
+            max_batch_size: self.max_batch_size,
+        })
+    }
+}
+
+struct SendBatchPayloadSeed {
+    max_batch_size: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for SendBatchPayloadSeed {
+    type Value = SendBatchPayload;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PayloadVisitor {
+            max_batch_size: usize,
+        }
+
+        impl<'de> Visitor<'de> for PayloadVisitor {
+            type Value = SendBatchPayload;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a send_batch payload object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut requests: Option<Vec<HttpBatchItem>> = None;
+                let mut max_concurrency: Option<usize> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "requests" => {
+                            if requests.is_some() {
+                                return Err(de::Error::duplicate_field("requests"));
+                            }
+                            requests = Some(map.next_value_seed(BoundedRequestsSeed {
+                                max_batch_size: self.max_batch_size,
+                            })?);
+                        }
+                        "max_concurrency" => {
+                            if max_concurrency.is_some() {
+                                return Err(de::Error::duplicate_field("max_concurrency"));
+                            }
+                            max_concurrency = map.next_value()?;
+                        }
+                        _ => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                let requests = requests.ok_or_else(|| de::Error::missing_field("requests"))?;
+                Ok(SendBatchPayload {
+                    requests,
+                    max_concurrency,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(PayloadVisitor {
+            max_batch_size: self.max_batch_size,
+        })
+    }
+}
+
+fn parse_batch_error(error: serde_json::Error) -> RpcError {
+    let raw = error.to_string();
+    if let Some((_, detail)) = raw.split_once(BATCH_LIMIT_MARKER) {
+        return RpcError {
+            code: "INVALID_INPUT".to_owned(),
+            message: detail.to_owned(),
+        };
+    }
+    RpcError {
+        code: "INVALID_PAYLOAD".to_owned(),
+        message: format!("failed to parse send_batch payload: {raw}"),
+    }
 }
 
 pub struct LaravelHttpModule {
@@ -222,17 +351,12 @@ impl LaravelHttpModule {
             );
         }
 
-        let parsed: SendBatchPayload = match serde_json::from_value(payload) {
+        let seed = SendBatchPayloadSeed {
+            max_batch_size: self.bridge.policy().max_batch_size,
+        };
+        let parsed = match seed.deserialize(payload) {
             Ok(parsed) => parsed,
-            Err(error) => {
-                return (
-                    Err(RpcError {
-                        code: "INVALID_PAYLOAD".to_owned(),
-                        message: format!("failed to parse send_batch payload: {error}"),
-                    }),
-                    None,
-                );
-            }
+            Err(error) => return (Err(parse_batch_error(error)), None),
         };
 
         let (output, hold) = match self
@@ -289,17 +413,16 @@ impl LaravelHttpModule {
             );
         }
 
-        let parsed: SendBatchPayload = match serde_json::from_str(payload.get()) {
+        let seed = SendBatchPayloadSeed {
+            max_batch_size: self.bridge.policy().max_batch_size,
+        };
+        let mut de = serde_json::Deserializer::from_str(payload.get());
+        let parsed = match seed
+            .deserialize(&mut de)
+            .and_then(|val| de.end().map(|()| val))
+        {
             Ok(parsed) => parsed,
-            Err(error) => {
-                return (
-                    Err(RpcError {
-                        code: "INVALID_PAYLOAD".to_owned(),
-                        message: format!("failed to parse send_batch payload: {error}"),
-                    }),
-                    None,
-                );
-            }
+            Err(error) => return (Err(parse_batch_error(error)), None),
         };
 
         let (output, hold) = match self

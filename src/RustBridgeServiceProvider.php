@@ -29,6 +29,8 @@ final class RustBridgeServiceProvider extends ServiceProvider
         SidecarPipelineInterface::class,
     ];
 
+    private ?\Closure $defaultInterfaceBinding = null;
+
     public function register(): void
     {
         $this->mergeConfigFrom(__DIR__.'/../config/rust_bridge.php', 'rust_bridge');
@@ -37,47 +39,7 @@ final class RustBridgeServiceProvider extends ServiceProvider
             return new NativeExtensionRegistry($app);
         });
 
-        $this->app->singleton(SidecarManager::class, function (Application $app): SidecarManager {
-            return new SidecarManager($app);
-        });
-
-        $this->app->singleton(SidecarTransport::class, function (Application $app): SidecarTransport {
-            if ($app !== $this->app
-                && ! ContainerInspector::hasDistinctBinding($app, $this->app, SidecarTransport::class)
-                && ! $this->hasDistinctSandboxOverride($app, CircuitBreakerTransport::class)
-                && $this->sandboxMatchesRootDefaultConfig($app)) {
-                return $this->app->make(SidecarTransport::class);
-            }
-
-            return $this->buildSidecarTransport($app);
-        });
-
-        $this->app->singleton(CircuitBreakerTransport::class, function (Application $app): CircuitBreakerTransport {
-            if ($app !== $this->app
-                && ! $this->hasDistinctSandboxOverride($app, SidecarTransport::class)
-                && ! ContainerInspector::hasDistinctBinding($app, $this->app, CircuitBreakerTransport::class)
-                && $this->sandboxMatchesRootDefaultConfig($app)) {
-                return $this->app->make(CircuitBreakerTransport::class);
-            }
-
-            /** @var ConfigRepository $config */
-            $config = $app->make('config');
-
-            // When building a sandbox-isolated CircuitBreakerTransport, use the sandbox's own
-            // SidecarTransport override if present; otherwise construct a fresh sandbox-isolated
-            // inner SidecarTransport directly so RequestTerminated teardown NEVER closes root's socket.
-            $inner = ($app !== $this->app && ! $this->hasDistinctSandboxOverride($app, SidecarTransport::class))
-                ? $this->buildSidecarTransport($app)
-                : $app->make(SidecarTransport::class);
-
-            return new CircuitBreakerTransport(
-                inner: $inner,
-                failureThreshold: (int) $config->get('rust_bridge.sidecar.circuit_breaker.failure_threshold', 5),
-                cooldownSeconds: (float) $config->get('rust_bridge.sidecar.circuit_breaker.cooldown_seconds', 10.0),
-            );
-        });
-
-        $this->app->bind(SidecarTransportInterface::class, function (Application $app): SidecarTransportInterface {
+        $this->defaultInterfaceBinding = function (Application $app): SidecarTransportInterface {
             if ($app !== $this->app) {
                 $manager = $this->app->make(SidecarManager::class);
                 if (ContainerInspector::hasAnyExtenders($app, SidecarTransportInterface::class)) {
@@ -95,7 +57,56 @@ final class RustBridgeServiceProvider extends ServiceProvider
             }
 
             return $app->make(SidecarTransport::class);
+        };
+
+        $defaultBinding = $this->defaultInterfaceBinding;
+
+        $this->app->singleton(SidecarManager::class, function (Application $app) use ($defaultBinding): SidecarManager {
+            return new SidecarManager($app, $defaultBinding);
         });
+
+        $this->app->singleton(SidecarTransport::class, function (Application $app): SidecarTransportInterface {
+            if ($app !== $this->app
+                && ! ContainerInspector::hasDistinctBinding($app, $this->app, SidecarTransport::class)
+                && ! ContainerInspector::hasAnyExtenders($app, SidecarTransport::class)
+                && ! $this->hasDistinctSandboxOverride($app, CircuitBreakerTransport::class)
+                && $this->sandboxMatchesRootDefaultConfig($app)) {
+                return $this->app->make(SidecarTransport::class);
+            }
+
+            return $this->buildSidecarTransport($app);
+        });
+
+        $this->app->singleton(CircuitBreakerTransport::class, function (Application $app): SidecarTransportInterface {
+            if ($app !== $this->app
+                && ! $this->hasDistinctSandboxOverride($app, SidecarTransport::class)
+                && ! ContainerInspector::hasAnyExtenders($app, SidecarTransport::class)
+                && ! ContainerInspector::hasDistinctBinding($app, $this->app, CircuitBreakerTransport::class)
+                && ! ContainerInspector::hasAnyExtenders($app, CircuitBreakerTransport::class)
+                && $this->sandboxMatchesRootDefaultConfig($app)) {
+                return $this->app->make(CircuitBreakerTransport::class);
+            }
+
+            /** @var ConfigRepository $config */
+            $config = $app->make('config');
+
+            // When building a sandbox-isolated CircuitBreakerTransport, use the sandbox's own
+            // SidecarTransport override/extender if present; otherwise construct a fresh sandbox-isolated
+            // inner SidecarTransport directly so RequestTerminated teardown NEVER closes root's socket.
+            $inner = ($app !== $this->app
+                && ! $this->hasDistinctSandboxOverride($app, SidecarTransport::class)
+                && ! ContainerInspector::hasAnyExtenders($app, SidecarTransport::class))
+                ? $this->buildSidecarTransport($app)
+                : $app->make(SidecarTransport::class);
+
+            return new CircuitBreakerTransport(
+                inner: $inner,
+                failureThreshold: (int) $config->get('rust_bridge.sidecar.circuit_breaker.failure_threshold', 5),
+                cooldownSeconds: (float) $config->get('rust_bridge.sidecar.circuit_breaker.cooldown_seconds', 10.0),
+            );
+        });
+
+        $this->app->bind(SidecarTransportInterface::class, $this->defaultInterfaceBinding);
 
         // Track any sandbox-isolated transport returned from `$sandbox->make(SidecarTransportInterface::class)`
         // (including instances produced by `$sandbox->extend(SidecarTransportInterface::class, ...)`) so
@@ -160,10 +171,9 @@ final class RustBridgeServiceProvider extends ServiceProvider
         if ($this->app->bound('events')) {
             $events = $this->app->make('events');
 
-            // Clear cloned concrete root transport singletons on incoming Octane sandboxes (without
-            // disconnecting root's live sockets or wiping explicit root SidecarPipelineInterface /
-            // SidecarTransportInterface instances) so per-tenant config overrides never silently reuse
-            // root's concrete singletons.
+            // Clear cloned concrete root transport singletons (and cloned lazy custom
+            // SidecarTransportInterface singletons, never explicit ->instance() registrations) on
+            // incoming Octane sandboxes so per-tenant config overrides never reuse root singletons.
             $prepareSandbox = function (mixed $event = null): void {
                 $sandbox = (is_object($event) && isset($event->sandbox) && $event->sandbox instanceof Application && $event->sandbox !== $this->app)
                     ? $event->sandbox
@@ -183,6 +193,13 @@ final class RustBridgeServiceProvider extends ServiceProvider
                     if ($sandboxInstance === $rootInstance) {
                         $sandbox->forgetInstance($abstract);
                     }
+                }
+
+                $sandboxIface = ContainerInspector::sharedInstance($sandbox, SidecarTransportInterface::class);
+                if ($sandboxIface !== null
+                    && $sandboxIface === ContainerInspector::sharedInstance($this->app, SidecarTransportInterface::class)
+                    && ContainerInspector::bindingClosure($sandbox, SidecarTransportInterface::class) !== null) {
+                    $sandbox->forgetInstance(SidecarTransportInterface::class);
                 }
             };
 

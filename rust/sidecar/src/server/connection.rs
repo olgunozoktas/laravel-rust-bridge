@@ -656,6 +656,7 @@ where
         let trimmed = line_str.trim();
         if trimmed.is_empty() {
             line_buf.clear();
+            line_buf.shrink_if_oversized();
             consecutive_blank_lines = consecutive_blank_lines.saturating_add(1);
             if consecutive_blank_lines >= MAX_CONSECUTIVE_BLANK_LINES {
                 if let Some(wt) = compute_write_timeout(
@@ -712,8 +713,9 @@ where
             }
         };
 
-        // Scrub/clear the entire raw line buffer immediately BEFORE awaiting any slow async module future.
+        // Scrub/clear and shrink oversized raw line buffers immediately BEFORE awaiting any slow async module future.
         line_buf.clear();
+        line_buf.shrink_if_oversized();
 
         // Never trap already-completed pipelined replies (or their response-budget holds) behind a
         // subsequent slow async module RPC.
@@ -817,21 +819,34 @@ where
         }
 
         let mut force_flush_error = false;
-        let used_empty_id_fallback =
-            match append_wire_response(&mut write_buf, &response, max_response_bytes) {
-                Ok(fallback) => {
-                    drop(response);
-                    fallback
-                }
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                    // Rare slow path for custom handle_raw_held modules that emitted pretty-printed
-                    // JSON containing raw CR/LF: compact via serde_json::Value into strictly one line.
-                    if let WireResponse::Raw(raw_resp) = response {
-                        let (compacted, is_error_frame) = match serde_json::from_str::<
-                            serde_json::Value,
-                        >(
-                            raw_resp.result.get()
-                        ) {
+        let used_empty_id_fallback = match append_wire_response(
+            &mut write_buf,
+            &response,
+            max_response_bytes,
+        ) {
+            Ok(fallback) => {
+                drop(response);
+                fallback
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                // Rare slow path for custom handle_raw_held modules that emitted pretty-printed
+                // JSON containing raw CR/LF: compact via serde_json::Value into strictly one line.
+                if let WireResponse::Raw(raw_resp) = response {
+                    let (compacted, is_error_frame) = if raw_resp.result.get().len()
+                        > max_response_bytes
+                    {
+                        (
+                            RpcResponse::err(
+                                raw_resp.id,
+                                "RESPONSE_TOO_LARGE",
+                                format!(
+                                    "sidecar response exceeds maximum frame size of {max_response_bytes} bytes"
+                                ),
+                            ),
+                            true,
+                        )
+                    } else {
+                        match serde_json::from_str::<serde_json::Value>(raw_resp.result.get()) {
                             Ok(val) => (RpcResponse::ok(raw_resp.id, val), false),
                             Err(_) => (
                                 RpcResponse::err(
@@ -841,62 +856,46 @@ where
                                 ),
                                 true,
                             ),
-                        };
-                        match append_response(&mut write_buf, &compacted, max_response_bytes) {
-                            Ok(fallback) => {
-                                force_flush_error = is_error_frame;
-                                fallback
-                            }
-                            Err(append_err) => {
-                                let minimal = RpcResponse::err(
-                                    String::new(),
-                                    "SERIALIZATION_ERROR",
-                                    "failed to serialize sidecar response",
-                                );
-                                let _ =
-                                    append_response(&mut write_buf, &minimal, max_response_bytes);
-                                if let Some(wt) = compute_write_timeout(
-                                    idle_timeout,
-                                    authenticated,
-                                    pre_auth_deadline,
-                                    drain_deadline,
-                                ) {
-                                    let _ =
-                                        flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
-                                }
-                                pending_holds.clear();
-                                return Err(append_err);
-                            }
                         }
-                    } else {
-                        let fallback_err = RpcResponse::err(
-                            response.id().to_owned(),
-                            "SERIALIZATION_ERROR",
-                            "failed to serialize sidecar response",
-                        );
-                        if append_response(&mut write_buf, &fallback_err, max_response_bytes)
-                            .is_err()
-                        {
+                    };
+                    match append_response(&mut write_buf, &compacted, max_response_bytes) {
+                        Ok(fallback) => {
+                            force_flush_error = is_error_frame;
+                            fallback
+                        }
+                        Err(append_err) => {
                             let minimal = RpcResponse::err(
                                 String::new(),
                                 "SERIALIZATION_ERROR",
                                 "failed to serialize sidecar response",
                             );
                             let _ = append_response(&mut write_buf, &minimal, max_response_bytes);
+                            if let Some(wt) = compute_write_timeout(
+                                idle_timeout,
+                                authenticated,
+                                pre_auth_deadline,
+                                drain_deadline,
+                            ) {
+                                let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                            }
+                            pending_holds.clear();
+                            return Err(append_err);
                         }
-                        if let Some(wt) = compute_write_timeout(
-                            idle_timeout,
-                            authenticated,
-                            pre_auth_deadline,
-                            drain_deadline,
-                        ) {
-                            let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
-                        }
-                        pending_holds.clear();
-                        return Err(error);
                     }
-                }
-                Err(error) => {
+                } else {
+                    let fallback_err = RpcResponse::err(
+                        response.id().to_owned(),
+                        "SERIALIZATION_ERROR",
+                        "failed to serialize sidecar response",
+                    );
+                    if append_response(&mut write_buf, &fallback_err, max_response_bytes).is_err() {
+                        let minimal = RpcResponse::err(
+                            String::new(),
+                            "SERIALIZATION_ERROR",
+                            "failed to serialize sidecar response",
+                        );
+                        let _ = append_response(&mut write_buf, &minimal, max_response_bytes);
+                    }
                     if let Some(wt) = compute_write_timeout(
                         idle_timeout,
                         authenticated,
@@ -908,7 +907,20 @@ where
                     pending_holds.clear();
                     return Err(error);
                 }
-            };
+            }
+            Err(error) => {
+                if let Some(wt) = compute_write_timeout(
+                    idle_timeout,
+                    authenticated,
+                    pre_auth_deadline,
+                    drain_deadline,
+                ) {
+                    let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                }
+                pending_holds.clear();
+                return Err(error);
+            }
+        };
         let has_hold = hold.is_some();
         if let Some(h) = hold {
             pending_holds.push(h);
@@ -967,12 +979,6 @@ struct BoundedFrameWriter<'a> {
 
 impl io::Write for BoundedFrameWriter<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.iter().any(|&b| b == b'\n' || b == b'\r') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "NDJSON response frame payload cannot contain raw CR/LF bytes",
-            ));
-        }
         let max_payload = self.max_frame_bytes.saturating_sub(1);
         let written = self.buf.len().saturating_sub(self.start_len);
         if written > max_payload {
@@ -986,6 +992,12 @@ impl io::Write for BoundedFrameWriter<'_> {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "serialized response exceeds max_response_bytes",
+            ));
+        }
+        if data.iter().any(|&b| b == b'\n' || b == b'\r') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "NDJSON response frame payload cannot contain raw CR/LF bytes",
             ));
         }
         let needed = self.buf.len().saturating_add(data.len());

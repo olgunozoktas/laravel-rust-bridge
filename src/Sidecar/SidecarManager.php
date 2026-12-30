@@ -57,6 +57,7 @@ final class SidecarManager
 
     public function __construct(
         private readonly Application $app,
+        private readonly ?\Closure $defaultInterfaceBinding = null,
     ) {
         $this->sandboxTransports = new WeakMap();
         $this->trackedSandboxTransports = new WeakMap();
@@ -170,12 +171,17 @@ final class SidecarManager
     public function disconnectAllSandboxes(): void
     {
         $sandboxes = [];
-        foreach ($this->sandboxTransports as $sandbox => $_transports) {
-            $sandboxes[] = $sandbox;
-        }
-        foreach ($this->trackedSandboxTransports as $sandbox => $_transports) {
-            if (! in_array($sandbox, $sandboxes, true)) {
-                $sandboxes[] = $sandbox;
+        foreach ([
+            $this->sandboxTransports,
+            $this->trackedSandboxTransports,
+            $this->sandboxBaseTransports,
+            $this->sandboxBaseUsesRoot,
+            $this->sandboxRootBackedWrappers,
+        ] as $map) {
+            foreach ($map as $sandbox => $_value) {
+                if (! in_array($sandbox, $sandboxes, true)) {
+                    $sandboxes[] = $sandbox;
+                }
             }
         }
 
@@ -258,6 +264,7 @@ final class SidecarManager
 
             if ($name === 'default'
                 && (ContainerInspector::hasDistinctBindingDefinition($container, $this->app, SidecarTransportInterface::class)
+                    || $this->hasCustomInterfaceBinding($container)
                     || ContainerInspector::hasAnyExtenders($container, SidecarTransportInterface::class))) {
                 $this->resolvingDefaultInterface[$container] = true;
                 try {
@@ -316,6 +323,24 @@ final class SidecarManager
             $rootConfig = $this->tryResolveRootConfig($name);
             if ($rootConfig !== null && $sandboxConfig->equals($rootConfig)) {
                 return $this->connection($name, $this->app);
+            }
+
+            if ($name === 'default') {
+                $concreteAbstract = $sandboxConfig->circuitBreakerEnabled
+                    ? CircuitBreakerTransport::class
+                    : SidecarTransport::class;
+                if (ContainerInspector::hasAnyExtenders($container, $concreteAbstract)
+                    || ($sandboxConfig->circuitBreakerEnabled && ContainerInspector::hasAnyExtenders($container, SidecarTransport::class))) {
+                    $resolved = $container->make($concreteAbstract);
+                    if ($resolved instanceof SidecarTransportInterface) {
+                        if (ContainerInspector::sharedInstance($container, $concreteAbstract) !== $resolved) {
+                            $sandboxMap[$name] = $resolved;
+                            $this->sandboxTransports[$container] = $sandboxMap;
+                        }
+
+                        return $resolved;
+                    }
+                }
             }
 
             $wrapped = $this->buildTransport($sandboxConfig);
@@ -450,6 +475,17 @@ final class SidecarManager
         $active = Container::getInstance();
 
         return $active instanceof Application ? $active : $this->app;
+    }
+
+    private function hasCustomInterfaceBinding(Application $container): bool
+    {
+        if ($this->defaultInterfaceBinding === null) {
+            return false;
+        }
+
+        $current = ContainerInspector::bindingClosure($container, SidecarTransportInterface::class);
+
+        return $current !== null && $current !== $this->defaultInterfaceBinding;
     }
 
     private function resolveDistinctSandboxSharedTransport(Application $sandbox, string $abstract): ?SidecarTransportInterface

@@ -769,6 +769,10 @@ fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     if s[0] == 0x2002 {
         return Some(low(s[1], s[2]));
     }
+    if (s[4] == 0x0000 || s[4] == 0x0200) && s[5] == 0x5efe {
+        // RFC 5214 ISATAP IPv4-in-IPv6 interface identifier (::[0|200]:5efe:a.b.c.d)
+        return Some(low(s[6], s[7]));
+    }
     None
 }
 
@@ -1811,5 +1815,26 @@ mod tests {
             let scrubbed = scrub_error_credentials(raw, "", "");
             assert_eq!(scrubbed, expected, "scrub_error_credentials({raw:?})");
         }
+    }
+
+    #[test]
+    fn wave51_blocks_rfc5214_isatap_private_and_metadata_embedded_ipv4() {
+        for blocked in [
+            "2001:db9::5efe:127.0.0.1",
+            "2001:db9::5efe:169.254.169.254",
+            "2001:db9::200:5efe:10.0.0.1",
+            "2001:db9::200:5efe:169.254.169.254",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                is_blocked_ip(ip),
+                "ISATAP private/metadata address must be blocked: {blocked}"
+            );
+        }
+        let public_isatap: IpAddr = "2001:db9::200:5efe:93.184.216.34".parse().unwrap();
+        assert!(
+            !is_blocked_ip(public_isatap),
+            "ISATAP public IPv4 should remain allowed when global prefix is public"
+        );
     }
 }
