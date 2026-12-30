@@ -21,8 +21,8 @@ use laravel::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use crate::budget::ResponseHold;
 use crate::budget::{ByteBudget, Reservation};
+pub use crate::budget::{ResponseHold, json_text_len};
 pub use crate::dns::{SafeDnsResolver, SsrfBlockedDnsError};
 pub use crate::policy::{
     DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_BATCH_TIMEOUT_MS, DEFAULT_MAX_REQUEST_BODY_BYTES,
@@ -187,9 +187,24 @@ pub struct HttpBatchItemResponse {
     pub error_kind: Option<String>,
     pub error_message: Option<String>,
     pub duration_ms: f64,
+    /// Cached JSON-escaped byte length of `body` (including surrounding quotes) computed once during
+    /// budget accounting so downstream serializers can pre-size and enforce frame limits in O(1).
+    #[serde(skip)]
+    pub body_json_len: usize,
 }
 
 impl HttpBatchItemResponse {
+    /// Returns the exact JSON-escaped byte length of `body` (including quotes, or `4` for `null`),
+    /// reusing the cached [`Self::body_json_len`] computed during HTTP body budgeting when present.
+    #[must_use]
+    pub fn effective_body_json_len(&self) -> usize {
+        if self.body_json_len > 0 {
+            self.body_json_len
+        } else {
+            self.body.as_deref().map_or(4, budget::json_text_len)
+        }
+    }
+
     /// Returns all response header values for `name` (case-insensitive), preserving repeated headers.
     #[must_use]
     pub fn all_header_values(&self, name: &str) -> Vec<&str> {
@@ -525,6 +540,7 @@ async fn read_single(
                 policy.max_batch_timeout_ms
             )),
             duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+            body_json_len: 0,
         };
     }
 
@@ -558,6 +574,7 @@ async fn read_single(
                 error_kind: Some("policy_blocked".to_owned()),
                 error_message: Some(scrubbed_reason),
                 duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                body_json_len: 0,
             };
         }
     };
@@ -580,6 +597,7 @@ async fn read_single(
                 policy.max_request_body_bytes
             )),
             duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+            body_json_len: 0,
         };
     }
 
@@ -633,6 +651,7 @@ async fn read_single(
                     deadline.as_millis()
                 )),
                 duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                body_json_len: 0,
             };
         }
     };
@@ -659,6 +678,7 @@ async fn read_single(
                         policy.max_response_headers_bytes
                     )),
                     duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    body_json_len: 0,
                 };
             }
 
@@ -677,6 +697,7 @@ async fn read_single(
                         "response contains duplicate conflicting Content-Type headers".to_owned(),
                     ),
                     duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    body_json_len: 0,
                 };
             }
 
@@ -697,6 +718,7 @@ async fn read_single(
                         policy.max_total_response_bytes
                     )),
                     duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    body_json_len: 0,
                 };
             }
             let raw_headers = response.headers().clone();
@@ -729,6 +751,7 @@ async fn read_single(
                             deadline.as_millis()
                         )),
                         duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        body_json_len: 0,
                     };
                 }
                 let chunk = match tokio::time::timeout(remaining, chunks.next()).await {
@@ -749,6 +772,7 @@ async fn read_single(
                                 deadline.as_millis()
                             )),
                             duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            body_json_len: 0,
                         };
                     }
                 };
@@ -771,6 +795,7 @@ async fn read_single(
                             error_kind: Some(classify_error(&error).to_owned()),
                             error_message: Some(scrubbed),
                             duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            body_json_len: 0,
                         };
                     }
                 };
@@ -788,6 +813,7 @@ async fn read_single(
                             "response body exceeds configured limit ({limit} bytes); the read stopped at the limit"
                         )),
                         duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        body_json_len: 0,
                     };
                 }
                 if !reservation.grow(chunk.len()) {
@@ -805,6 +831,7 @@ async fn read_single(
                             policy.max_total_response_bytes
                         )),
                         duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        body_json_len: 0,
                     };
                 }
                 body.extend_from_slice(&chunk);
@@ -814,10 +841,11 @@ async fn read_single(
             // UTF-8 validation pass and reuses `body`'s allocation with zero copy (`body.len() <= limit`
             // is already enforced by the streaming chunk loop). Only non-UTF-8 binary responses fall
             // back to single-pass `utf8_lossy_metrics` before allocating a lossy `String`.
-            let body = match String::from_utf8(body) {
+            let (body, body_json_len) = match String::from_utf8(body) {
                 Ok(valid_utf8) => {
                     let valid_len = valid_utf8.len();
-                    let reply_copies = valid_len.saturating_add(budget::json_text_len(&valid_utf8));
+                    let body_json_len = budget::json_text_len(&valid_utf8);
+                    let reply_copies = valid_len.saturating_add(body_json_len);
                     if !reservation.grow(reply_copies.saturating_sub(valid_len)) {
                         return HttpBatchItemResponse {
                             key: item.key,
@@ -833,9 +861,10 @@ async fn read_single(
                                 policy.max_total_response_bytes
                             )),
                             duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            body_json_len: 0,
                         };
                     }
-                    valid_utf8
+                    (valid_utf8, body_json_len)
                 }
                 Err(utf8_err) => {
                     let raw_bytes = utf8_err.into_bytes();
@@ -856,6 +885,7 @@ async fn read_single(
                                 metrics.lossy_len
                             )),
                             duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            body_json_len: 0,
                         };
                     }
 
@@ -875,9 +905,13 @@ async fn read_single(
                                 policy.max_total_response_bytes
                             )),
                             duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            body_json_len: 0,
                         };
                     }
-                    String::from_utf8_lossy(&raw_bytes).into_owned()
+                    (
+                        String::from_utf8_lossy(&raw_bytes).into_owned(),
+                        metrics.json_text_len,
+                    )
                 }
             };
 
@@ -922,6 +956,7 @@ async fn read_single(
                 error_kind: None,
                 error_message: None,
                 duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                body_json_len,
             }
         }
         Err(error) => {
@@ -940,6 +975,7 @@ async fn read_single(
                 error_kind: Some(error_kind.to_owned()),
                 error_message: Some(scrubbed),
                 duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                body_json_len: 0,
             }
         }
     }
@@ -1504,6 +1540,7 @@ mod tests {
             error_kind: None,
             error_message: None,
             duration_ms: 12.5,
+            body_json_len: 0,
         };
 
         let rendered = format!("{response:?}");
@@ -1547,6 +1584,7 @@ mod tests {
                     .to_owned(),
             ),
             duration_ms: 4.2,
+            body_json_len: 0,
         };
 
         let rendered = format!("{response:?}");
@@ -1845,6 +1883,7 @@ mod tests {
             error_kind: None,
             error_message: None,
             duration_ms: 1.5,
+            body_json_len: 0,
         };
         let rendered_resp = format!("{resp_with_body:?}");
         assert!(!rendered_resp.contains("tok_live_987654"));

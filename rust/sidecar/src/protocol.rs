@@ -28,8 +28,9 @@ pub const fn clamp_request_id_len(len: usize) -> usize {
 
 /// Incoming NDJSON request frame from PHP.
 ///
-/// Implements a manual [`fmt::Debug`] so `auth_token` is always redacted as `[REDACTED]`, and a
-/// custom [`Drop`] that volatile-zeroizes `auth_token` before freeing heap memory.
+/// Implements a manual [`fmt::Debug`] so `auth_token` and `payload` are always redacted as
+/// `[REDACTED]`, and a custom [`Drop`] that volatile-zeroizes `auth_token` before freeing heap
+/// memory.
 #[derive(Deserialize)]
 pub struct RpcRequest {
     pub id: String,
@@ -59,7 +60,7 @@ impl fmt::Debug for RpcRequest {
                 "auth_token",
                 &self.auth_token.as_ref().map(|_| "[REDACTED]"),
             )
-            .field("payload", &self.payload)
+            .field("payload", &"[REDACTED]")
             .finish()
     }
 }
@@ -91,7 +92,10 @@ impl Drop for RequestEnvelope<'_> {
 }
 
 /// Outgoing NDJSON response frame returned to PHP.
-#[derive(Debug, Serialize)]
+///
+/// Implements a manual [`fmt::Debug`] so non-`None` `result` payloads are always redacted as
+/// `[REDACTED]`, matching PHP `SidecarReply::__debugInfo()`.
+#[derive(Serialize)]
 pub struct RpcResponse {
     pub id: String,
     pub ok: bool,
@@ -101,12 +105,35 @@ pub struct RpcResponse {
     pub error: Option<RpcError>,
 }
 
+impl fmt::Debug for RpcResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpcResponse")
+            .field("id", &self.id)
+            .field("ok", &self.ok)
+            .field("result", &self.result.as_ref().map(|_| "[REDACTED]"))
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
 /// Zero-DOM outgoing NDJSON response frame carrying a pre-serialized `Box<RawValue>` result.
-#[derive(Debug, Serialize)]
+///
+/// Implements a manual [`fmt::Debug`] so `result` is always redacted as `[REDACTED]`.
+#[derive(Serialize)]
 pub(crate) struct RawRpcResponse {
     pub(crate) id: String,
     pub(crate) ok: bool,
     pub(crate) result: Box<RawValue>,
+}
+
+impl fmt::Debug for RawRpcResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawRpcResponse")
+            .field("id", &self.id)
+            .field("ok", &self.ok)
+            .field("result", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Unified wire response emitted by [`ModuleRegistry::dispatch_frame_wire_held`].

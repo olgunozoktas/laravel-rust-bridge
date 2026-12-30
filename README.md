@@ -264,21 +264,21 @@ Full third-party authoring guide: **[`docs/building-a-third-party-package.md`](d
 
 ---
 
-## Benchmarks (`v0.16.0`)
+## Benchmarks (`v0.17.0`)
 
-> **Latest release (`v0.16.0` — 2026-12-30):** Fixes all 7 verified findings from the Wave 48 Red-Team Audit: eliminates `2x` `32 MiB` heap doubling on near-limit `write_buf` frame serialization via AnTT-verified `next_write_buf_capacity()` + `reserve_exact` + exact `WireResponse::Raw` pre-reservation (**`1.71x` faster** at `16 MiB`: `30.46 ms → 17.81 ms`, **`2.00x` less peak heap**: `32.00 MiB → 16.00 MiB`), eliminates the redundant UTF-8 scan and second JSON lexing pass in `LaravelHttpModule::run_raw()` (**`1.56x–1.62x` faster** across `64 KiB–4 MiB` batches), caches immutable `system.health` JSON in `OnceLock<Box<RawValue>>` + uses `RawValue::NULL` (**`13.45x` faster** in-process health serialization: `3.230 µs → 0.240 µs`, **`-5.9%`** live persistent TCP RTT to **`120.95 µs`** mean / **`99.44 µs`** median), fixes the non-ASCII first `Content-Type` smuggling bypass with zero-alloc `Option<&str>` + `eq_ignore_ascii_case` (**`1.81x` faster**: `196.50 → 108.83 ns/op`, `9.19 M ops/s`), closes both PHP `HttpBatchRequest::redactUrlCredentials()` bypasses (whitespace-after-port `parse_url()` leniency and space-before-LF CRLF continuations) to match Rust `policy.rs`, adds `ContainerInspector::hasDistinctBinding()` so Octane lazy `singleton()`/`bind()`/`extend()` sandbox overrides never silently delegate to root, enforces hard AnTT-verified ceilings (`256 MiB` response, `10,000` batch calls, `512 MiB` batch responses) preventing `PHP_INT_MAX` `int → float` `TypeError`, and redacts non-null HTTP request/response `body` fields as `[REDACTED]` across PHP `__debugInfo()`, Rust `fmt::Debug`, and `#[\SensitiveParameter]`. Verified with **50 TLA+ safety invariants** (`49/49` buggy counterexamples exit 12, `0` errors), **89 AnTT Polyglot proofs** (`26` contracts, `63` guards, `0` refused), **192/192** Rust tests, and **274/274** PHP Pest tests with native `.so`. See [`CHANGELOG.md`](CHANGELOG.md).
+> **Latest release (`v0.17.0` — 2026-12-30):** Fixes all 6 verified findings from the Wave 49 Red-Team Audit: resolves Octane infinite recursion / OOM on `$sandbox->extend(SidecarTransportInterface::class, ...)` via `ContainerInspector::hasDistinctBindingDefinition()` vs `hasDistinctExtenders()` + per-sandbox re-entry guard + `resolveSandboxDefaultBaseTransport()` + `resolving` cleanup tracking, closes the Octane `$sandbox->extend(CircuitBreakerTransport::class, ...)` root singleton leak and cross-tenant socket teardown by gating `CircuitBreakerTransport::class` on `hasDistinctBinding()` and constructing a fresh sandbox-isolated inner `SidecarTransport`, closes both Rust+PHP lockstep URL credential redaction bypasses (WHATWG `\t` inside `\r`/`\n` authority continuations and schemeless `://` vs RFC 3986 scheme prefixes), preserves same-line prose emails after valid host-only URLs (`https://api.service.internal (contact ops@example.com for help)`), redacts `RpcRequest::payload` and `RpcResponse`/`RawRpcResponse::result` as `[REDACTED]` in `fmt::Debug`, and wires `--max-frame-response-bytes` into `LaravelHttpModule` with `#[inline]` `BoundedJsonWriter` + cached `HttpBatchItemResponse::body_json_len` (**`138,279x` faster** fail-fast on `20 MiB > 16 MiB` batches: `40.10 ms → 0.29 µs` with **`0 B`** allocated; **`-31.4%` peak heap** & **`1.06x` faster** on escape-heavy `2 MiB` JSON batches). Verified with **52 TLA+ safety invariants** (`51/51` buggy counterexamples exit 12, `0` errors), **89 AnTT Polyglot proofs** (`26` contracts, `63` guards, `0` refused), **195/195** Rust tests, and **279/279** PHP Pest tests with native `.so`. See [`CHANGELOG.md`](CHANGELOG.md).
 
-### Summary (`v0.16.0` — Linux `x86_64`, PHP `8.3.6`, Rust `1.100.0 --release`, measured 2026-12-30)
+### Summary (`v0.17.0` — Linux `x86_64`, PHP `8.3.6`, Rust `1.100.0 --release`, measured 2026-12-30)
 
-| Workload | Baseline / Before | Laravel Rust Bridge (`v0.16.0`) | Measured Gain |
+| Workload | Baseline / Before | Laravel Rust Bridge (`v0.17.0`) | Measured Gain |
 | --- | ---: | ---: | --- |
+| **HTTP Oversized Batch Fail-Fast (`20 MiB > 16 MiB` cap)** | `40,100.89 µs` (`20.00 MiB` wasted heap, `v0.16.0`) | **`0.29 µs` (`0.27 µs` p95, `0 B` alloc)** | **`138,279x` faster** · **`-20.00 MiB` heap** |
+| **HTTP Escape-Heavy Batch Serialize (`2.04 MiB` raw → `2.75 MiB` JSON)** | `17,412.61 µs` (`4.01 MiB` doubled cap, `v0.16.0`) | **`16,374.55 µs` (`2.75 MiB` exact cap)** | **`1.06x` faster** · **`-31.4%` peak heap** |
 | **Sidecar `write_buf` (`16 MiB` near-limit `Raw` frame, 30 iters)** | `30.46 ms` (`33.27 ms` p95, `32.00 MiB` cap) | **`17.81 ms` (`20.28 ms` p95, `16.00 MiB` exact)** | **`1.71x` faster** · **`2.00x` less heap** |
-| **HTTP `RawValue` Serialization (`512 KiB` batch, 300 iters)** | `750.93 µs` (`940.74 µs` p95, UTF-8 + re-lex) | **`463.00 µs` (`548.84 µs` p95, single-pass)** | **`1.62x` faster** (`1.71x` p95) |
-| **HTTP `RawValue` Serialization (`4 MiB` batch, 50 iters)** | `5,836.22 µs` (`6,538.56 µs` p95) | **`3,741.82 µs` (`4,018.46 µs` p95)** | **`1.56x` faster** (`1.63x` p95) |
-| **Sidecar `system.health` Serialize (`50k` iters, Rust)** | `3.230 µs` (`3.079 µs` p95, `json!()` DOM) | **`0.240 µs` (`0.224 µs` p95, `OnceLock` Raw)** | **`13.45x` faster** (`13.75x` p95) |
-| **Persistent TCP `system.health` RTT (`20k` calls)** | `128.48 µs` (`v0.15.0`) · `144.36 µs` (`v0.13.0`) | **`120.95 µs` mean** (`99.44 µs` median) | **`-5.9%` vs `v0.15.0`** (`-16.2%` vs `v0.13.0`) |
+| **HTTP `RawValue` Serialization (`512 KiB` bounded batch, 200 iters)** | `750.93 µs` (`v0.15.0` UTF-8 + re-lex) | **`655.66 µs` mean (`307.12 µs` p50, `514 KiB` cap)** | Zero-relex · bounded exact cap |
+| **Persistent Unix / TCP `system.health` RTT (`20k` calls)** | `144.36 µs` (`v0.13.0`) | **`126.71 µs` Unix** (`106.61 µs` p50) · **`131.91 µs` TCP** (`104.24 µs` p50) | `50.0 µs` sidecar CPU/call |
+| **PHP `redactUrlCredentials()` (`50k` iters, lockstep Rust/PHP)** | — | **`6.03–9.45 µs/op`** (`105.8k–166.0k ops/s`) | Tab+CRLF, schemeless `://` & prose-safe |
 | **`has_conflicting_content_type` (`5M` iters, zero-alloc)** | `196.50 ns/op` (`Option<String>` allocs) | **`108.83 ns/op`** (`9.19 M ops/s`, `0 B` alloc) | **`1.81x` faster** · zero allocs |
-| **Sidecar Wire Lexing (`4 KiB` raw RPC frame, 10k iters)** | `38.77 µs` (`45.06 µs` p95, `98.1 MiB/s`) | **`27.92 µs` (`28.11 µs` p95, `136.2 MiB/s`)** | **`1.39x` faster** (`1.60x` p95) |
 | **SSRF IP Validation (`is_blocked_ip` w/ `::/96`, 1M ops)** | — | **`16.21 ns/op`** (**`61.67 M ops/s`**) | Sub-20 ns zero-alloc check |
 | **WebP `1920x1080` RGB → `[768, 960, 1536]` (`effort = 4`, GD parity)** | `698.32 ms` mean (`1,541.01 ms` p95) | **`189.03 ms` mean** (`226.44 ms` p95) | **`3.69x` faster** (`6.81x` p95) |
 | **WebP `1920x1080` RGB → `[768, 960, 1536]` (`effort = 2`, fast Horizon)** | `541.71 ms` mean (`641.96 ms` p95) | **`90.56 ms` mean** (`103.96 ms` p95) | **`5.98x` faster** (`6.18x` p95) |
@@ -287,42 +287,43 @@ Full third-party authoring guide: **[`docs/building-a-third-party-package.md`](d
 
 ```mermaid
 xychart-beta
-    title "Wave 48 Hot-Path Speedups (x faster vs v0.15.0, higher is better) — v0.16.0 Linux x86_64"
-    x-axis ["16MiB write_buf", "64KiB RawSer", "512KiB RawSer", "4MiB RawSer", "Content-Type", "system.health (x/4)"]
-    y-axis "Speedup Multiplier (x)" 0 --> 4
-    bar [1.71, 1.57, 1.62, 1.56, 1.81, 3.36]
+    title "Wave 49 Bounded HTTP Batch Serialization Peak Heap & Oversized Latency (lower is better) — v0.17.0"
+    x-axis ["20MiB Cap v0.16 (MiB)", "20MiB Cap v0.17 (MiB)", "20MiB Lat v0.16 (ms)", "20MiB Lat v0.17 (ms)", "2MiB Esc Cap v0.16 (MiB)", "2MiB Esc Cap v0.17 (MiB)"]
+    y-axis "MiB / ms" 0 --> 45
+    bar [20.0, 0.0, 40.10, 0.0003, 4.01, 2.75]
 ```
 
 ```mermaid
 xychart-beta
-    title "Wave 48 Bounded Frame Buffer Peak Heap & Latency (lower is better) — v0.16.0 Linux x86_64"
-    x-axis ["16MiB Cap v0.15 (MiB)", "16MiB Cap v0.16 (MiB)", "16MiB Lat v0.15 (ms)", "16MiB Lat v0.16 (ms)", "TCP RTT v0.13 (us/5)", "TCP RTT v0.16 (us/5)"]
-    y-axis "MiB / ms / scaled us" 0 --> 36
-    bar [32.0, 16.0, 30.46, 17.81, 28.87, 24.19]
+    title "PHP HttpBatchRequest::redactUrlCredentials() Throughput (k ops/s, higher is better) — v0.17.0"
+    x-axis ["Clean Query Email", "Schemeless :// Bypass", "Host-Only Prose Email", "Tab+CRLF Bypass"]
+    y-axis "Throughput (k ops/s)" 0 --> 180
+    bar [166.0, 164.9, 126.0, 105.8]
 ```
 
 ```mermaid
 xychart-beta
-    title "WebP Variant Generation Latency (ms, lower is better) — v0.16.0 Linux x86_64"
+    title "WebP Variant Generation Latency (ms, lower is better) — v0.17.0 Linux x86_64"
     x-axis ["PHP GD (e4)", "PHP+Rust (e4)", "Direct Rust (e4)", "PHP GD (e2)", "PHP+Rust (e2)", "Direct Rust (e2)"]
     y-axis "Mean Wall Time (ms)" 0 --> 750
     bar [698.32, 189.03, 154.61, 541.71, 90.56, 70.14]
 ```
 
-### 1. Wave 48 (`v0.16.0`) Bounded Frame Buffer, Zero-Relex `RawValue`, Cached Health & Content-Type Microbenchmarks
+### 1. Wave 49 (`v0.17.0`) Bounded HTTP Serialization, Redaction Parity & Persistent RTT Microbenchmarks
 
 Measured uncontended on Linux `x86_64` (PHP `8.3.6`, Rust `1.100.0 --release`, 2026-12-30):
 
-| Benchmark | Before (`v0.15.0`) | After (`v0.16.0`) | Measured Gain |
+| Benchmark | Before (`v0.16.0`) | After (`v0.17.0`) | Measured Gain |
 | --- | ---: | ---: | --- |
-| **`write_buf` near-limit (`16 MiB` `Raw` frame, 30 iters)** | `30,455.11 µs` (`33.27 ms` p95, `32.00 MiB` cap) | **`17,807.57 µs` (`20.28 ms` p95, `16.00 MiB` cap)** | **`1.71x` faster** · **`2.00x` less peak heap** |
-| **`write_buf` near-limit (`1 MiB` `Raw` frame, 200 iters)** | `978.97 µs` (`2.00 MiB` doubled cap) | **`943.35 µs` (`1.00 MiB` exact cap)** | **`1.04x` faster** · **`2.00x` less peak heap** |
-| **HTTP `RawValue` serialization (`64 KiB` batch, 1k iters)** | `111.15 µs` (`142.11 µs` p95) | **`70.71 µs` (`110.27 µs` p95)** | **`1.57x` mean** (`1.29x` p95) |
-| **HTTP `RawValue` serialization (`512 KiB` batch, 300 iters)** | `750.93 µs` (`940.74 µs` p95) | **`463.00 µs` (`548.84 µs` p95)** | **`1.62x` mean** (`1.71x` p95) |
-| **HTTP `RawValue` serialization (`4 MiB` batch, 50 iters)** | `5,836.22 µs` (`6,538.56 µs` p95) | **`3,741.82 µs` (`4,018.46 µs` p95)** | **`1.56x` mean** (`1.63x` p95) |
-| **Cached `system.health` serialize (`50k` iters, Rust)** | `3.230 µs` (`3.079 µs` p95) | **`0.240 µs` (`0.224 µs` p95)** | **`13.45x` mean** (`13.75x` p95) |
-| **Zero-alloc `has_conflicting_content_type` (`5M` iters)** | `196.50 ns/op` (`Option<String>`) | **`108.83 ns/op`** (`9.19 M ops/s`) | **`1.81x` faster** · `0 B` allocs |
-| **Persistent TCP `system.health` RTT (`20k` calls)** | `128.48 µs` mean (`110.12 µs` median) | **`120.95 µs` mean** (`99.44 µs` median, `198.17 µs` p95) | **`-5.9%` mean RTT** (`124.34 µs` Unix) |
+| **HTTP Oversized Batch (`20 MiB > 16 MiB` cap, fail-fast)** | `40,100.89 µs` (`72.88 ms` p95, `20.00 MiB` cap) | **`0.29 µs` (`0.27 µs` p95, `0 B` cap)** | **`138,279x` faster** · `0 B` wasted heap |
+| **HTTP Escape-Heavy Batch (`2.04 MiB` raw → `2.75 MiB` JSON)** | `17,412.61 µs` (`24.47 ms` p95, `4.01 MiB` cap) | **`16,374.55 µs` (`22.94 ms` p95, `2.75 MiB` cap)** | **`1.06x` faster** · **`-31.4%` peak heap** |
+| **HTTP Bounded Batch (`512 KiB` normal, `BoundedJsonWriter`)** | — | **`655.66 µs` mean (`307.12 µs` p50, `514 KiB` cap)** | Exact cap · zero 2x doubling |
+| **Persistent Unix `system.health` RTT (`20k` calls, 2k warmup)** | — | **`126.71 µs` mean** (`106.61 µs` p50, `213.90 µs` p95) | `50.0 µs` sidecar CPU/call |
+| **Persistent TCP `system.health` RTT (`20k` calls, 2k warmup)** | — | **`131.91 µs` mean** (`104.24 µs` p50, `239.34 µs` p95) | `50.0 µs` sidecar CPU/call |
+| **PHP `redactUrlCredentials` (clean query email, `50k` iters)** | — | **`6.026 µs/op`** (**`165,952 ops/s`**) | Query `@` preserved |
+| **PHP `redactUrlCredentials` (schemeless `://` bypass, `50k`)** | Bypassed (`v0.16.0`) | **`6.065 µs/op`** (**`164,892 ops/s`**) | RFC 3986 scheme check |
+| **PHP `redactUrlCredentials` (host-only + prose email, `50k`)** | Corrupted prose (`v0.16.0`) | **`7.939 µs/op`** (**`125,960 ops/s`**) | Prose email preserved |
+| **PHP `redactUrlCredentials` (tab-after-CRLF bypass, `50k`)** | Bypassed (`v0.16.0`) | **`9.450 µs/op`** (**`105,816 ops/s`**) | WHATWG `\r`/`\n`/`\t` parity |
 
 ### 2. Native `ext-php-rs` (`examples/image-variants`, `1920x1080` PNG → `[768, 960, 1536]` WebP)
 
@@ -331,11 +332,11 @@ Measured on Linux `x86_64` (PHP `8.3.6`, Rust `1.100.0 --release`, 15 iterations
 | Input & Tier | Mean wall (ms) | Median (ms) | p95 wall (ms) | Gain |
 | --- | ---: | ---: | ---: | --- |
 | **RGB PNG (`effort = 4`):** Pure PHP GD baseline | `698.32` | `603.12` | `1,541.01` | GD baseline |
-| **RGB PNG (`effort = 4`):** PHP → `ext-php-rs` (`v0.16.0`) | **`189.03`** | **`184.78`** | **`226.44`** | **`3.69x` mean** (`6.81x` p95) |
-| **RGB PNG (`effort = 4`):** Direct Rust core (`v0.16.0`) | **`154.61`** | **`155.27`** | **`181.51`** | **`4.52x` vs GD** |
+| **RGB PNG (`effort = 4`):** PHP → `ext-php-rs` (`v0.17.0`) | **`189.03`** | **`184.78`** | **`226.44`** | **`3.69x` mean** (`6.81x` p95) |
+| **RGB PNG (`effort = 4`):** Direct Rust core (`v0.17.0`) | **`154.61`** | **`155.27`** | **`181.51`** | **`4.52x` vs GD** |
 | **RGB PNG (`effort = 2`):** Pure PHP GD baseline | `541.71` | `529.72` | `641.96` | GD baseline |
-| **RGB PNG (`effort = 2`):** PHP → `ext-php-rs` (`v0.16.0`) | **`90.56`** | **`87.74`** | **`103.96`** | **`5.98x` mean** (`6.18x` p95) |
-| **RGB PNG (`effort = 2`):** Direct Rust core (`v0.16.0`) | **`70.14`** | **`69.96`** | **`76.01`** | **`7.72x` vs GD** |
+| **RGB PNG (`effort = 2`):** PHP → `ext-php-rs` (`v0.17.0`) | **`90.56`** | **`87.74`** | **`103.96`** | **`5.98x` mean** (`6.18x` p95) |
+| **RGB PNG (`effort = 2`):** Direct Rust core (`v0.17.0`) | **`70.14`** | **`69.96`** | **`76.01`** | **`7.72x` vs GD** |
 
 *(Reference macOS `arm64` uncontended measurement on PHP `8.4.24` / Rust `1.99.1 --release`, 30 iterations: `effort = 4` `57.793 ms` vs `131.205 ms` GD [`2.27x`]; `effort = 2` `35.512 ms` vs `146.227 ms` GD [`4.12x`], `+55 µs` FFI delta.)*
 

@@ -40,10 +40,18 @@ final class SidecarManager
     /** @var WeakMap<Application, array<string, SidecarTransportInterface>> Isolated Octane sandbox transports. */
     private WeakMap $sandboxTransports;
 
+    /** @var WeakMap<Application, list<SidecarTransportInterface>> Additional sandbox-scoped transports (e.g. extended default transports) to disconnect on RequestTerminated. */
+    private WeakMap $trackedSandboxTransports;
+
+    /** @var WeakMap<Application, bool> Re-entry guard preventing infinite recursion when resolving default SidecarTransportInterface bindings/extenders. */
+    private WeakMap $resolvingDefaultInterface;
+
     public function __construct(
         private readonly Application $app,
     ) {
         $this->sandboxTransports = new WeakMap();
+        $this->trackedSandboxTransports = new WeakMap();
+        $this->resolvingDefaultInterface = new WeakMap();
     }
 
     public function register(string $name, SidecarEndpointConfig $config): self
@@ -65,37 +73,86 @@ final class SidecarManager
     }
 
     /**
-     * Disconnects and drops all named sidecar transports created for a specific Octane sandbox container.
+     * Tracks a sandbox-scoped transport so `disconnectSandbox()` closes its socket on `RequestTerminated`
+     * without affecting root persistent transports.
+     *
+     * @internal
      */
-    public function disconnectSandbox(Application $sandbox): void
+    public function trackSandboxTransport(Application $sandbox, SidecarTransportInterface $transport): void
     {
-        if (! isset($this->sandboxTransports[$sandbox])) {
+        if ($sandbox === $this->app) {
             return;
         }
 
-        foreach ($this->sandboxTransports[$sandbox] as $transport) {
-            $transport->disconnect();
+        foreach ([
+            SidecarTransport::class,
+            CircuitBreakerTransport::class,
+            SidecarTransportInterface::class,
+            SidecarPipelineInterface::class,
+        ] as $abstract) {
+            if (ContainerInspector::sharedInstance($sandbox, $abstract) === $transport) {
+                return;
+            }
         }
 
-        unset($this->sandboxTransports[$sandbox]);
+        $tracked = $this->trackedSandboxTransports[$sandbox] ?? [];
+        if (! in_array($transport, $tracked, true)) {
+            $tracked[] = $transport;
+            $this->trackedSandboxTransports[$sandbox] = $tracked;
+        }
     }
 
     /**
-     * Disconnects and drops all named sidecar transports across every tracked Octane sandbox container,
+     * Disconnects and drops all named and tracked sidecar transports created for a specific Octane sandbox container.
+     */
+    public function disconnectSandbox(Application $sandbox): void
+    {
+        $disconnected = [];
+
+        if (isset($this->sandboxTransports[$sandbox])) {
+            foreach ($this->sandboxTransports[$sandbox] as $transport) {
+                if (! in_array($transport, $disconnected, true)) {
+                    $transport->disconnect();
+                    $disconnected[] = $transport;
+                }
+            }
+
+            unset($this->sandboxTransports[$sandbox]);
+        }
+
+        if (isset($this->trackedSandboxTransports[$sandbox])) {
+            // Disconnect outermost/most-recently-resolved transports first (e.g. decorator before base).
+            foreach (array_reverse($this->trackedSandboxTransports[$sandbox]) as $transport) {
+                if (! in_array($transport, $disconnected, true)) {
+                    $transport->disconnect();
+                    $disconnected[] = $transport;
+                }
+            }
+
+            unset($this->trackedSandboxTransports[$sandbox]);
+        }
+
+        unset($this->resolvingDefaultInterface[$sandbox]);
+    }
+
+    /**
+     * Disconnects and drops all named and tracked sidecar transports across every Octane sandbox container,
      * leaving root persistent transports untouched.
      */
     public function disconnectAllSandboxes(): void
     {
         $sandboxes = [];
-        foreach ($this->sandboxTransports as $sandbox => $transports) {
-            foreach ($transports as $transport) {
-                $transport->disconnect();
-            }
+        foreach ($this->sandboxTransports as $sandbox => $_transports) {
             $sandboxes[] = $sandbox;
+        }
+        foreach ($this->trackedSandboxTransports as $sandbox => $_transports) {
+            if (! in_array($sandbox, $sandboxes, true)) {
+                $sandboxes[] = $sandbox;
+            }
         }
 
         foreach ($sandboxes as $sandbox) {
-            unset($this->sandboxTransports[$sandbox]);
+            $this->disconnectSandbox($sandbox);
         }
     }
 
@@ -151,6 +208,10 @@ final class SidecarManager
         $container = $this->resolveActiveApplication($app);
 
         if ($container !== $this->app) {
+            if ($name === 'default' && ($this->resolvingDefaultInterface[$container] ?? false)) {
+                return $this->resolveSandboxDefaultBaseTransport($container);
+            }
+
             if ($name === 'default') {
                 $sandboxOverride = $this->resolveDistinctSandboxSharedTransport($container, SidecarTransportInterface::class);
                 if ($sandboxOverride !== null) {
@@ -163,8 +224,16 @@ final class SidecarManager
                 return $sandboxMap[$name];
             }
 
-            if ($name === 'default' && ContainerInspector::hasDistinctBinding($container, $this->app, SidecarTransportInterface::class)) {
-                $resolved = $container->make(SidecarTransportInterface::class);
+            if ($name === 'default'
+                && (ContainerInspector::hasDistinctBindingDefinition($container, $this->app, SidecarTransportInterface::class)
+                    || ContainerInspector::hasDistinctExtenders($container, $this->app, SidecarTransportInterface::class))) {
+                $this->resolvingDefaultInterface[$container] = true;
+                try {
+                    $resolved = $container->make(SidecarTransportInterface::class);
+                } finally {
+                    unset($this->resolvingDefaultInterface[$container]);
+                }
+
                 if ($resolved instanceof SidecarTransportInterface) {
                     if (ContainerInspector::sharedInstance($container, SidecarTransportInterface::class) !== $resolved) {
                         $sandboxMap[$name] = $resolved;
@@ -233,6 +302,49 @@ final class SidecarManager
         $config = $this->resolveConfig($name, $this->app);
 
         return $this->transports[$name] = $this->buildTransport($config);
+    }
+
+    /**
+     * Builds or resolves a sandbox-isolated base transport for `SidecarTransportInterface::class`
+     * without re-invoking `SidecarTransportInterface::class` or delegating to root's persistent
+     * singleton. Used when a sandbox adds `extend(SidecarTransportInterface::class, ...)` so Laravel's
+     * `Container::resolve()` applies extenders cleanly once and `RequestTerminated` never disconnects
+     * root's live socket.
+     *
+     * @internal
+     */
+    public function resolveSandboxDefaultBaseTransport(Application $sandbox): SidecarTransportInterface
+    {
+        $sandboxConfig = $this->resolveConfig('default', $sandbox);
+        $concreteAbstract = $sandboxConfig->circuitBreakerEnabled
+            ? CircuitBreakerTransport::class
+            : SidecarTransport::class;
+
+        $concreteOverride = $this->resolveDistinctSandboxTransport($sandbox, $concreteAbstract);
+        if ($concreteOverride !== null) {
+            $this->trackSandboxTransport($sandbox, $concreteOverride);
+
+            return $concreteOverride;
+        }
+
+        if ($sandboxConfig->circuitBreakerEnabled) {
+            $innerOverride = $this->resolveDistinctSandboxTransport($sandbox, SidecarTransport::class);
+            if ($innerOverride !== null) {
+                $wrapped = new CircuitBreakerTransport(
+                    inner: $innerOverride,
+                    failureThreshold: $sandboxConfig->circuitBreakerFailureThreshold,
+                    cooldownSeconds: $sandboxConfig->circuitBreakerCooldownSeconds,
+                );
+                $this->trackSandboxTransport($sandbox, $wrapped);
+
+                return $wrapped;
+            }
+        }
+
+        $transport = $this->buildTransport($sandboxConfig);
+        $this->trackSandboxTransport($sandbox, $transport);
+
+        return $transport;
     }
 
     /**

@@ -146,13 +146,62 @@ fn a_request_without_payload_or_token_decodes_with_defaults() {
 }
 
 #[test]
-fn rpc_request_debug_redacts_auth_token() {
-    let req = request("echo", "echo", Some("super-secret-token"), json!({"a": 1}));
+fn rpc_request_debug_redacts_auth_token_and_payload() {
+    let req = request(
+        "echo",
+        "echo",
+        Some("super-secret-token"),
+        json!({"secret_key": "top-secret-payload-value"}),
+    );
     let debug = format!("{req:?}");
     assert!(!debug.contains("super-secret-token"), "{debug}");
-    assert!(debug.contains("[REDACTED]"), "{debug}");
+    assert!(!debug.contains("top-secret-payload-value"), "{debug}");
+    assert!(!debug.contains("secret_key"), "{debug}");
+    assert!(
+        debug.contains(r#"auth_token: Some("[REDACTED]")"#),
+        "{debug}"
+    );
+    assert!(debug.contains(r#"payload: "[REDACTED]""#), "{debug}");
 
     let no_token = request("echo", "echo", None, Value::Null);
     let debug_none = format!("{no_token:?}");
-    assert!(!debug_none.contains("[REDACTED]"), "{debug_none}");
+    assert!(debug_none.contains("auth_token: None"), "{debug_none}");
+    assert!(
+        debug_none.contains(r#"payload: "[REDACTED]""#),
+        "{debug_none}"
+    );
+}
+
+#[test]
+fn rpc_response_and_raw_response_debug_redact_results() {
+    let ok_resp = RpcResponse::ok(
+        "req-1".to_owned(),
+        json!({"refresh_token": "rt_live_secret_999"}),
+    );
+    let ok_debug = format!("{ok_resp:?}");
+    assert!(!ok_debug.contains("rt_live_secret_999"), "{ok_debug}");
+    assert!(!ok_debug.contains("refresh_token"), "{ok_debug}");
+    assert!(
+        ok_debug.contains(r#"result: Some("[REDACTED]")"#),
+        "{ok_debug}"
+    );
+    assert!(ok_debug.contains("id: \"req-1\""), "{ok_debug}");
+
+    let err_resp = RpcResponse::err("req-2".to_owned(), "INVALID_INPUT", "bad payload");
+    let err_debug = format!("{err_resp:?}");
+    assert!(err_debug.contains("result: None"), "{err_debug}");
+    assert!(err_debug.contains("INVALID_INPUT"), "{err_debug}");
+
+    let raw_value =
+        serde_json::value::RawValue::from_string(r#"{"bearer":"raw_secret_token_42"}"#.to_owned())
+            .expect("valid raw json");
+    let raw_resp = RawRpcResponse {
+        id: "req-3".to_owned(),
+        ok: true,
+        result: raw_value,
+    };
+    let raw_debug = format!("{raw_resp:?}");
+    assert!(!raw_debug.contains("raw_secret_token_42"), "{raw_debug}");
+    assert!(!raw_debug.contains("bearer"), "{raw_debug}");
+    assert!(raw_debug.contains(r#"result: "[REDACTED]""#), "{raw_debug}");
 }
