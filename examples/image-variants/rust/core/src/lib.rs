@@ -24,9 +24,10 @@ use thiserror::Error;
 
 pub use crate::limits::{
     DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_SOURCE_PIXELS, DEFAULT_MAX_TOTAL_OUTPUT_PIXELS,
-    DEFAULT_MAX_VARIANTS, ImageLimits, MAX_ALLOWED_VARIANTS, MAX_SOURCE_PIXELS_LIMIT,
-    MAX_TOTAL_OUTPUT_PIXELS_LIMIT, clamp_dimension_limit, clamp_max_variants_limit,
-    clamp_source_pixels_limit, clamp_total_output_pixels_limit,
+    DEFAULT_MAX_VARIANTS, ImageLimits, MAX_ALLOWED_INPUT_BYTES, MAX_ALLOWED_VARIANTS,
+    MAX_SOURCE_PIXELS_LIMIT, MAX_TOTAL_OUTPUT_PIXELS_LIMIT, clamp_dimension_limit,
+    clamp_max_input_bytes_limit, clamp_max_variants_limit, clamp_source_pixels_limit,
+    clamp_total_output_pixels_limit,
 };
 
 /// Default target widths for responsive screenshot variants.
@@ -336,6 +337,15 @@ fn decode_once(
     widths: &[u32],
     limits: ImageLimits,
 ) -> Result<DecodedPixels, ImageVariantError> {
+    let effective_max_input_bytes = limits.effective_max_input_bytes();
+    if input_bytes.len() > effective_max_input_bytes {
+        return Err(ImageVariantError::LimitExceeded(format!(
+            "input size {} bytes exceeds maximum {} bytes",
+            input_bytes.len(),
+            effective_max_input_bytes
+        )));
+    }
+
     let mut reader = ImageReader::new(Cursor::new(input_bytes))
         .with_guessed_format()
         .map_err(|error| ImageVariantError::Decode(error.to_string()))?;
@@ -1253,6 +1263,7 @@ mod tests {
             max_variants: usize::MAX,
             max_total_output_pixels: u64::MAX,
         };
+        assert_eq!(extreme.effective_max_input_bytes(), MAX_ALLOWED_INPUT_BYTES);
         assert_eq!(extreme.effective_max_source_width(), MAX_DIMENSION);
         assert_eq!(extreme.effective_max_source_height(), MAX_DIMENSION);
         assert_eq!(
@@ -1275,10 +1286,44 @@ mod tests {
             max_variants: 0,
             max_total_output_pixels: 0,
         };
+        assert_eq!(zeroed.effective_max_input_bytes(), 0);
         assert_eq!(zeroed.effective_max_source_width(), 0);
         assert_eq!(zeroed.effective_max_source_height(), 0);
         assert_eq!(zeroed.effective_max_source_pixels(), 0);
         assert_eq!(zeroed.effective_max_variants(), 0);
         assert_eq!(zeroed.effective_max_total_output_pixels(), 0);
+    }
+
+    #[test]
+    fn v0150_enforces_clamped_max_input_bytes_before_decode() {
+        assert_eq!(clamp_max_input_bytes_limit(0), 1);
+        assert_eq!(clamp_max_input_bytes_limit(1024), 1024);
+        assert_eq!(
+            clamp_max_input_bytes_limit(usize::MAX),
+            MAX_ALLOWED_INPUT_BYTES
+        );
+
+        let limits = ImageLimits {
+            max_input_bytes: 64,
+            ..ImageLimits::default()
+        };
+        let oversized_garbage = vec![0xFFu8; 65];
+
+        // Public API rejects oversized input with LimitExceeded BEFORE touching the image decoder.
+        let err = generate_webp_variants_with_limits(&oversized_garbage, &[32], 80, 4, limits)
+            .expect_err("oversized input must fail with LimitExceeded");
+        assert!(
+            matches!(err, ImageVariantError::LimitExceeded(_)),
+            "expected LimitExceeded before decode, got {err:?}"
+        );
+
+        // Defense-in-depth: decode_once also enforces effective_max_input_bytes directly.
+        let decode_err = decode_once(&oversized_garbage, &[32], limits)
+            .err()
+            .expect("decode_once must reject oversized input");
+        assert!(
+            matches!(decode_err, ImageVariantError::LimitExceeded(_)),
+            "expected LimitExceeded in decode_once, got {decode_err:?}"
+        );
     }
 }

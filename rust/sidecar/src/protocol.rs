@@ -158,7 +158,7 @@ pub(crate) enum PreparedWireDispatch {
         id: String,
         module: Arc<dyn SidecarModule>,
         action: String,
-        payload_range: Option<(usize, usize)>,
+        payload: Option<Box<RawValue>>,
     },
 }
 
@@ -292,10 +292,12 @@ impl ModuleRegistry {
     /// Synchronously parses the NDJSON envelope, verifies `auth_token`, immediately zeroizes any
     /// owned token allocation, and resolves the target module so the connection loop can scrub
     /// raw frame auth bytes in `line_buf` BEFORE awaiting any slow async module future.
+    ///
+    /// Preserves the already-validated `RawValue` slice via `ToOwned::to_owned()` (pure `memcpy`,
+    /// zero second JSON lexing pass) only after auth, request-id length, and module routing succeed.
     pub(crate) fn prepare_wire_dispatch(
         &self,
         frame: &str,
-        frame_buf_base_ptr: usize,
     ) -> Result<PreparedWireDispatch, serde_json::Error> {
         let mut envelope: RequestEnvelope<'_> = serde_json::from_str(frame)?;
         let auth_ok = self.auth.verify(envelope.auth_token.as_deref());
@@ -335,21 +337,17 @@ impl ModuleRegistry {
             )));
         };
 
-        let payload_range = envelope.payload.map(|raw| {
-            let raw_str = raw.get();
-            let start = raw_str.as_ptr() as usize - frame_buf_base_ptr;
-            (start, start + raw_str.len())
-        });
+        let payload = envelope.payload.map(ToOwned::to_owned);
 
         Ok(PreparedWireDispatch::Async {
             id,
             module: Arc::clone(module),
             action: action.to_owned(),
-            payload_range,
+            payload,
         })
     }
 
-    /// Executes an already-authenticated [`PreparedWireDispatch`] against the (auth-scrubbed) frame buffer.
+    /// Executes an already-authenticated [`PreparedWireDispatch`] without re-lexing `RawValue`.
     ///
     /// Returns [`WireResponse::Raw`] directly without a redundant pre-scan for CR/LF: `BoundedFrameWriter`
     /// enforces single-line NDJSON in a single pass while copying into `write_buf`, and the connection loop
@@ -357,13 +355,12 @@ impl ModuleRegistry {
     pub(crate) async fn execute_prepared_wire_dispatch(
         &self,
         prepared: PreparedWireDispatch,
-        frame_buf: &[u8],
     ) -> Result<(WireResponse, Option<ReplyHold>), serde_json::Error> {
         let PreparedWireDispatch::Async {
             id,
             module,
             action,
-            payload_range,
+            payload,
         } = prepared
         else {
             let PreparedWireDispatch::Immediate(resp) = prepared else {
@@ -372,14 +369,7 @@ impl ModuleRegistry {
             return Ok((resp, None));
         };
 
-        let raw_payload: &RawValue = match payload_range {
-            Some((start, end)) => {
-                let payload_str = std::str::from_utf8(&frame_buf[start..end])
-                    .expect("validated UTF-8 payload slice inside frame_buf");
-                serde_json::from_str(payload_str)?
-            }
-            None => &NULL_RAW_PAYLOAD,
-        };
+        let raw_payload: &RawValue = payload.as_deref().unwrap_or(&NULL_RAW_PAYLOAD);
 
         if let Some(raw_fut) = module.handle_raw_held(&action, raw_payload) {
             let (result, hold) = raw_fut.await;
@@ -394,15 +384,11 @@ impl ModuleRegistry {
             return Ok((response, hold));
         }
 
-        let payload = match payload_range {
-            Some((start, end)) => {
-                let payload_str = std::str::from_utf8(&frame_buf[start..end])
-                    .expect("validated UTF-8 payload slice inside frame_buf");
-                serde_json::from_str(payload_str)?
-            }
+        let payload_value = match payload {
+            Some(raw) => serde_json::from_str(raw.get())?,
             None => Value::Null,
         };
-        let (result, hold) = module.handle_held(&action, payload).await;
+        let (result, hold) = module.handle_held(&action, payload_value).await;
         let response = match result {
             Ok(value) => RpcResponse::ok(id, value),
             Err(error) => RpcResponse::err(id, error.code, error.message),
@@ -417,9 +403,8 @@ impl ModuleRegistry {
         &self,
         frame: &str,
     ) -> Result<(WireResponse, Option<ReplyHold>), serde_json::Error> {
-        let prepared = self.prepare_wire_dispatch(frame, frame.as_ptr() as usize)?;
-        self.execute_prepared_wire_dispatch(prepared, frame.as_bytes())
-            .await
+        let prepared = self.prepare_wire_dispatch(frame)?;
+        self.execute_prepared_wire_dispatch(prepared).await
     }
 
     fn health_response(&self, id: String) -> RpcResponse {

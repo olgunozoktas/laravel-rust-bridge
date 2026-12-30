@@ -147,6 +147,25 @@ Measured on Linux `x86_64` (PHP `8.3.6`, Rust `1.100.0 --release`, 2026-12-29):
 
 ---
 
+## 7. Wave 47 (`v0.15.0`) Wire Lexer, SSRF Policy, Image Cap & Bounded Framing Benchmarks (Linux `x86_64`)
+
+Measured uncontended on Linux `x86_64` (PHP `8.3.6`, Rust `1.100.0 --release`, 2026-12-30):
+
+| Benchmark | Before (`v0.14.0`) | After (`v0.15.0`) | Measured Gain |
+| --- | ---: | ---: | --- |
+| **Sidecar RPC wire lexing (`4 KiB` raw frame, 10k iters, 500 warmup)** | `38.77 µs` mean (`45.06 µs` p95, `98.1 MiB/s`) | **`27.92 µs` mean (`28.11 µs` p95, `136.2 MiB/s`)** | **`1.39x` mean** (`1.60x` p95) |
+| **Sidecar RPC wire lexing (`64 KiB` raw frame, 2k iters, 100 warmup)** | `597.17 µs` mean (`674.66 µs` p95, `101.9 MiB/s`) | **`469.63 µs` mean (`596.19 µs` p95, `129.6 MiB/s`)** | **`1.27x` mean** (`+27.2%` MiB/s) |
+| **Sidecar RPC wire lexing (`64 KiB` Value frame, 2k iters)** | `1,148.17 µs` mean | **`914.31 µs` mean** | **`1.26x` faster** |
+| **Sidecar RPC wire lexing (`256 KiB` raw frame, 500 iters, 50 warmup)** | `2,610.47 µs` mean (`2,696.85 µs` p95, `95.2 MiB/s`) | **`1,989.75 µs` mean (`2,088.01 µs` p95, `124.9 MiB/s`)** | **`1.31x` mean** (`1.29x` p95) |
+| **SSRF IP validation (`is_blocked_ip` w/ `::/96`, 1M ops)** | — | **`16.21 ns/op`** (**`61.67 M ops/s`**) | Unconditional `::/96` + embedded IPv4 |
+| **Host allowlist validation (`is_valid_host_pattern` w/ `..`, 500k ops)** | — | **`142.02 ns/op`** (**`7.04 M ops/s`**) | Double-dot & FQDN strict validation |
+| **`max_input_bytes` pre-decode reject (`40 MiB > 32 MiB`, 100k ops)** | — | **`131.26 ns/op`** (`0.13 µs/op`) | Zero pixel decode allocation |
+| **Persistent TCP `system.health` RTT (`20k` calls, bounded `fgets`)** | `131.14 µs` mean (`v0.14.0`) | **`128.48 µs` mean** (`110.12 µs` median, `203.05 µs` p95) | **`-2.0%` RTT** (`128.51 µs` Unix) |
+| **WebP `1920x1080` RGB (`effort = 4`, 15 iters, 3 warmup)** | `698.32 ms` GD (`1,541.01 ms` p95) | **`189.03 ms` PHP→Rust** (`154.61 ms` Direct Rust) | **`3.69x` mean** (`6.81x` p95) |
+| **WebP `1920x1080` RGB (`effort = 2`, 15 iters, 3 warmup)** | `541.71 ms` GD (`641.96 ms` p95) | **`90.56 ms` PHP→Rust** (`70.14 ms` Direct Rust) | **`5.98x` mean** (`6.18x` p95) |
+
+---
+
 ## Measurements Not Collected
 
 - **Live Redis + Laravel Horizon multi-worker throughput:** Horizon job classes and `tags()` were verified with `dispatch_sync`; live multi-worker Redis/Horizon saturation was not measured.

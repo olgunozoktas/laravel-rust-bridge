@@ -5,6 +5,9 @@ use crate::{ImageVariantError, MAX_DIMENSION};
 /// Default maximum encoded input payload size (32 MiB).
 pub const DEFAULT_MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 
+/// Hard upper bound on `max_input_bytes` per call (128 MiB), preventing extreme values from disabling pre-decode caps.
+pub const MAX_ALLOWED_INPUT_BYTES: usize = 128 * 1024 * 1024;
+
 /// Default maximum decoded source pixel count (40 megapixels, ~160 MiB as RGBA8).
 pub const DEFAULT_MAX_SOURCE_PIXELS: u64 = 40_000_000;
 
@@ -46,6 +49,23 @@ pub const MAX_SOURCE_PIXELS_LIMIT: u64 = (MAX_DIMENSION as u64) * (MAX_DIMENSION
 
 /// Hard upper bound on aggregate output pixels across all variants in one call (`4 * MAX_DIMENSION^2`).
 pub const MAX_TOTAL_OUTPUT_PIXELS_LIMIT: u64 = MAX_SOURCE_PIXELS_LIMIT * 4;
+
+/// Clamps a configured `max_input_bytes` limit to `[1, 134_217_728]` (`128 MiB`, formally verified by AnTT),
+/// preventing extreme values such as `usize::MAX` from disabling pre-decode byte caps.
+///
+/// @antt ensures: result >= 1 && result <= 134217728
+#[must_use]
+pub const fn clamp_max_input_bytes_limit(requested: usize) -> usize {
+    if requested < 1 {
+        1
+    } else if requested > 134_217_728 {
+        134_217_728
+    } else {
+        requested
+    }
+}
+
+const _: () = assert!(MAX_ALLOWED_INPUT_BYTES == 134_217_728);
 
 /// Clamps a configured source dimension limit to `[1, max_dim]` (formally verified by AnTT).
 ///
@@ -111,6 +131,16 @@ pub const fn clamp_total_output_pixels_limit(requested: u64) -> u64 {
 const _: () = assert!(MAX_TOTAL_OUTPUT_PIXELS_LIMIT == 1_073_610_756);
 
 impl ImageLimits {
+    /// Returns the effective upper-clamped `max_input_bytes` bound (0 remains 0).
+    #[must_use]
+    pub const fn effective_max_input_bytes(&self) -> usize {
+        if self.max_input_bytes == 0 {
+            0
+        } else {
+            clamp_max_input_bytes_limit(self.max_input_bytes)
+        }
+    }
+
     /// Returns the effective upper-clamped `max_source_width` bound (0 remains 0).
     #[must_use]
     pub const fn effective_max_source_width(&self) -> u32 {
@@ -167,11 +197,12 @@ impl ImageLimits {
         input_bytes: &[u8],
         widths: &[u32],
     ) -> Result<(), ImageVariantError> {
-        if input_bytes.len() > self.max_input_bytes {
+        let effective_max_input_bytes = self.effective_max_input_bytes();
+        if input_bytes.len() > effective_max_input_bytes {
             return Err(ImageVariantError::LimitExceeded(format!(
                 "input size {} bytes exceeds maximum {} bytes",
                 input_bytes.len(),
-                self.max_input_bytes
+                effective_max_input_bytes
             )));
         }
 

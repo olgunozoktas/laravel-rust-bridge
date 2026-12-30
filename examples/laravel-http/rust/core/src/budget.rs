@@ -115,20 +115,54 @@ pub(crate) fn headers_raw_bytes(headers: &laravel::http::HeaderMap) -> usize {
 }
 
 /// Computes the budgeted byte footprint of ASCII-convertible response headers across both the in-memory
-/// `BTreeMap` / JSON value copy and the serialized JSON frame text.
+/// `BTreeMap` / JSON value copy and the serialized JSON frame text (including `header_values` lists
+/// whenever a response header appears more than once).
 pub(crate) fn headers_budget_bytes(headers: &laravel::http::HeaderMap) -> usize {
-    headers
-        .iter()
-        .filter_map(|(name, value)| {
-            value.to_str().ok().map(|text| {
-                name.as_str()
-                    .len()
-                    .saturating_add(text.len())
-                    .saturating_add(json_text_len(name.as_str()))
-                    .saturating_add(json_text_len(text))
-            })
-        })
-        .fold(0usize, usize::saturating_add)
+    let mut total = 0usize;
+    for name in headers.keys() {
+        let key = name.as_str();
+        let mut count = 0usize;
+        let mut sum_val_len = 0usize;
+        let mut sum_json_val_len = 0usize;
+        for value in headers.get_all(name) {
+            if let Ok(text) = value.to_str() {
+                count += 1;
+                sum_val_len = sum_val_len.saturating_add(text.len());
+                sum_json_val_len = sum_json_val_len.saturating_add(json_text_len(text));
+            }
+        }
+        if count == 0 {
+            continue;
+        }
+        let key_json_len = json_text_len(key);
+        if count == 1 {
+            total = total
+                .saturating_add(key.len())
+                .saturating_add(sum_val_len)
+                .saturating_add(key_json_len)
+                .saturating_add(sum_json_val_len);
+        } else {
+            // Combined `headers[key]` entry + lossless `header_values[key]` Vec<String> & JSON array.
+            let sep_overhead = (count - 1).saturating_mul(2);
+            let combined_copy = key
+                .len()
+                .saturating_add(sum_val_len)
+                .saturating_add(sep_overhead)
+                .saturating_add(key_json_len)
+                .saturating_add(sum_json_val_len)
+                .saturating_add(sep_overhead);
+            let list_copy = key
+                .len()
+                .saturating_add(sum_val_len)
+                .saturating_add(key_json_len)
+                .saturating_add(sum_json_val_len)
+                .saturating_add(count.saturating_add(2));
+            total = total
+                .saturating_add(combined_copy)
+                .saturating_add(list_copy);
+        }
+    }
+    total
 }
 
 /// A shared byte count with a fixed limit.

@@ -656,52 +656,38 @@ where
 
         // Parse envelope & verify auth synchronously so raw frame auth bytes in `line_buf` can be
         // volatile-zeroized BEFORE awaiting any slow async module future.
-        let prepared =
-            match registry.prepare_wire_dispatch(trimmed, line_buf.inner.as_ptr() as usize) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    line_buf.clear();
-                    // A peer that does not speak NDJSON RPC (for example an HTTP request sent to this port) gets one
-                    // error and then the connection ends, so no later line of its input runs as an RPC frame.
-                    let response = RpcResponse::err(
-                        String::new(),
-                        "MALFORMED_JSON",
-                        format!("invalid JSON request: {error}"),
-                    );
-                    let _ = append_response(&mut write_buf, &response, max_response_bytes);
-                    if let Some(wt) = compute_write_timeout(
-                        idle_timeout,
-                        authenticated,
-                        pre_auth_deadline,
-                        drain_deadline,
-                    ) {
-                        let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
-                    }
-                    pending_holds.clear();
-                    break;
+        let prepared = match registry.prepare_wire_dispatch(trimmed) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                line_buf.clear();
+                // A peer that does not speak NDJSON RPC (for example an HTTP request sent to this port) gets one
+                // error and then the connection ends, so no later line of its input runs as an RPC frame.
+                let response = RpcResponse::err(
+                    String::new(),
+                    "MALFORMED_JSON",
+                    format!("invalid JSON request: {error}"),
+                );
+                let _ = append_response(&mut write_buf, &response, max_response_bytes);
+                if let Some(wt) = compute_write_timeout(
+                    idle_timeout,
+                    authenticated,
+                    pre_auth_deadline,
+                    drain_deadline,
+                ) {
+                    let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
                 }
-            };
-
-        if auth_enabled {
-            match &prepared {
-                crate::protocol::PreparedWireDispatch::Immediate(_) => {
-                    line_buf.clear();
-                }
-                crate::protocol::PreparedWireDispatch::Async { payload_range, .. } => {
-                    if let Some((start, end)) = *payload_range {
-                        zeroize_slice(&mut line_buf.inner[..start]);
-                        zeroize_slice(&mut line_buf.inner[end..]);
-                    } else {
-                        line_buf.clear();
-                    }
-                }
+                pending_holds.clear();
+                break;
             }
-        }
+        };
+
+        // Scrub/clear the entire raw line buffer immediately BEFORE awaiting any slow async module future.
+        line_buf.clear();
 
         // Bound in-flight dispatch against the global `drain_deadline` if shutdown is already active
         // OR arrives while the RPC module is executing, ensuring graceful drain never stalls past deadline.
         let dispatch_outcome = {
-            let dispatch_fut = registry.execute_prepared_wire_dispatch(prepared, &line_buf.inner);
+            let dispatch_fut = registry.execute_prepared_wire_dispatch(prepared);
             tokio::pin!(dispatch_fut);
 
             if let Some(dl) = drain_deadline {
@@ -727,7 +713,6 @@ where
                 }
             }
         };
-        line_buf.clear();
 
         let Ok(dispatch_result) = dispatch_outcome else {
             if let Some(wt) = compute_write_timeout(
@@ -780,6 +765,7 @@ where
             consecutive_blank_lines = 0;
         }
 
+        let mut force_flush_error = false;
         let used_empty_id_fallback =
             match append_wire_response(&mut write_buf, &response, max_response_bytes) {
                 Ok(fallback) => {
@@ -790,22 +776,87 @@ where
                     // Rare slow path for custom handle_raw_held modules that emitted pretty-printed
                     // JSON containing raw CR/LF: compact via serde_json::Value into strictly one line.
                     if let WireResponse::Raw(raw_resp) = response {
-                        let compacted = match serde_json::from_str::<serde_json::Value>(
-                            raw_resp.result.get(),
+                        let (compacted, is_error_frame) = match serde_json::from_str::<
+                            serde_json::Value,
+                        >(
+                            raw_resp.result.get()
                         ) {
-                            Ok(val) => RpcResponse::ok(raw_resp.id, val),
-                            Err(_) => RpcResponse::err(
-                                raw_resp.id,
-                                "SERIALIZATION_ERROR",
-                                "module raw JSON response contained unescaped CR/LF",
+                            Ok(val) => (RpcResponse::ok(raw_resp.id, val), false),
+                            Err(_) => (
+                                RpcResponse::err(
+                                    raw_resp.id,
+                                    "SERIALIZATION_ERROR",
+                                    "module raw JSON response contained unescaped CR/LF",
+                                ),
+                                true,
                             ),
                         };
-                        append_response(&mut write_buf, &compacted, max_response_bytes)?
+                        match append_response(&mut write_buf, &compacted, max_response_bytes) {
+                            Ok(fallback) => {
+                                force_flush_error = is_error_frame;
+                                fallback
+                            }
+                            Err(append_err) => {
+                                let minimal = RpcResponse::err(
+                                    String::new(),
+                                    "SERIALIZATION_ERROR",
+                                    "failed to serialize sidecar response",
+                                );
+                                let _ =
+                                    append_response(&mut write_buf, &minimal, max_response_bytes);
+                                if let Some(wt) = compute_write_timeout(
+                                    idle_timeout,
+                                    authenticated,
+                                    pre_auth_deadline,
+                                    drain_deadline,
+                                ) {
+                                    let _ =
+                                        flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                                }
+                                pending_holds.clear();
+                                return Err(append_err);
+                            }
+                        }
                     } else {
+                        let fallback_err = RpcResponse::err(
+                            response.id().to_owned(),
+                            "SERIALIZATION_ERROR",
+                            "failed to serialize sidecar response",
+                        );
+                        if append_response(&mut write_buf, &fallback_err, max_response_bytes)
+                            .is_err()
+                        {
+                            let minimal = RpcResponse::err(
+                                String::new(),
+                                "SERIALIZATION_ERROR",
+                                "failed to serialize sidecar response",
+                            );
+                            let _ = append_response(&mut write_buf, &minimal, max_response_bytes);
+                        }
+                        if let Some(wt) = compute_write_timeout(
+                            idle_timeout,
+                            authenticated,
+                            pre_auth_deadline,
+                            drain_deadline,
+                        ) {
+                            let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                        }
+                        pending_holds.clear();
                         return Err(error);
                     }
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if let Some(wt) = compute_write_timeout(
+                        idle_timeout,
+                        authenticated,
+                        pre_auth_deadline,
+                        drain_deadline,
+                    ) {
+                        let _ = flush_write_buf(reader.get_mut(), &mut write_buf, wt).await;
+                    }
+                    pending_holds.clear();
+                    return Err(error);
+                }
             };
         if let Some(h) = hold {
             pending_holds.push(h);
@@ -814,6 +865,7 @@ where
         let flush_now = is_unauthorized
             || is_invalid_request_id
             || used_empty_id_fallback
+            || force_flush_error
             || shutting_down
             || reader.buffer().is_empty()
             || write_buf.len() >= CONNECTION_BUFFER_BYTES;

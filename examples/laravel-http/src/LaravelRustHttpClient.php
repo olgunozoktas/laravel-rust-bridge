@@ -43,6 +43,12 @@ final class LaravelRustHttpClient implements ConcurrentHttpClient
                 throw new InvalidArgumentException(sprintf('Duplicate request key "%s" in batch.', $request->key));
             }
 
+            if (trim($request->url) === '' || preg_match('/[\x00-\x1F\x7F]/', $request->url) === 1) {
+                throw new InvalidArgumentException(
+                    sprintf('Request "%s" URL contains invalid control characters.', $request->key),
+                );
+            }
+
             $scheme = strtolower((string) parse_url($request->url, PHP_URL_SCHEME));
             if ($scheme !== 'http' && $scheme !== 'https') {
                 throw new InvalidArgumentException(
@@ -50,14 +56,46 @@ final class LaravelRustHttpClient implements ConcurrentHttpClient
                 );
             }
 
+            if (trim($request->method) === '' || preg_match('/[\r\n\0]/', $request->method) === 1) {
+                throw new InvalidArgumentException(
+                    sprintf('Request "%s" method is invalid or contains control characters.', $request->key),
+                );
+            }
+
+            if ($request->contentType !== null && preg_match('/[\r\n\0]/', $request->contentType) === 1) {
+                throw new InvalidArgumentException(
+                    sprintf('Request "%s" contentType contains invalid control characters.', $request->key),
+                );
+            }
+
+            $headerContentType = null;
             foreach ($request->headers as $name => $value) {
                 $headerName = (string) $name;
                 $headerValue = (string) $value;
-                if (preg_match('/[\r\n\0]/', $headerName) === 1 || preg_match('/[\r\n\0]/', $headerValue) === 1) {
+                if (trim($headerName) === '' || preg_match('/[\r\n\0]/', $headerName) === 1 || preg_match('/[\r\n\0]/', $headerValue) === 1) {
                     throw new InvalidArgumentException(
                         sprintf('Request "%s" header "%s" contains invalid control characters.', $request->key, $headerName),
                     );
                 }
+
+                if (strcasecmp($headerName, 'content-type') === 0) {
+                    if ($headerContentType !== null) {
+                        throw new InvalidArgumentException(
+                            sprintf('Request "%s" contains duplicate Content-Type headers.', $request->key),
+                        );
+                    }
+                    $headerContentType = $headerValue;
+                }
+            }
+
+            if (
+                $request->contentType !== null
+                && $headerContentType !== null
+                && strcasecmp(trim($request->contentType), trim($headerContentType)) !== 0
+            ) {
+                throw new InvalidArgumentException(
+                    sprintf('Request "%s" contains conflicting Content-Type headers.', $request->key),
+                );
             }
 
             if (! in_array(strtoupper($request->method), ['GET', 'HEAD', 'OPTIONS'], true)) {

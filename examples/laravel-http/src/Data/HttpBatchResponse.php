@@ -10,6 +10,7 @@ final readonly class HttpBatchResponse
 {
     /**
      * @param  array<string, string>  $headers
+     * @param  array<string, list<string>>  $headerValues
      */
     public function __construct(
         public string $key,
@@ -23,6 +24,8 @@ final readonly class HttpBatchResponse
         public ?string $errorKind,
         public ?string $errorMessage,
         public float $durationMs,
+        #[\SensitiveParameter]
+        public array $headerValues = [],
     ) {}
 
     /**
@@ -40,6 +43,23 @@ final readonly class HttpBatchResponse
             }
         }
 
+        $rawHeaderValues = is_array($payload['header_values'] ?? null) ? $payload['header_values'] : [];
+        $headerValues = [];
+        foreach ($rawHeaderValues as $name => $values) {
+            if (! is_string($name) || ! is_array($values)) {
+                continue;
+            }
+            $list = [];
+            foreach ($values as $entry) {
+                if (is_scalar($entry)) {
+                    $list[] = (string) $entry;
+                }
+            }
+            if ($list !== []) {
+                $headerValues[$name] = $list;
+            }
+        }
+
         return new self(
             key: (string) ($payload['key'] ?? ''),
             ok: (bool) ($payload['ok'] ?? false),
@@ -50,7 +70,32 @@ final readonly class HttpBatchResponse
             errorKind: isset($payload['error_kind']) ? (string) $payload['error_kind'] : null,
             errorMessage: isset($payload['error_message']) ? (string) $payload['error_message'] : null,
             durationMs: (float) ($payload['duration_ms'] ?? 0.0),
+            headerValues: $headerValues,
         );
+    }
+
+    /**
+     * Returns all response header values for `$name` (case-insensitive), preserving repeated headers
+     * such as `Set-Cookie`, `Link`, and `Vary`.
+     *
+     * @return list<string>
+     */
+    public function headerValues(string $name): array
+    {
+        $needle = strtolower($name);
+        foreach ($this->headerValues as $headerName => $values) {
+            if (strtolower($headerName) === $needle) {
+                return $values;
+            }
+        }
+
+        foreach ($this->headers as $headerName => $value) {
+            if (strtolower($headerName) === $needle) {
+                return [$value];
+            }
+        }
+
+        return [];
     }
 
     public function successful(): bool
@@ -71,12 +116,21 @@ final readonly class HttpBatchResponse
             $redactedHeaders[$nameStr] = HttpBatchRequest::isSensitiveHeaderName($nameStr) ? '[REDACTED]' : $value;
         }
 
+        $redactedHeaderValues = [];
+        foreach ($this->headerValues as $name => $values) {
+            $nameStr = (string) $name;
+            $redactedHeaderValues[$nameStr] = HttpBatchRequest::isSensitiveHeaderName($nameStr)
+                ? array_fill(0, count($values), '[REDACTED]')
+                : $values;
+        }
+
         return [
             'key' => $this->key,
             'ok' => $this->ok,
             'status' => $this->status,
             'url' => HttpBatchRequest::redactUrlCredentials($this->url),
             'headers' => $redactedHeaders,
+            'headerValues' => $redactedHeaderValues,
             'body' => $this->body,
             'errorKind' => $this->errorKind,
             'errorMessage' => $this->errorMessage !== null

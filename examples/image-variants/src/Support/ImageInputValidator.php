@@ -14,6 +14,8 @@ final readonly class ImageInputValidator
 {
     public const DEFAULT_MAX_INPUT_BYTES = 33_554_432; // 32 MiB
 
+    public const MAX_ALLOWED_INPUT_BYTES = 134_217_728; // 128 MiB hard upper cap matching Rust MAX_ALLOWED_INPUT_BYTES
+
     public const DEFAULT_MAX_SOURCE_PIXELS = 40_000_000; // 40 MP
 
     public const DEFAULT_MAX_VARIANTS = 16;
@@ -68,7 +70,7 @@ final readonly class ImageInputValidator
             throw new InvalidImageInputException('maxTotalOutputPixels must be a positive integer.');
         }
 
-        $this->maxInputBytes = $maxInputBytes;
+        $this->maxInputBytes = min($maxInputBytes, self::MAX_ALLOWED_INPUT_BYTES);
         $this->maxSourceWidth = min($maxSourceWidth, ImageVariantGenerator::MAX_DIMENSION);
         $this->maxSourceHeight = min($maxSourceHeight, ImageVariantGenerator::MAX_DIMENSION);
         $this->maxSourcePixels = min($maxSourcePixels, ImageVariantGenerator::MAX_DIMENSION * ImageVariantGenerator::MAX_DIMENSION);
@@ -154,6 +156,19 @@ final readonly class ImageInputValidator
      */
     public function validateImageHeader(string $imageBytes): array
     {
+        if ($imageBytes === '') {
+            throw new InvalidImageInputException('Input image bytes cannot be empty.');
+        }
+
+        $byteLength = strlen($imageBytes);
+        if ($byteLength > $this->maxInputBytes) {
+            throw new InvalidImageInputException(sprintf(
+                'Input image size (%d bytes) exceeds maximum allowed limit (%d bytes).',
+                $byteLength,
+                $this->maxInputBytes,
+            ));
+        }
+
         $info = @getimagesizefromstring($imageBytes);
         if (! is_array($info) || ! isset($info[0], $info[1])) {
             throw new InvalidImageInputException('Failed to read image header: input bytes are not a supported image.');

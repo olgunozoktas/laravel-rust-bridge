@@ -264,73 +264,79 @@ Full third-party authoring guide: **[`docs/building-a-third-party-package.md`](d
 
 ---
 
-## Benchmarks (`v0.14.0`)
+## Benchmarks (`v0.15.0`)
 
-> **Latest release (`v0.14.0` — 2026-12-29):** Adds Octane sandbox-bound `SidecarTransport::class` wrapping in sandbox-scoped `CircuitBreakerTransport` under `circuit_breaker.enabled = true`, dynamic `Closure` `sidecarConnection` resolution in `SidecarModuleDefinition` & example service providers, fail-closed IANA Global Unicast (`2000::/3`) IPv6 SSRF allowlist, `HttpBatchItemResponse::fmt::Debug` `error_message` scrubbing, space+`/` & CRLF+`/` URL credential redaction (plus WHATWG control-char bypass fix), immediate pre-await `auth_token` & raw-frame scrubbing, `#[\SensitiveParameter]` & `SidecarReply::__debugInfo()`, CLI hardening (`--user-agent`, `--max-response-bytes > 0`, `--max-batch-timeout-ms`, `--max-response-headers-bytes`, dot-label allowlist validation), 63-bit `async-fanout` checksum safety, word-aligned `zeroize_slice` (**`7.93x` faster** at 4 MiB), single-pass CR/LF raw-frame dispatch, reusable static PHP error-handler closures (**`2.24x` faster**), and in-place opaque `RGBA8 → RGB8` screenshot compaction (**`1.52x` faster** vs pre-patch `effort = 4`). Verified with **48 TLA+ safety invariants** (`47/47` buggy counterexamples exit 12, `0` errors), **73 AnTT Polyglot proofs** (`0` refused), **184/184** Rust tests, and **264/264** PHP Pest tests with native `.so`. See [`CHANGELOG.md`](CHANGELOG.md).
+> **Latest release (`v0.15.0` — 2026-12-30):** Eliminates redundant `RawValue` JSON re-lexing on incoming RPC frames in `rust/sidecar/src/protocol.rs` (**`1.39x` faster** / **`1.60x` p95** on 4 KiB frames: `38.77 µs → 27.92 µs`, `136.2 MiB/s`; **`1.31x` faster** at 256 KiB), flushes `write_buf` with a structured `SERIALIZATION_ERROR` frame on `InvalidData` in `connection.rs` so peers never see abrupt EOF or lost pipelined replies, preserves multi-value HTTP response headers (`Set-Cookie`, `Link`, `Vary` via combined RFC 9110 strings + lossless `header_values` / `$response->headerValues()`) while rejecting duplicate/conflicting `Content-Type` headers on requests and responses (HTTP smuggling defense), rejects double-dot (`..`) hostnames/patterns in outbound allowlists and blocks deprecated RFC 4291 IPv4-compatible IPv6 (`::/96`) unconditionally alongside `::ffff:0:0/96` and `64:ff9b::/96` SSRF checks (**`16.21 ns/op`**, **`61.67 M ops/s`**), adds strict `\r`/`\n`/`\0` preflight validation on URLs/methods/headers/contentType in `LaravelRustHttpClient`, enforces a hard AnTT-verified `MAX_ALLOWED_INPUT_BYTES` (`128 MiB`) cap before image reading/decoding (`0.13 µs/op` pre-decode rejection on 40 MiB input), and bounds `SidecarTransport` chunked `fgets()` reads strictly to `min(64 KiB, (limit + 1) - strlen($line))` via AnTT-verified `effectiveReadChunkSize()`. Verified with **48 TLA+ safety invariants** (`47/47` buggy counterexamples exit 12, `0` errors), **78 AnTT Polyglot proofs** (`25` contracts, `53` guards, `0` refused), **188/188** Rust tests, and **269/269** PHP Pest tests with native `.so`. See [`CHANGELOG.md`](CHANGELOG.md).
 
-### Summary (`v0.14.0` — Linux `x86_64`, PHP `8.3.6`, Rust `1.100.0 --release`, measured 2026-12-29)
+### Summary (`v0.15.0` — Linux `x86_64`, PHP `8.3.6`, Rust `1.100.0 --release`, measured 2026-12-30)
 
-| Workload | Baseline / Before | Laravel Rust Bridge (`v0.14.0`) | Measured Gain |
+| Workload | Baseline / Before | Laravel Rust Bridge (`v0.15.0`) | Measured Gain |
 | --- | ---: | ---: | --- |
-| **WebP `1920x1080` RGB → `[768, 960, 1536]` (`effort = 4`, GD parity)** | `650.41 ms` mean (`945.82 ms` p95) | **`163.26 ms` mean** (`185.90 ms` p95) | **`3.98x` faster** (`5.09x` p95) |
-| **WebP `1920x1080` Opaque RGBA8 → `[768, 960, 1536]` (`effort = 4`)** | `260.41 ms` (`v0.13.0`) · `183.49 ms` (uncompacted A/B) | **`171.13 ms` mean** (`-25%` pixel RAM) | **`1.52x` vs `v0.13.0`** · **`1.07x` same-build A/B** |
-| **WebP `1920x1080` RGB → `[768, 960, 1536]` (`effort = 2`, fast Horizon)** | `610.08 ms` mean (`1336.71 ms` p95) | **`87.82 ms` mean** (`105.55 ms` p95) | **`6.95x` faster** (`12.66x` p95) |
-| **Sidecar `zeroize_slice` (`4 MiB` max frame buffer, Rust `--release`)** | `2,105.03 µs` (`1.99 GB/s`, byte loop) | **`265.50 µs` (`15.80 GB/s`, word-aligned)** | **`7.93x` faster** (`9.05x` p95) |
-| **Sidecar `zeroize_slice` (`64 KiB` conn buffer, Rust `--release`)** | `28.15 µs` (`2.33 GB/s`, byte loop) | **`4.07 µs` (`16.11 GB/s`, word-aligned)** | **`6.92x` faster** (`10.11x` p95) |
-| **PHP `SidecarTransport` error-handler hook (`100k` RPC cycles)** | `22.33 ms` (`0.223 µs/call`, per-RPC closure) | **`9.96 ms` (`0.100 µs/call`, static closure)** | **`2.24x` faster** (`0` per-RPC closure allocs) |
-| **Async Fan-Out (`10,000 × 1s` concurrent jobs)** | `1,523.6 ms` · `168.00 MB` (PHP Fibers) | **`1,021.0 ms` · `5.75 MB` RSS** (Tokio) | **`1.49x` faster** · **`50.3x` smaller/job** (`346 B` vs `17,406 B`) |
-| **Async Fan-Out (`100,000 × 1s` concurrent jobs)** | `27h 46m` sequential | **`1,201.9 ms` · `42.37 MB` RSS** (`384 B/job`) | **`83,200x` faster** than sequential |
+| **Sidecar Wire Lexing (`4 KiB` raw RPC frame, 10k iters)** | `38.77 µs` (`45.06 µs` p95, `98.1 MiB/s`) | **`27.92 µs` (`28.11 µs` p95, `136.2 MiB/s`)** | **`1.39x` faster** (`1.60x` p95) |
+| **Sidecar Wire Lexing (`64 KiB` raw / Value RPC frame, 2k iters)** | `597.17 µs` raw · `1,148.17 µs` Value | **`469.63 µs` raw · `914.31 µs` Value** | **`1.27x` raw** · **`1.26x` Value** |
+| **Sidecar Wire Lexing (`256 KiB` raw RPC frame, 500 iters)** | `2,610.47 µs` (`95.2 MiB/s`) | **`1,989.75 µs` (`124.9 MiB/s`)** | **`1.31x` faster** (`+31.2%` throughput) |
+| **SSRF IP Validation (`is_blocked_ip` w/ `::/96`, 1M ops)** | — | **`16.21 ns/op`** (**`61.67 M ops/s`**) | Sub-20 ns zero-alloc check |
+| **Allowlist Pattern Check (`is_valid_host_pattern` w/ `..`, 500k ops)** | — | **`142.02 ns/op`** (**`7.04 M ops/s`**) | Zero-bypass FQDN/double-dot check |
+| **Image `max_input_bytes` Pre-Decode Cap (`40 MiB > 32 MiB`, 100k ops)** | — | **`0.13 µs/op`** (`131.26 ns/op`) | `0 B` pixel decode allocation |
+| **Persistent TCP `system.health` RTT (`20k` calls, bounded `fgets`)** | `131.14 µs` (`v0.14.0`) · `144.36 µs` (`v0.13.0`) | **`128.48 µs` mean** (`110.12 µs` median) | **`-2.0%` vs `v0.14.0`** (`-11.0%` vs `v0.13.0`) |
+| **WebP `1920x1080` RGB → `[768, 960, 1536]` (`effort = 4`, GD parity)** | `698.32 ms` mean (`1,541.01 ms` p95) | **`189.03 ms` mean** (`226.44 ms` p95) | **`3.69x` faster** (`6.81x` p95) |
+| **WebP `1920x1080` RGB → `[768, 960, 1536]` (`effort = 2`, fast Horizon)** | `541.71 ms` mean (`641.96 ms` p95) | **`90.56 ms` mean** (`103.96 ms` p95) | **`5.98x` faster** (`6.18x` p95) |
+| **Async Fan-Out (`10,000 × 1s` concurrent jobs)** | `1,523.6 ms` · `168.00 MB` (PHP Fibers) | **`1,021.0 ms` · `5.75 MB` RSS** (Tokio) | **`1.49x` faster** · **`50.3x` smaller/job** |
 | **Concurrent HTTP (`200 × 100ms`, `laravel-rust =0.1.4`)** | `1,167.0 ms` wall · `28.69 ms` PHP CPU (`curl_multi`) | **`189.6 ms` wall · `2.18 ms` PHP CPU** | **`6.16x` faster** · **`13.2x` less PHP CPU** |
-| **Pooled HTTP (`5 × 100 × 50ms`, 500 calls)** | `356.8 ms` wall · `44.07 ms` PHP CPU (`curl_multi`) | **`330.4 ms` wall · `4.53 ms` PHP CPU** | **`1.08x` faster** · **`9.7x` less PHP CPU** |
 
 ```mermaid
 xychart-beta
-    title "WebP Variant Generation Latency (ms, lower is better) — v0.14.0 Linux x86_64"
-    x-axis ["PHP GD (e4)", "RGBA v0.13 (e4)", "RGBA v0.14 (e4)", "RGB v0.14 (e4)", "PHP GD (e2)", "RGB v0.14 (e2)"]
-    y-axis "Mean Wall Time (ms)" 0 --> 700
-    bar [650.41, 260.41, 171.13, 163.26, 610.08, 87.82]
+    title "Wave 47 Sidecar Wire Lexing Throughput (MiB/s, higher is better) — v0.15.0 Linux x86_64"
+    x-axis ["4KiB Before", "4KiB v0.15", "64KiB Before", "64KiB v0.15", "256KiB Before", "256KiB v0.15"]
+    y-axis "Throughput (MiB/s)" 0 --> 150
+    bar [98.1, 136.2, 101.9, 129.6, 95.2, 124.9]
 ```
 
 ```mermaid
 xychart-beta
-    title "Wave 46 Hot-Path Microbenchmarks (lower is better) — v0.14.0 Linux x86_64"
-    x-axis ["zeroize 4MiB (us/10) Before", "zeroize 4MiB (us/10) After", "zeroize 64KiB (us) Before", "zeroize 64KiB (us) After", "PHP Hook 100k (ms) Before", "PHP Hook 100k (ms) After"]
-    y-axis "Latency (scaled units)" 0 --> 220
-    bar [210.50, 26.55, 28.15, 4.07, 22.33, 9.96]
+    title "Wave 47 Guard & Framing Latencies (lower is better) — v0.15.0 Linux x86_64"
+    x-axis ["4KiB Lex Before (us)", "4KiB Lex v0.15 (us)", "64KiB Val Before (us/20)", "64KiB Val v0.15 (us/20)", "TCP RTT v0.13 (us/2)", "TCP RTT v0.15 (us/2)"]
+    y-axis "Latency (scaled us)" 0 --> 80
+    bar [38.77, 27.92, 57.41, 45.72, 72.18, 64.24]
 ```
 
 ```mermaid
 xychart-beta
-    title "Sidecar Concurrency & HTTP Overhead (lower is better) — v0.14.0 Linux x86_64"
-    x-axis ["Fibers 10k (MB)", "Tokio 10k (MB)", "Tokio 100k (MB)", "curl_multi 200 (ms/10)", "laravel-rust 200 (ms/10)"]
-    y-axis "Memory (MB) / Wall Time (10ms units)" 0 --> 180
-    bar [168.00, 5.75, 42.37, 116.70, 18.96]
+    title "WebP Variant Generation Latency (ms, lower is better) — v0.15.0 Linux x86_64"
+    x-axis ["PHP GD (e4)", "PHP+Rust (e4)", "Direct Rust (e4)", "PHP GD (e2)", "PHP+Rust (e2)", "Direct Rust (e2)"]
+    y-axis "Mean Wall Time (ms)" 0 --> 750
+    bar [698.32, 189.03, 154.61, 541.71, 90.56, 70.14]
 ```
 
-### 1. Native `ext-php-rs` (`examples/image-variants`, `1920x1080` PNG → `[768, 960, 1536]` WebP)
+### 1. Wave 47 (`v0.15.0`) Wire Lexer, SSRF Policy, Image Cap & Bounded Framing Microbenchmarks
 
-Measured on Linux `x86_64` (PHP `8.3.6`, Rust `1.100.0 --release`, 15 iterations, warmup 3, 2026-12-29):
+Measured on Linux `x86_64` (PHP `8.3.6`, Rust `1.100.0 --release`, 2026-12-30):
+
+| Benchmark | Before (`v0.14.0`) | After (`v0.15.0`) | Measured Gain |
+| --- | ---: | ---: | --- |
+| **RPC wire lexing (`4 KiB` raw frame, 10k iters)** | `38.77 µs` (`45.06 µs` p95, `98.1 MiB/s`) | **`27.92 µs` (`28.11 µs` p95, `136.2 MiB/s`)** | **`1.39x` mean** · **`1.60x` p95** |
+| **RPC wire lexing (`64 KiB` raw frame, 2k iters)** | `597.17 µs` (`674.66 µs` p95, `101.9 MiB/s`) | **`469.63 µs` (`596.19 µs` p95, `129.6 MiB/s`)** | **`1.27x` mean** · **`+27.2%` MiB/s** |
+| **RPC wire lexing (`64 KiB` Value frame, 2k iters)** | `1,148.17 µs` | **`914.31 µs`** | **`1.26x` faster** |
+| **RPC wire lexing (`256 KiB` raw frame, 500 iters)** | `2,610.47 µs` (`2,696.85 µs` p95, `95.2 MiB/s`) | **`1,989.75 µs` (`2,088.01 µs` p95, `124.9 MiB/s`)** | **`1.31x` mean** · **`1.29x` p95** |
+| **SSRF IP check (`is_blocked_ip` w/ `::/96`, 1M ops)** | — | **`16.21 ns/op`** (`61.67 M ops/s`) | Unconditional `::/96` + embedded IPv4 |
+| **Allowlist pattern check (`is_valid_host_pattern`, 500k ops)** | — | **`142.02 ns/op`** (`7.04 M ops/s`) | Double-dot & FQDN strict validation |
+| **`max_input_bytes` pre-decode reject (`40 MiB`, 100k ops)** | — | **`131.26 ns/op`** (`0.13 µs/op`) | Deterministic pre-decode cap |
+| **Persistent TCP `system.health` RTT (`20k` calls, bounded `fgets`)** | `131.14 µs` mean | **`128.48 µs` mean** (`110.12 µs` median) | **`-2.0%` RTT** with strict frame bound |
+
+### 2. Native `ext-php-rs` (`examples/image-variants`, `1920x1080` PNG → `[768, 960, 1536]` WebP)
+
+Measured on Linux `x86_64` (PHP `8.3.6`, Rust `1.100.0 --release`, 15 iterations, warmup 3, 2026-12-30):
 
 | Input & Tier | Mean wall (ms) | Median (ms) | p95 wall (ms) | Gain |
 | --- | ---: | ---: | ---: | --- |
-| **RGB PNG (`effort = 4`):** Pure PHP GD baseline | `650.41` | `595.78` | `945.82` | GD baseline |
-| **RGB PNG (`effort = 4`):** PHP → `ext-php-rs` (`v0.14.0`) | **`163.26`** | **`159.09`** | **`185.90`** | **`3.98x` mean** (`5.09x` p95) |
-| **Opaque RGBA8 PNG (`effort = 4`):** `v0.13.0` (no compaction) | `260.41` | `256.00` | `310.48` | Pre-patch RGBA baseline |
-| **Opaque RGBA8 PNG (`effort = 4`):** `v0.14.0` (in-place `RGBA8→RGB8`) | **`171.13`** | **`166.64`** | **`201.63`** | **`1.52x` vs `v0.13.0`** · **`1.07x` same-build A/B** (`183.49 ms`) |
-| **RGB PNG (`effort = 2`):** Pure PHP GD baseline | `610.08` | `530.60` | `1336.71` | GD baseline |
-| **RGB PNG (`effort = 2`):** PHP → `ext-php-rs` (`v0.14.0`) | **`87.82`** | **`85.49`** | **`105.55`** | **`6.95x` mean** (`12.66x` p95) |
+| **RGB PNG (`effort = 4`):** Pure PHP GD baseline | `698.32` | `603.12` | `1,541.01` | GD baseline |
+| **RGB PNG (`effort = 4`):** PHP → `ext-php-rs` (`v0.15.0`) | **`189.03`** | **`184.78`** | **`226.44`** | **`3.69x` mean** (`6.81x` p95) |
+| **RGB PNG (`effort = 4`):** Direct Rust core (`v0.15.0`) | **`154.61`** | **`155.27`** | **`181.51`** | **`4.52x` vs GD** |
+| **RGB PNG (`effort = 2`):** Pure PHP GD baseline | `541.71` | `529.72` | `641.96` | GD baseline |
+| **RGB PNG (`effort = 2`):** PHP → `ext-php-rs` (`v0.15.0`) | **`90.56`** | **`87.74`** | **`103.96`** | **`5.98x` mean** (`6.18x` p95) |
+| **RGB PNG (`effort = 2`):** Direct Rust core (`v0.15.0`) | **`70.14`** | **`69.96`** | **`76.01`** | **`7.72x` vs GD** |
 
 *(Reference macOS `arm64` uncontended measurement on PHP `8.4.24` / Rust `1.99.1 --release`, 30 iterations: `effort = 4` `57.793 ms` vs `131.205 ms` GD [`2.27x`]; `effort = 2` `35.512 ms` vs `146.227 ms` GD [`4.12x`], `+55 µs` FFI delta.)*
-
-### 2. Wave 46 (`v0.14.0`) Hot-Path Microbenchmarks (Before vs After)
-
-| Optimization | Before (`v0.13.0`) | After (`v0.14.0`) | Measured Gain |
-| --- | ---: | ---: | --- |
-| **`zeroize_slice` (`4 MiB` max frame buffer, 200 iters)** | `2,105.03 µs` (`1.99 GB/s`) | **`265.50 µs` (`15.80 GB/s`)** | **`7.93x` mean** · **`9.05x` p95** |
-| **`zeroize_slice` (`64 KiB` conn buffer, 2,000 iters)** | `28.15 µs` (`2.33 GB/s`) | **`4.07 µs` (`16.11 GB/s`)** | **`6.92x` mean** · **`10.11x` p95** |
-| **`SidecarTransport` error-handler hook (`100k` RPCs)** | `22.33 ms` (`0.223 µs/call`) | **`9.96 ms` (`0.100 µs/call`)** | **`2.24x` faster** · `0` per-RPC closures |
-| **Persistent TCP `system.health` RTT (`20k` calls)** | `144.36 µs` mean | **`131.14 µs` mean** (`70.37 µs` Unix) | **`-9.2%` TCP RTT** |
-| **Opaque `RGBA8 → RGB8` (`1920x1080`, `effort = 4`)** | `260.41 ms` (`183.49 ms` A/B) | **`171.13 ms`** (`-25%` pixel RAM) | **`1.52x` vs `v0.13.0`** · **`1.07x` A/B** |
 
 ### 3. Tokio Sidecar Concurrency (`examples/async-fanout`, `1s` Simulated I/O Jobs)
 
@@ -496,7 +502,7 @@ php -d extension=./target/release/liblaravel_rust_image_variants.so vendor/bin/p
 php -d extension=./target/release/liblaravel_rust_image_variants.dylib vendor/bin/pest # macOS
 ```
 
-Security invariants, Octane multi-tenant sandbox isolation & single-tenant root reuse, NDJSON framing, and Unix socket lifecycle are formally verified with TLA+ / TLC (`docs/formal/*.tla`: **47 domain safety invariants**, **46/46** buggy counterexamples, **0 errors** across all 4 fixed specs) and **62** AnTT Polyglot proofs (see [`docs/architecture-and-security.md`](docs/architecture-and-security.md)).
+Security invariants, Octane multi-tenant sandbox isolation & single-tenant root reuse, NDJSON framing, and Unix socket lifecycle are formally verified with TLA+ / TLC (`docs/formal/*.tla`: **48 domain safety invariants**, **47/47** buggy counterexamples, **0 errors** across all 4 fixed specs) and **78** AnTT Polyglot proofs (see [`docs/architecture-and-security.md`](docs/architecture-and-security.md)).
 
 ---
 
