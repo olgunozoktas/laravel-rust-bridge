@@ -122,6 +122,32 @@ final class ContainerInspector
         return false;
     }
 
+    /** @var (Closure(Container, string): bool)|null */
+    private static ?Closure $extenderPresenceReader = null;
+
+    /**
+     * Returns `true` when `$container` has any container extenders (`extend()`) registered for `$abstract`
+     * (including boot-time root extenders inherited by an Octane sandbox) — without invoking any closure.
+     */
+    public static function hasAnyExtenders(Application $container, string $abstract): bool
+    {
+        if ($container instanceof Container) {
+            self::$extenderPresenceReader ??= Closure::bind(
+                static function (Container $c, string $key): bool {
+                    $alias = $c->getAlias($key);
+
+                    return ! empty($c->extenders[$alias]);
+                },
+                null,
+                Container::class,
+            );
+
+            return (self::$extenderPresenceReader)($container, $abstract);
+        }
+
+        return false;
+    }
+
     /**
      * Returns `true` when `$sandbox` defines a lazy binding (`bind()`, `singleton()`, `scoped()`),
      * alias, or extender for `$abstract` that differs from `$root`'s binding — without ever invoking

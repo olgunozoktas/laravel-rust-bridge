@@ -287,14 +287,31 @@ fn ends_with_rfc3986_scheme(segment: &str) -> bool {
 /// like malformed whitespace-split userinfo rather than an unrelated prose email (such as
 /// `"error connecting to https://api.service.internal (contact ops@example.com for help)"`).
 fn looks_like_trailing_userinfo(token: &str, before_first_at: &str) -> bool {
-    if before_first_at
-        .bytes()
-        .any(|b| matches!(b, b'(' | b')' | b',' | b';'))
-    {
-        return false;
+    // WHATWG URL parsing strips ASCII tabs/CR/LF inside authorities; a tab-split continuation
+    // without any ASCII space before `@` is always authority userinfo, never prose.
+    if !before_first_at.contains(' ') {
+        return true;
     }
 
-    if token.contains(':') {
+    let bytes = before_first_at.as_bytes();
+    let has_token_colon = token.contains(':');
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'(' | b')' | b',' | b';') {
+            let next_is_ws = bytes.get(i + 1).is_some_and(|nb| nb.is_ascii_whitespace());
+            let prev_is_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            if next_is_ws {
+                return false;
+            }
+            if b == b'(' && prev_is_ws && bytes[i + 1..].iter().any(|nb| nb.is_ascii_whitespace()) {
+                return false;
+            }
+            if prev_is_ws && !has_token_colon {
+                return false;
+            }
+        }
+    }
+
+    if has_token_colon {
         return true;
     }
 
@@ -304,6 +321,23 @@ fn looks_like_trailing_userinfo(token: &str, before_first_at: &str) -> bool {
 
     let trimmed = before_first_at.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
     !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Returns `true` when a backslash `\` appears before `@` prior to any `/`, `?`, `#`, space, or
+/// newline in an authority segment. WHATWG `Url::parse` treats `\` as `/` in special schemes
+/// (`http`/`https`), which would otherwise classify `https://alice\secret@example.com` as
+/// credential-free host `alice` + path `/secret@example.com`.
+fn has_backslash_before_at(rest: &str) -> bool {
+    let mut saw_backslash = false;
+    for b in rest.bytes() {
+        match b {
+            b'\\' => saw_backslash = true,
+            b'@' => return saw_backslash,
+            b'/' | b'?' | b'#' | b' ' | b'\r' | b'\n' => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Returns `(scan_end, has_malformed_sep)` for scanning a URL authority immediately after `://`.
@@ -376,25 +410,25 @@ fn malformed_authority_scan_end(rest: &str) -> (usize, bool) {
 /// Falls back to scanning the full remainder after `://` with `rfind('@')` when `Url::parse` fails
 /// or when `://` appears inside malformed userinfo (for example `https://alice:foo://bar@badhost/v1`,
 /// `https://alice:pa ss@bad host/v1`, or `https://alice:p?secret@badhost/v1`), ensuring malformed
-/// URLs with whitespace, control characters, `://`, `/`, `?`, or `#` in userinfo never leak secrets.
+/// URLs with whitespace, control characters, `://`, `\`, `/`, `?`, or `#` in userinfo never leak secrets.
 #[must_use]
 pub(crate) fn redact_url_credentials(raw_url: &str) -> String {
     let has_malformed_sep = raw_url.find("://").is_some_and(|sep_idx| {
         let (_, malformed_sep) = malformed_authority_scan_end(&raw_url[sep_idx + 3..]);
         malformed_sep
     });
-    // WHATWG `Url::parse` silently strips ASCII tabs/CR/LF before parsing, which can turn
-    // malformed userinfo like `https://alice:p@ss\r\n/word@example.com/v1` or
-    // `https://alice:8080\r\n/ss@example.com/v1` into a credential-free path. Bypass `Url::parse`
-    // whenever control characters appear inside the first authority segment.
-    let has_control_in_first_segment = raw_url.find("://").is_some_and(|sep_idx| {
+    // WHATWG `Url::parse` silently strips ASCII tabs/CR/LF before parsing and treats `\` as `/`,
+    // which can turn malformed userinfo into a credential-free path. Bypass `Url::parse` whenever
+    // control characters or `\`-before-`@` appear inside the first authority segment.
+    let has_control_or_backslash = raw_url.find("://").is_some_and(|sep_idx| {
         let rest = &raw_url[sep_idx + 3..];
         let (scan_end, _) = malformed_authority_scan_end(rest);
         rest[..scan_end].bytes().any(|b| b.is_ascii_control())
+            || has_backslash_before_at(&rest[..scan_end])
     });
 
     let outer = if !has_malformed_sep
-        && !has_control_in_first_segment
+        && !has_control_or_backslash
         && let Ok(mut parsed) = Url::parse(raw_url)
     {
         if parsed.username().is_empty() && parsed.password().is_none() {
@@ -517,6 +551,7 @@ pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &s
 
         if !has_malformed_sep
             && trailing_authority_end.is_none()
+            && !has_backslash_before_at(token)
             && let Ok(parsed) = Url::parse(full_token)
         {
             let auth_end_rel = token.find(['/', '?', '#']).unwrap_or(token.len());
@@ -1733,6 +1768,48 @@ mod tests {
             ),
         ] {
             assert_eq!(scrub_error_credentials(raw, "", ""), expected);
+        }
+    }
+
+    #[test]
+    fn wave50_redacts_tab_punctuation_and_backslash_userinfo() {
+        for (raw, expected) in [
+            (
+                "https://alice\t(secret)@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice\tp,1@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice\tfoo;bar@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:pass (1)@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:8080 foo,bar@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice\\secret@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:secret\\foo@example.com/v1",
+                "https://example.com/v1",
+            ),
+        ] {
+            let redacted = redact_url_credentials(raw);
+            assert_eq!(redacted, expected, "redact_url_credentials({raw:?})");
+            assert!(!redacted.contains("alice"));
+            assert!(!redacted.contains("secret"));
+
+            let scrubbed = scrub_error_credentials(raw, "", "");
+            assert_eq!(scrubbed, expected, "scrub_error_credentials({raw:?})");
         }
     }
 }

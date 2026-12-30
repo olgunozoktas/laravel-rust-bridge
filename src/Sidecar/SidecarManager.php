@@ -46,12 +46,35 @@ final class SidecarManager
     /** @var WeakMap<Application, bool> Re-entry guard preventing infinite recursion when resolving default SidecarTransportInterface bindings/extenders. */
     private WeakMap $resolvingDefaultInterface;
 
+    /** @var WeakMap<Application, SidecarTransportInterface> Memoized per-sandbox default base transport when extenders are active. */
+    private WeakMap $sandboxBaseTransports;
+
+    /** @var WeakMap<Application, bool> True when a sandbox's default base transport delegates directly to root's live transport (must NOT be disconnected on RequestTerminated). */
+    private WeakMap $sandboxBaseUsesRoot;
+
+    /** @var WeakMap<Application, SidecarTransportInterface> Per-sandbox cached decorated default transport backed by root's live base (dropped without disconnect on RequestTerminated). */
+    private WeakMap $sandboxRootBackedWrappers;
+
     public function __construct(
         private readonly Application $app,
     ) {
         $this->sandboxTransports = new WeakMap();
         $this->trackedSandboxTransports = new WeakMap();
         $this->resolvingDefaultInterface = new WeakMap();
+        $this->sandboxBaseTransports = new WeakMap();
+        $this->sandboxBaseUsesRoot = new WeakMap();
+        $this->sandboxRootBackedWrappers = new WeakMap();
+    }
+
+    /**
+     * Returns `true` when `$sandbox`'s resolved default base transport is backed by root's shared
+     * live transport (so `RequestTerminated` must NOT call `disconnect()` on wrappers delegating to it).
+     *
+     * @internal
+     */
+    public function sandboxUsesRootDefaultBase(Application $sandbox): bool
+    {
+        return $this->sandboxBaseUsesRoot[$sandbox] ?? false;
     }
 
     public function register(string $name, SidecarEndpointConfig $config): self
@@ -132,7 +155,12 @@ final class SidecarManager
             unset($this->trackedSandboxTransports[$sandbox]);
         }
 
-        unset($this->resolvingDefaultInterface[$sandbox]);
+        unset(
+            $this->resolvingDefaultInterface[$sandbox],
+            $this->sandboxBaseTransports[$sandbox],
+            $this->sandboxBaseUsesRoot[$sandbox],
+            $this->sandboxRootBackedWrappers[$sandbox],
+        );
     }
 
     /**
@@ -219,6 +247,10 @@ final class SidecarManager
                 }
             }
 
+            if ($name === 'default' && isset($this->sandboxRootBackedWrappers[$container])) {
+                return $this->sandboxRootBackedWrappers[$container];
+            }
+
             $sandboxMap = $this->sandboxTransports[$container] ?? [];
             if (isset($sandboxMap[$name])) {
                 return $sandboxMap[$name];
@@ -226,7 +258,7 @@ final class SidecarManager
 
             if ($name === 'default'
                 && (ContainerInspector::hasDistinctBindingDefinition($container, $this->app, SidecarTransportInterface::class)
-                    || ContainerInspector::hasDistinctExtenders($container, $this->app, SidecarTransportInterface::class))) {
+                    || ContainerInspector::hasAnyExtenders($container, SidecarTransportInterface::class))) {
                 $this->resolvingDefaultInterface[$container] = true;
                 try {
                     $resolved = $container->make(SidecarTransportInterface::class);
@@ -235,7 +267,9 @@ final class SidecarManager
                 }
 
                 if ($resolved instanceof SidecarTransportInterface) {
-                    if (ContainerInspector::sharedInstance($container, SidecarTransportInterface::class) !== $resolved) {
+                    if ($this->sandboxUsesRootDefaultBase($container)) {
+                        $this->sandboxRootBackedWrappers[$container] = $resolved;
+                    } elseif (ContainerInspector::sharedInstance($container, SidecarTransportInterface::class) !== $resolved) {
                         $sandboxMap[$name] = $resolved;
                         $this->sandboxTransports[$container] = $sandboxMap;
                     }
@@ -305,16 +339,25 @@ final class SidecarManager
     }
 
     /**
-     * Builds or resolves a sandbox-isolated base transport for `SidecarTransportInterface::class`
-     * without re-invoking `SidecarTransportInterface::class` or delegating to root's persistent
-     * singleton. Used when a sandbox adds `extend(SidecarTransportInterface::class, ...)` so Laravel's
-     * `Container::resolve()` applies extenders cleanly once and `RequestTerminated` never disconnects
-     * root's live socket.
+     * Builds or resolves the undecorated base transport for `SidecarTransportInterface::class` on an
+     * Octane sandbox without re-invoking `SidecarTransportInterface::class`, memoized per sandbox so
+     * repeated resolutions reuse the same base socket.
+     *
+     * When ONLY root registered extenders (no sandbox-distinct extenders or concrete overrides) AND
+     * sandbox config matches root's config, returns root's undecorated concrete base and marks
+     * `$sandboxBaseUsesRoot[$sandbox] = true` so root's extenders wrap it exactly once and
+     * `RequestTerminated` never disconnects root's live socket. When a sandbox adds its own distinct
+     * extenders or overrides tenant config, builds a sandbox-isolated base transport tracked for
+     * clean teardown on `RequestTerminated`.
      *
      * @internal
      */
     public function resolveSandboxDefaultBaseTransport(Application $sandbox): SidecarTransportInterface
     {
+        if (isset($this->sandboxBaseTransports[$sandbox])) {
+            return $this->sandboxBaseTransports[$sandbox];
+        }
+
         $sandboxConfig = $this->resolveConfig('default', $sandbox);
         $concreteAbstract = $sandboxConfig->circuitBreakerEnabled
             ? CircuitBreakerTransport::class
@@ -322,6 +365,8 @@ final class SidecarManager
 
         $concreteOverride = $this->resolveDistinctSandboxTransport($sandbox, $concreteAbstract);
         if ($concreteOverride !== null) {
+            $this->sandboxBaseUsesRoot[$sandbox] = false;
+            $this->sandboxBaseTransports[$sandbox] = $concreteOverride;
             $this->trackSandboxTransport($sandbox, $concreteOverride);
 
             return $concreteOverride;
@@ -335,13 +380,29 @@ final class SidecarManager
                     failureThreshold: $sandboxConfig->circuitBreakerFailureThreshold,
                     cooldownSeconds: $sandboxConfig->circuitBreakerCooldownSeconds,
                 );
+                $this->sandboxBaseUsesRoot[$sandbox] = false;
+                $this->sandboxBaseTransports[$sandbox] = $wrapped;
                 $this->trackSandboxTransport($sandbox, $wrapped);
 
                 return $wrapped;
             }
         }
 
+        if (! ContainerInspector::hasDistinctBinding($sandbox, $this->app, SidecarTransportInterface::class)) {
+            $rootConfig = $this->tryResolveRootConfig('default');
+            if ($rootConfig !== null && $sandboxConfig->equals($rootConfig)) {
+                /** @var SidecarTransportInterface $rootBase */
+                $rootBase = $this->app->make($concreteAbstract);
+                $this->sandboxBaseUsesRoot[$sandbox] = true;
+                $this->sandboxBaseTransports[$sandbox] = $rootBase;
+
+                return $rootBase;
+            }
+        }
+
         $transport = $this->buildTransport($sandboxConfig);
+        $this->sandboxBaseUsesRoot[$sandbox] = false;
+        $this->sandboxBaseTransports[$sandbox] = $transport;
         $this->trackSandboxTransport($sandbox, $transport);
 
         return $transport;
@@ -448,7 +509,7 @@ final class SidecarManager
 
         if ($container !== $this->app) {
             // Sandbox containers NEVER read or write root `$this->configs[$name]`.
-            // Unmodified sandboxes inherit boot-time register(); revoking or setting a non-array fails closed.
+            // Unmodified sandboxes inherit boot-time register(); revoking via null or setting a non-array fails closed.
             /** @var ConfigRepository $config */
             $config = $container->make('config');
 
@@ -457,21 +518,26 @@ final class SidecarManager
             }
 
             $configured = $config->get('rust_bridge.sidecars', []);
-            $raw = $this->findConfiguredSidecar($configured, $name);
+            $lookup = $this->findConfiguredSidecar($configured, $name);
 
             if (isset($this->registeredConfigs[$name])) {
                 /** @var ConfigRepository $rootConfig */
                 $rootConfig = $this->app->make('config');
                 $rootConfigured = $rootConfig->get('rust_bridge.sidecars', []);
-                $rootRaw = $this->findConfiguredSidecar($rootConfigured, $name);
 
-                if ($raw === $rootRaw) {
-                    return $this->registeredConfigs[$name];
+                // If tenant explicitly wiped `rust_bridge.sidecars` (e.g. null / scalar while root has an array),
+                // or explicitly set `rust_bridge.sidecars.<name> => null` (found=true, value=null vs root found=false),
+                // fail closed instead of leaking root's boot-time `registerSidecar()` config.
+                if (is_array($configured) || ! is_array($rootConfigured)) {
+                    $rootLookup = $this->findConfiguredSidecar($rootConfigured, $name);
+                    if ($lookup === $rootLookup) {
+                        return $this->registeredConfigs[$name];
+                    }
                 }
             }
 
-            if (is_array($raw)) {
-                return SidecarEndpointConfig::fromArray($raw);
+            if ($lookup['found'] && is_array($lookup['value'])) {
+                return SidecarEndpointConfig::fromArray($lookup['value']);
             }
 
             throw new InvalidArgumentException(sprintf(
@@ -492,10 +558,10 @@ final class SidecarManager
         /** @var ConfigRepository $config */
         $config = $this->app->make('config');
         $configured = $config->get('rust_bridge.sidecars', []);
-        $raw = $this->findConfiguredSidecar($configured, $name);
+        $lookup = $this->findConfiguredSidecar($configured, $name);
 
-        if (is_array($raw)) {
-            return $this->configs[$name] = SidecarEndpointConfig::fromArray($raw);
+        if ($lookup['found'] && is_array($lookup['value'])) {
+            return $this->configs[$name] = SidecarEndpointConfig::fromArray($lookup['value']);
         }
 
         throw new InvalidArgumentException(sprintf(
@@ -507,25 +573,28 @@ final class SidecarManager
 
     /**
      * Looks up a named sidecar entry from `rust_bridge.sidecars` with exact-key precedence and
-     * trimmed-key fallback, matching `allNamedConfigs()`.
+     * trimmed-key fallback, distinguishing an absent key (`found: false`) from an explicit
+     * revocation (`found: true, value: null`).
+     *
+     * @return array{found: bool, value: mixed}
      */
-    private function findConfiguredSidecar(mixed $configured, string $name): mixed
+    private function findConfiguredSidecar(mixed $configured, string $name): array
     {
         if (! is_array($configured)) {
-            return null;
+            return ['found' => false, 'value' => null];
         }
 
         if (array_key_exists($name, $configured)) {
-            return $configured[$name];
+            return ['found' => true, 'value' => $configured[$name]];
         }
 
         foreach ($configured as $key => $value) {
             if (is_string($key) && trim($key) === $name) {
-                return $value;
+                return ['found' => true, 'value' => $value];
             }
         }
 
-        return null;
+        return ['found' => false, 'value' => null];
     }
 
     /**
@@ -552,9 +621,11 @@ final class SidecarManager
             /** @var ConfigRepository $config */
             $config = $this->app->make('config');
             $configured = $config->get('rust_bridge.sidecars', []);
-            $raw = $this->findConfiguredSidecar($configured, $name);
+            $lookup = $this->findConfiguredSidecar($configured, $name);
 
-            return is_array($raw) ? SidecarEndpointConfig::fromArray($raw) : null;
+            return ($lookup['found'] && is_array($lookup['value']))
+                ? SidecarEndpointConfig::fromArray($lookup['value'])
+                : null;
         } catch (InvalidArgumentException) {
             return null;
         }

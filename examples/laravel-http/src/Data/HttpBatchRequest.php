@@ -376,7 +376,20 @@ final readonly class HttpBatchRequest
      */
     private static function looksLikeTrailingUserinfo(string $token, string $beforeFirstAt): bool
     {
-        if (strcspn($beforeFirstAt, '(),;') < strlen($beforeFirstAt)) {
+        // WHATWG URL parsing strips ASCII tabs/CR/LF inside authorities; a tab-split continuation
+        // without any ASCII space before `@` is always authority userinfo, never prose.
+        if (! str_contains($beforeFirstAt, ' ')) {
+            return true;
+        }
+
+        // Only treat `(`, `)`, `,`, `;` as a prose boundary when separated by whitespace
+        // (e.g. `https://api.internal (contact ops@example.com)` or `..., ops@example.com`),
+        // NOT when embedded inside a credential token (e.g. `https://alice:pass (1)@example.com`
+        // or `https://alice:8080 foo,bar@example.com`).
+        if (preg_match('/(?:^|\s)[(),;]|[(),;]\s/', $beforeFirstAt) === 1
+            && ! str_contains($token, ':')
+            || preg_match('/\s\([^()]*\s/', $beforeFirstAt) === 1
+            || preg_match('/[(),;]\s/', $beforeFirstAt) === 1) {
             return false;
         }
 
