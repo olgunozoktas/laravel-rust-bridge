@@ -235,3 +235,81 @@ async fn v080_handle_raw_default_and_raw_held_dispatch_work_end_to_end() {
     let resp = reg.dispatch(req).await;
     assert!(resp.ok);
 }
+
+#[tokio::test]
+async fn v0160_wave48_cached_health_raw_value_and_null_payload() {
+    use crate::module::{HeldRawModuleFuture, RawModuleFuture};
+
+    struct NullCheckModule;
+
+    impl SidecarModule for NullCheckModule {
+        fn name(&self) -> &'static str {
+            "nullcheck"
+        }
+
+        fn actions(&self) -> &'static [&'static str] {
+            &["inspect"]
+        }
+
+        fn handle<'a>(&'a self, _action: &'a str, _payload: Value) -> ModuleFuture<'a> {
+            Box::pin(async { unreachable!("must use handle_raw_held") })
+        }
+
+        fn handle_raw<'a>(
+            &'a self,
+            _action: &'a str,
+            payload: &'a RawValue,
+        ) -> RawModuleFuture<'a> {
+            let text = payload.get().to_owned();
+            Box::pin(async move {
+                RawValue::from_string(format!(r#"{{"received":{text}}}"#)).map_err(|e| RpcError {
+                    code: "SERIALIZATION_ERROR".to_owned(),
+                    message: e.to_string(),
+                })
+            })
+        }
+
+        fn handle_raw_held<'a>(
+            &'a self,
+            action: &'a str,
+            payload: &'a RawValue,
+        ) -> Option<HeldRawModuleFuture<'a>> {
+            Some(Box::pin(async move {
+                (self.handle_raw(action, payload).await, None)
+            }))
+        }
+    }
+
+    let reg = ModuleRegistry::new(AuthGuard::disabled(), json!({"sandbox": true}))
+        .register(NullCheckModule);
+
+    // 1. system.health on wire path returns WireResponse::Raw populated from OnceLock cache.
+    let (wire1, _) = reg
+        .dispatch_frame_wire_held(r#"{"id":"h1","module":"system","action":"health"}"#)
+        .await
+        .expect("health 1");
+    let (wire2, _) = reg
+        .dispatch_frame_wire_held(r#"{"id":"h2","module":"system","action":"health"}"#)
+        .await
+        .expect("health 2");
+
+    let (raw1, raw2) = match (&wire1, &wire2) {
+        (WireResponse::Raw(r1), WireResponse::Raw(r2)) => (r1.result.get(), r2.result.get()),
+        other => panic!("expected WireResponse::Raw for cached system.health, got {other:?}"),
+    };
+    assert_eq!(raw1, raw2);
+    let parsed: Value = serde_json::from_str(raw1).expect("valid health json");
+    assert_eq!(parsed["status"], "ok");
+    assert_eq!(parsed["modules"], json!(["nullcheck"]));
+    assert_eq!(parsed["security"]["sandbox"], true);
+
+    // 2. Omitted payload passes RawValue::NULL ("null") cleanly to handle_raw_held.
+    let (wire_null, _) = reg
+        .dispatch_frame_wire_held(r#"{"id":"n1","module":"nullcheck","action":"inspect"}"#)
+        .await
+        .expect("null payload ok");
+    let serialized = serde_json::to_string(&wire_null).expect("serialize");
+    let decoded: Value = serde_json::from_str(&serialized).expect("valid json");
+    assert_eq!(decoded["ok"], true);
+    assert_eq!(decoded["result"]["received"], Value::Null);
+}

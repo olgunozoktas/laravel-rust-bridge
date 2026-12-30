@@ -42,7 +42,9 @@ final class RustBridgeServiceProvider extends ServiceProvider
         });
 
         $this->app->singleton(SidecarTransport::class, function (Application $app): SidecarTransport {
-            if ($app !== $this->app && $this->sandboxMatchesRootDefaultConfig($app)) {
+            if ($app !== $this->app
+                && ! ContainerInspector::hasDistinctBinding($app, $this->app, SidecarTransport::class)
+                && $this->sandboxMatchesRootDefaultConfig($app)) {
                 return $this->app->make(SidecarTransport::class);
             }
 
@@ -65,7 +67,7 @@ final class RustBridgeServiceProvider extends ServiceProvider
 
         $this->app->singleton(CircuitBreakerTransport::class, function (Application $app): CircuitBreakerTransport {
             if ($app !== $this->app
-                && ! $this->hasDistinctSandboxSharedInstance($app, SidecarTransport::class)
+                && ! $this->hasDistinctSandboxOverride($app, SidecarTransport::class)
                 && $this->sandboxMatchesRootDefaultConfig($app)) {
                 return $this->app->make(CircuitBreakerTransport::class);
             }
@@ -250,6 +252,12 @@ final class RustBridgeServiceProvider extends ServiceProvider
         } catch (InvalidArgumentException) {
             return false;
         }
+    }
+
+    private function hasDistinctSandboxOverride(Application $sandbox, string $abstract): bool
+    {
+        return $this->hasDistinctSandboxSharedInstance($sandbox, $abstract)
+            || ContainerInspector::hasDistinctBinding($sandbox, $this->app, $abstract);
     }
 
     private function hasDistinctSandboxSharedInstance(Application $sandbox, string $abstract): bool

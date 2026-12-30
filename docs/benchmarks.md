@@ -166,6 +166,23 @@ Measured uncontended on Linux `x86_64` (PHP `8.3.6`, Rust `1.100.0 --release`, 2
 
 ---
 
+## 8. Wave 48 (`v0.16.0`) Bounded Write Buffer, Zero-Relex `RawValue`, Cached Health & Zero-Alloc Content-Type Benchmarks (Linux `x86_64`)
+
+Measured uncontended on Linux `x86_64` (PHP `8.3.6`, Rust `1.100.0 --release`, 2026-12-30):
+
+| Benchmark | Before (`v0.15.0`) | After (`v0.16.0`) | Measured Gain |
+| --- | ---: | ---: | --- |
+| **Bounded `write_buf` (`16 MiB` near-limit `Raw` frame, 30 iters, 5 warmup)** | `30,455.11 µs` (`33.27 ms` p95, `32.00 MiB` cap) | **`17,807.57 µs` (`20.28 ms` p95, `16.00 MiB` exact)** | **`1.71x` faster** · **`2.00x` less peak heap** |
+| **Bounded `write_buf` (`1 MiB` near-limit `Raw` frame, 200 iters, 20 warmup)** | `978.97 µs` (`1,264.36 µs` p95, `2.00 MiB` cap) | **`943.35 µs` (`1,210.21 µs` p95, `1.00 MiB` exact)** | **`1.04x` faster** · **`2.00x` less peak heap** |
+| **HTTP `RawValue` serialization (`64 KiB` batch, 1k iters, 100 warmup)** | `111.15 µs` (`142.11 µs` p95) | **`70.71 µs` (`110.27 µs` p95)** | **`1.57x` mean** (`1.29x` p95) |
+| **HTTP `RawValue` serialization (`512 KiB` batch, 300 iters, 30 warmup)** | `750.93 µs` (`940.74 µs` p95) | **`463.00 µs` (`548.84 µs` p95)** | **`1.62x` mean** (`1.71x` p95) |
+| **HTTP `RawValue` serialization (`4 MiB` batch, 50 iters, 10 warmup)** | `5,836.22 µs` (`6,538.56 µs` p95) | **`3,741.82 µs` (`4,018.46 µs` p95)** | **`1.56x` mean** (`1.63x` p95) |
+| **Cached `system.health` serialize (`50k` iters, 5k warmup, Rust)** | `3.230 µs` (`3.079 µs` p95, `json!()` DOM) | **`0.240 µs` (`0.224 µs` p95, `OnceLock` Raw)** | **`13.45x` mean** (`13.75x` p95) |
+| **Zero-alloc `has_conflicting_content_type` (`5M` iters)** | `196.50 ns/op` (`Option<String>`) | **`108.83 ns/op`** (**`9.19 M ops/s`**, `0 B` allocs) | **`1.81x` faster** · zero allocs |
+| **Persistent TCP `system.health` RTT (`20k` calls, 2k warmup)** | `128.48 µs` mean (`v0.15.0`) | **`120.95 µs` mean** (`99.44 µs` median, `198.17 µs` p95) | **`-5.9%` RTT** (`124.34 µs` Unix) |
+
+---
+
 ## Measurements Not Collected
 
 - **Live Redis + Laravel Horizon multi-worker throughput:** Horizon job classes and `tags()` were verified with `dispatch_sync`; live multi-worker Redis/Horizon saturation was not measured.

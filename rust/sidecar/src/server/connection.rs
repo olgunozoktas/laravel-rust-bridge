@@ -37,15 +37,31 @@ pub(super) const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// fallback frames always fit inside the wire budget.
 pub const MIN_MAX_RESPONSE_BYTES: usize = 512;
 
-/// Floors `max_response_bytes` to at least [`MIN_MAX_RESPONSE_BYTES`] (`512`, formally verified by AnTT).
+/// Hard upper ceiling on maximum serialized NDJSON response frame size (256 MiB), matching PHP
+/// `SidecarTransport::MAX_ALLOWED_RESPONSE_BYTES` and bounding per-connection memory growth.
+pub const MAX_ALLOWED_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum bounded capacity argument accepted by [`next_write_buf_capacity`] (512 MiB), guaranteeing
+/// `current_cap * 2` cannot overflow even on 32-bit targets.
+const MAX_BOUNDED_WRITE_BUF_CAP: usize = 512 * 1024 * 1024;
+
+/// Clamps `max_response_bytes` to `[MIN_MAX_RESPONSE_BYTES, MAX_ALLOWED_RESPONSE_BYTES]`
+/// (`512..=268_435_456`, formally verified by AnTT).
 ///
-/// @antt ensures: result >= 512 && result >= requested
+/// @antt ensures: result >= 512 && result <= 268435456
 #[must_use]
 pub const fn effective_max_response_bytes(requested: usize) -> usize {
-    if requested < 512 { 512 } else { requested }
+    if requested < 512 {
+        512
+    } else if requested > 268_435_456 {
+        268_435_456
+    } else {
+        requested
+    }
 }
 
 const _: () = assert!(MIN_MAX_RESPONSE_BYTES == 512);
+const _: () = assert!(MAX_ALLOWED_RESPONSE_BYTES == 268_435_456);
 
 /// Computes remaining payload byte capacity inside [`BoundedFrameWriter`] after reserving 1 byte
 /// for the trailing `\n` delimiter (formally verified by AnTT).
@@ -84,6 +100,21 @@ pub const fn next_line_buf_capacity(current_cap: usize, needed: usize, max_bytes
 }
 
 const _: () = assert!(MAX_LINE_BYTES == 4_194_304);
+
+/// Computes the next `write_buf` capacity capped at `max_cap` (`start_len + max_frame_bytes`) so
+/// serializing a near-limit response frame never triggers a 2x heap doubling allocation
+/// (formally verified by AnTT).
+///
+/// @antt requires: needed >= 1 && max_cap >= 1 && max_cap <= 536870912 && needed <= max_cap && current_cap <= max_cap
+/// @antt ensures: result >= needed && result <= max_cap
+#[must_use]
+pub const fn next_write_buf_capacity(current_cap: usize, needed: usize, max_cap: usize) -> usize {
+    let doubled = current_cap * 2;
+    let capped = if doubled > max_cap { max_cap } else { doubled };
+    if needed > capped { needed } else { capped }
+}
+
+const _: () = assert!(MAX_BOUNDED_WRITE_BUF_CAP == 536_870_912);
 
 /// Buffered reader that volatile-zeroizes consumed bytes immediately and scrubs its entire fixed
 /// heap buffer on [`Drop`] whenever sidecar shared-secret authentication is enabled.
@@ -935,6 +966,23 @@ impl io::Write for BoundedFrameWriter<'_> {
                 "serialized response exceeds max_response_bytes",
             ));
         }
+        let needed = self.buf.len().saturating_add(data.len());
+        if needed > self.buf.capacity() {
+            let max_cap = self.start_len.saturating_add(self.max_frame_bytes);
+            // Reserve 1 extra byte for the trailing '\n' when growing near `max_cap` so the final
+            // push(b'\n') never triggers a second allocation or 2x Vec doubling.
+            let needed_with_nl = needed.saturating_add(1).min(max_cap);
+            let target_cap = if needed_with_nl <= max_cap
+                && self.buf.capacity() <= max_cap
+                && max_cap <= MAX_BOUNDED_WRITE_BUF_CAP
+            {
+                next_write_buf_capacity(self.buf.capacity(), needed_with_nl, max_cap)
+            } else {
+                needed_with_nl
+            };
+            self.buf
+                .reserve_exact(target_cap.saturating_sub(self.buf.len()));
+        }
         self.buf.extend_from_slice(data);
         Ok(data.len())
     }
@@ -942,6 +990,13 @@ impl io::Write for BoundedFrameWriter<'_> {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+fn push_frame_newline(write_buf: &mut Vec<u8>) {
+    if write_buf.len() == write_buf.capacity() {
+        write_buf.reserve_exact(1);
+    }
+    write_buf.push(b'\n');
 }
 
 fn append_response(
@@ -957,7 +1012,33 @@ pub(super) fn append_wire_response(
     response: &WireResponse,
     max_response_bytes: usize,
 ) -> io::Result<bool> {
-    append_serializable_response(write_buf, response.id(), response, max_response_bytes)
+    let effective_limit = effective_max_response_bytes(max_response_bytes);
+    if let WireResponse::Raw(raw) = response {
+        // Exact JSON envelope overhead for `{"id":"","ok":true,"result":}\n` is 30 bytes.
+        const RAW_ENVELOPE_OVERHEAD: usize = 30;
+        let payload_len = raw.result.get().len();
+        let min_frame_bytes = RAW_ENVELOPE_OVERHEAD
+            .saturating_add(raw.id.len())
+            .saturating_add(payload_len);
+        // Only pre-reserve when the frame can fit within `effective_limit`; oversized frames fail
+        // immediately in `BoundedFrameWriter::write` without allocating a throwaway buffer.
+        if min_frame_bytes <= effective_limit {
+            let id_escaped_upper = if raw.id.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+                raw.id.len()
+            } else {
+                raw.id.len().saturating_mul(6)
+            };
+            let exact_upper = RAW_ENVELOPE_OVERHEAD
+                .saturating_add(id_escaped_upper)
+                .saturating_add(payload_len)
+                .min(effective_limit);
+            let target_len = write_buf.len().saturating_add(exact_upper);
+            if target_len > write_buf.capacity() {
+                write_buf.reserve_exact(exact_upper);
+            }
+        }
+    }
+    append_serializable_response(write_buf, response.id(), response, effective_limit)
 }
 
 /// Appends one NDJSON response frame into `write_buf` within `max_response_bytes`.
@@ -980,7 +1061,7 @@ fn append_serializable_response<T: serde::Serialize>(
 
     match serde_json::to_writer(&mut writer, response) {
         Ok(()) => {
-            write_buf.push(b'\n');
+            push_frame_newline(write_buf);
             Ok(false)
         }
         Err(error) => {
@@ -1010,7 +1091,7 @@ fn append_serializable_response<T: serde::Serialize>(
                         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
                     used_empty_id_fallback = true;
                 }
-                write_buf.push(b'\n');
+                push_frame_newline(write_buf);
                 Ok(used_empty_id_fallback)
             } else {
                 Err(io::Error::new(io::ErrorKind::InvalidData, error))

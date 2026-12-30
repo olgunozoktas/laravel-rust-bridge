@@ -54,7 +54,9 @@ VARIABLES
     rootDelegatedBreaker,
     matchingSandboxStage,
     \* Octane sandbox-bound SidecarTransport::class override under circuit_breaker.enabled = true (F1):
-    sandboxInnerOverrideState,
+    sandboxInnerOverrideState, sandboxLazyOverrideState,
+    \* Octane sandbox lazy singleton()/bind() override isolation (Wave 48 #3):
+    sandboxLazyOverrideState,
     \* Diagnostic violation latches
     reusedDirtyOrHalfClosed,
     staleShortTimeoutObserved,
@@ -65,7 +67,8 @@ VARIABLES
     siblingSandboxDisconnected,
     matchingSandboxBreakerReset,
     tenantOverrideSharedRoot,
-    innerOverrideDelegatedToRoot
+    innerOverrideDelegatedToRoot,
+    lazyOverrideDelegatedToRoot
 
 vars == <<
     step, sockState, phpFeofFlag, sockTimeout, timeoutDirty,
@@ -73,11 +76,11 @@ vars == <<
     deadlineRem, circuitState, workerStopping,
     rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
     rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
-    rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState,
+    rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState, sandboxLazyOverrideState,
     reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
     circuitTrippedOnIdleFin, eintrFailedPrematurely,
     sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-    matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+    matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
 >>
 
 TypeOK ==
@@ -104,6 +107,7 @@ TypeOK ==
     /\ rootDelegatedBreaker \in {"closed", "open"}
     /\ matchingSandboxStage \in {"init", "req1_failed", "req1_terminated", "req2_checked"}
     /\ sandboxInnerOverrideState \in {"none", "wrapped_open", "closed"}
+    /\ sandboxLazyOverrideState \in {"none", "isolated_open", "closed"}
     /\ reusedDirtyOrHalfClosed \in BOOLEAN
     /\ staleShortTimeoutObserved \in BOOLEAN
     /\ circuitTrippedOnIdleFin \in BOOLEAN
@@ -114,6 +118,7 @@ TypeOK ==
     /\ matchingSandboxBreakerReset \in BOOLEAN
     /\ tenantOverrideSharedRoot \in BOOLEAN
     /\ innerOverrideDelegatedToRoot \in BOOLEAN
+    /\ lazyOverrideDelegatedToRoot \in BOOLEAN
 
 Init ==
     /\ step = 0
@@ -139,6 +144,7 @@ Init ==
     /\ rootDelegatedBreaker = "closed"
     /\ matchingSandboxStage = "init"
     /\ sandboxInnerOverrideState = "none"
+    /\ sandboxLazyOverrideState = "none"
     /\ reusedDirtyOrHalfClosed = FALSE
     /\ staleShortTimeoutObserved = FALSE
     /\ circuitTrippedOnIdleFin = FALSE
@@ -149,6 +155,7 @@ Init ==
     /\ matchingSandboxBreakerReset = FALSE
     /\ tenantOverrideSharedRoot = FALSE
     /\ innerOverrideDelegatedToRoot = FALSE
+    /\ lazyOverrideDelegatedToRoot = FALSE
 
 \* Environment: sidecar idle_timeout sends TCP FIN while PHP worker is idle between requests.
 ServerIdleTimeoutFin ==
@@ -165,11 +172,11 @@ ServerIdleTimeoutFin ==
         serverExecutedCount, eintrSeen, deadlineRem, circuitState,
         workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
         rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
-        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState,
+        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState, sandboxLazyOverrideState,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* Environment: peer pushes unexpected trailing bytes onto idle socket.
@@ -185,11 +192,11 @@ ServerInjectTrailingBytes ==
         serverExecutedCount, eintrSeen, deadlineRem, circuitState,
         workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
         rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
-        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState,
+        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState, sandboxLazyOverrideState,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* Client begins an RPC (either non-idempotent POST or idempotent GET).
@@ -209,11 +216,11 @@ StartCall(isIdem) ==
         sockState, phpFeofFlag, sockTimeout, timeoutDirty, circuitState,
         workerStopping, rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
         rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
-        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState,
+        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState, sandboxLazyOverrideState,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* SidecarTransport::connect(&$reused): probe existing stream via unread_bytes + non-blocking STREAM_PEEK.
@@ -263,10 +270,10 @@ ConnectOrReuse ==
         circuitState, workerStopping,
         rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
         rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
-        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState,
+        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState, sandboxLazyOverrideState,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* Multi-chunk write or EINTR tightens socket timeout to remaining deadline.
@@ -301,10 +308,10 @@ WriteChunkAndTighten ==
         idempotent, reused, workerStopping,
         rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
         rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
-        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState,
+        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState, sandboxLazyOverrideState,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* EINTR arrives during blocking fwrite() or fgets() while deadline budget remains.
@@ -335,10 +342,10 @@ EintrInterrupt ==
         idempotent, reused, serverExecutedCount, workerStopping,
         rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
         rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
-        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState,
+        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState, sandboxLazyOverrideState,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved, circuitTrippedOnIdleFin,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* Mid-flight disconnect AFTER server already executed the RPC on a reused socket.
@@ -373,11 +380,11 @@ MidFlightDropAfterServerExec ==
         workerStopping,
         rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
         rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
-        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState,
+        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState, sandboxLazyOverrideState,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* Normal reply received; `finally` restores full read timeout whenever timeoutDirty is TRUE.
@@ -394,11 +401,11 @@ CompleteReply ==
         eintrSeen, deadlineRem, circuitState, workerStopping,
         rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
         rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
-        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState,
+        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState, sandboxLazyOverrideState,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* Octane Sandbox A overrides named sidecar `billing` to Tenant A (config differs from root).
@@ -429,11 +436,11 @@ SandboxAResolveNamedSidecar ==
         serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
         sandboxBTransport, sandboxBObservedEndpoint,
         rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
-        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState,
+        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState, sandboxLazyOverrideState,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* Octane Sandbox A overrides default sidecar (`rust_bridge.sidecar`) to Tenant A.
@@ -458,11 +465,11 @@ SandboxAResolveDefaultSidecar ==
         serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
         rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
         sandboxBDefaultObserved,
-        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState,
+        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState, sandboxLazyOverrideState,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* Octane Sandbox A binds a distinct inner `SidecarTransport::class` while `circuit_breaker.enabled = true`
@@ -489,18 +496,49 @@ SandboxBindInnerUnderCircuitBreaker ==
         serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
         rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
         rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
-        rootDelegatedBreaker, matchingSandboxStage,
+        rootDelegatedBreaker, matchingSandboxStage, sandboxLazyOverrideState,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, lazyOverrideDelegatedToRoot
+        >>
+
+
+\* Octane Sandbox A registers a lazy singleton()/bind() transport override without resolving it first (Wave 48 #3).
+SandboxLazyBindingOverride ==
+    /\ step < MAX_STEPS
+    /\ phase = "idle"
+    /\ ~workerStopping
+    /\ sandboxLazyOverrideState = "none"
+    /\ step' = step + 1
+    /\ IF MODEL_MODE = "buggy-octane-lazy-override"
+       THEN
+            \* Buggy: SidecarManager & RustBridgeServiceProvider only check sharedInstance(), miss lazy bindings,
+            \* and delegate back to root's default transport!
+            /\ lazyOverrideDelegatedToRoot' = TRUE
+            /\ UNCHANGED sandboxLazyOverrideState
+       ELSE
+            \* Fixed: ContainerInspector::hasDistinctBinding() detects lazy singleton()/bind()/extend() overrides
+            \* and isolates the resolved tenant transport in the sandbox!
+            /\ sandboxLazyOverrideState' = "isolated_open"
+            /\ UNCHANGED lazyOverrideDelegatedToRoot
+    /\ UNCHANGED <<
+        sockState, phpFeofFlag, sockTimeout, timeoutDirty, phase, idempotent, reused,
+        serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
+        rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
+        rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
+        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState,
+        reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
+        circuitTrippedOnIdleFin, eintrFailedPrematurely,
+        sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
         >>
 
 \* Octane RequestTerminated for Sandbox A disconnects ONLY Sandbox A (never sibling Sandbox B or root).
 OctaneRequestTerminatedSandboxA ==
     /\ step < MAX_STEPS
     /\ phase = "idle"
-    /\ (sandboxATransport = "tenantA_open" \/ sandboxADefaultTransport = "tenantA_open" \/ sandboxInnerOverrideState = "wrapped_open")
+    /\ (sandboxATransport = "tenantA_open" \/ sandboxADefaultTransport = "tenantA_open" \/ sandboxInnerOverrideState = "wrapped_open" \/ sandboxLazyOverrideState = "isolated_open")
     /\ step' = step + 1
     /\ sandboxATransport' = IF sandboxATransport = "tenantA_open" THEN "closed" ELSE sandboxATransport
     /\ sandboxADefaultTransport' =
@@ -509,6 +547,8 @@ OctaneRequestTerminatedSandboxA ==
         ELSE sandboxADefaultTransport
     /\ sandboxInnerOverrideState' =
         IF sandboxInnerOverrideState = "wrapped_open" THEN "closed" ELSE sandboxInnerOverrideState
+    /\ sandboxLazyOverrideState' =
+        IF sandboxLazyOverrideState = "isolated_open" THEN "closed" ELSE sandboxLazyOverrideState
     /\ IF MODEL_MODE = "buggy-sibling-sandbox-flush" /\ sandboxBTransport = "tenantB_open"
        THEN
             \* Buggy: BridgeManager::flushResolvedModules($sandboxA) checked $sandbox !== $this->app,
@@ -526,7 +566,7 @@ OctaneRequestTerminatedSandboxA ==
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* Octane Sandbox B resolves named sidecar `billing` (configured for Tenant B).
@@ -550,11 +590,11 @@ SandboxBResolveNamedSidecar ==
         serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
         rootNamedEndpoint, sandboxATransport,
         rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
-        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState,
+        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState, sandboxLazyOverrideState,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* Octane Sandbox B resolves default sidecar (`rust_bridge.sidecar`, configured for Tenant B).
@@ -577,11 +617,11 @@ SandboxBResolveDefaultSidecar ==
         serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
         rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
         rootDefaultEndpoint, sandboxADefaultTransport,
-        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState,
+        rootDelegatedBreaker, matchingSandboxStage, sandboxInnerOverrideState, sandboxLazyOverrideState,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         sandboxCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* Single-tenant Octane Request 1 (identical config to root) hits transport failure and trips shared root breaker.
@@ -606,11 +646,11 @@ MatchingSandboxReq1Fail ==
         serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
         rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
         rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
-        sandboxInnerOverrideState,
+        sandboxInnerOverrideState, sandboxLazyOverrideState,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* Octane RequestTerminated for single-tenant Request 1 leaves root's shared transport and breaker intact.
@@ -625,11 +665,11 @@ MatchingSandboxReq1Terminated ==
         serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
         rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
         rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
-        rootDelegatedBreaker, sandboxInnerOverrideState,
+        rootDelegatedBreaker, sandboxInnerOverrideState, sandboxLazyOverrideState,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* Single-tenant Octane Request 2 (identical config to root) MUST observe root's open breaker.
@@ -646,11 +686,11 @@ MatchingSandboxReq2Check ==
         serverExecutedCount, eintrSeen, deadlineRem, circuitState, workerStopping,
         rootNamedEndpoint, sandboxATransport, sandboxBTransport, sandboxBObservedEndpoint,
         rootDefaultEndpoint, sandboxADefaultTransport, sandboxBDefaultObserved,
-        rootDelegatedBreaker, sandboxInnerOverrideState,
+        rootDelegatedBreaker, sandboxInnerOverrideState, sandboxLazyOverrideState,
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 \* Octane WorkerStopping event tears down all cached persistent sockets (root + sandboxes).
@@ -661,7 +701,7 @@ OctaneWorkerStopping ==
     /\ step' = step + 1
     /\ workerStopping' = TRUE
     /\ IF MODEL_MODE = "buggy-octane-no-disconnect"
-       THEN UNCHANGED <<sockState, phpFeofFlag, sockTimeout, timeoutDirty, sandboxATransport, sandboxBTransport, sandboxADefaultTransport, sandboxInnerOverrideState>>
+       THEN UNCHANGED <<sockState, phpFeofFlag, sockTimeout, timeoutDirty, sandboxATransport, sandboxBTransport, sandboxADefaultTransport, sandboxInnerOverrideState, sandboxLazyOverrideState>>
        ELSE
             /\ sockState' = "closed"
             /\ phpFeofFlag' = FALSE
@@ -675,6 +715,8 @@ OctaneWorkerStopping ==
                 ELSE sandboxADefaultTransport
             /\ sandboxInnerOverrideState' =
                 IF sandboxInnerOverrideState = "wrapped_open" THEN "closed" ELSE sandboxInnerOverrideState
+            /\ sandboxLazyOverrideState' =
+                IF sandboxLazyOverrideState = "isolated_open" THEN "closed" ELSE sandboxLazyOverrideState
     /\ UNCHANGED <<
         phase, idempotent, reused, serverExecutedCount, eintrSeen,
         deadlineRem, circuitState, rootNamedEndpoint, sandboxBObservedEndpoint,
@@ -683,7 +725,7 @@ OctaneWorkerStopping ==
         reusedDirtyOrHalfClosed, staleShortTimeoutObserved,
         circuitTrippedOnIdleFin, eintrFailedPrematurely,
         sandboxCrossTenantPoisoned, defaultCrossTenantPoisoned, siblingSandboxDisconnected,
-        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot
+        matchingSandboxBreakerReset, tenantOverrideSharedRoot, innerOverrideDelegatedToRoot, lazyOverrideDelegatedToRoot
         >>
 
 Done ==
@@ -703,6 +745,7 @@ Next ==
     \/ SandboxAResolveNamedSidecar
     \/ SandboxAResolveDefaultSidecar
     \/ SandboxBindInnerUnderCircuitBreaker
+    \/ SandboxLazyBindingOverride
     \/ OctaneRequestTerminatedSandboxA
     \/ SandboxBResolveNamedSidecar
     \/ SandboxBResolveDefaultSidecar
@@ -747,6 +790,8 @@ NoTenantOverrideSharingRoot == ~tenantOverrideSharedRoot
 
 NoInnerOverrideBypassUnderCircuitBreaker == ~innerOverrideDelegatedToRoot
 
+NoLazyOverrideBypassToRoot == ~lazyOverrideDelegatedToRoot
+
 WorkerStoppingClosesSocket ==
     workerStopping => (
         sockState = "closed"
@@ -754,6 +799,7 @@ WorkerStoppingClosesSocket ==
         /\ sandboxBTransport /= "tenantB_open"
         /\ sandboxADefaultTransport /= "tenantA_open"
         /\ sandboxInnerOverrideState /= "wrapped_open"
+        /\ sandboxLazyOverrideState /= "isolated_open"
     )
 
 =============================================================================

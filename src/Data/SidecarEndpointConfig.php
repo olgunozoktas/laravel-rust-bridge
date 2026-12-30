@@ -42,21 +42,26 @@ final readonly class SidecarEndpointConfig implements JsonSerializable
         PipelinedExchange::validateTimeoutSeconds($this->readTimeoutSeconds, 'Sidecar readTimeoutSeconds');
         PipelinedExchange::validateTimeoutSeconds($this->circuitBreakerCooldownSeconds, 'Sidecar circuitBreakerCooldownSeconds');
 
-        if ($this->maxResponseBytes < SidecarTransport::MIN_MAX_RESPONSE_BYTES) {
+        if ($this->maxResponseBytes < SidecarTransport::MIN_MAX_RESPONSE_BYTES || $this->maxResponseBytes > SidecarTransport::MAX_ALLOWED_RESPONSE_BYTES) {
             throw new InvalidArgumentException(sprintf(
-                'Sidecar maxResponseBytes must be >= %d.',
+                'Sidecar maxResponseBytes must be between %d and %d.',
                 SidecarTransport::MIN_MAX_RESPONSE_BYTES,
+                SidecarTransport::MAX_ALLOWED_RESPONSE_BYTES,
             ));
         }
 
-        if ($this->maxBatchCalls < 1) {
-            throw new InvalidArgumentException('Sidecar maxBatchCalls must be >= 1.');
+        if ($this->maxBatchCalls < 1 || $this->maxBatchCalls > SidecarTransport::MAX_ALLOWED_BATCH_CALLS) {
+            throw new InvalidArgumentException(sprintf(
+                'Sidecar maxBatchCalls must be between 1 and %d.',
+                SidecarTransport::MAX_ALLOWED_BATCH_CALLS,
+            ));
         }
 
-        if ($this->maxBatchResponseBytes < SidecarTransport::MIN_MAX_RESPONSE_BYTES) {
+        if ($this->maxBatchResponseBytes < SidecarTransport::MIN_MAX_RESPONSE_BYTES || $this->maxBatchResponseBytes > SidecarTransport::MAX_ALLOWED_BATCH_RESPONSE_BYTES) {
             throw new InvalidArgumentException(sprintf(
-                'Sidecar maxBatchResponseBytes must be >= %d.',
+                'Sidecar maxBatchResponseBytes must be between %d and %d.',
                 SidecarTransport::MIN_MAX_RESPONSE_BYTES,
+                SidecarTransport::MAX_ALLOWED_BATCH_RESPONSE_BYTES,
             ));
         }
     }

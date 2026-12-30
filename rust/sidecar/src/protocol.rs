@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -11,10 +11,6 @@ use serde_json::{Value, json};
 
 use crate::auth::AuthGuard;
 use crate::module::{ReplyHold, SidecarModule};
-
-/// Reusable raw JSON `"null"` literal avoiding per-call parsing/allocation when `payload` is omitted.
-static NULL_RAW_PAYLOAD: LazyLock<Box<RawValue>> =
-    LazyLock::new(|| RawValue::from_string("null".to_owned()).expect("valid JSON null literal"));
 
 /// Protocol contract version verified by PHP's `SidecarTransport`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -199,6 +195,7 @@ pub struct ModuleRegistry {
     modules: BTreeMap<&'static str, Arc<dyn SidecarModule>>,
     auth: AuthGuard,
     security_summary: Value,
+    health_result: OnceLock<Box<RawValue>>,
 }
 
 impl ModuleRegistry {
@@ -208,12 +205,14 @@ impl ModuleRegistry {
             modules: BTreeMap::new(),
             auth,
             security_summary,
+            health_result: OnceLock::new(),
         }
     }
 
     /// Registers a [`SidecarModule`] under its declared name.
     pub fn register<M: SidecarModule + 'static>(mut self, module: M) -> Self {
         self.modules.insert(module.name(), Arc::new(module));
+        let _ = self.health_result.take();
         self
     }
 
@@ -321,8 +320,12 @@ impl ModuleRegistry {
         let action = envelope.action.as_ref();
 
         if module_name == "system" && action == "health" {
-            return Ok(PreparedWireDispatch::Immediate(WireResponse::Value(
-                self.health_response(id),
+            return Ok(PreparedWireDispatch::Immediate(WireResponse::Raw(
+                RawRpcResponse {
+                    id,
+                    ok: true,
+                    result: self.health_raw_result().to_owned(),
+                },
             )));
         }
 
@@ -369,7 +372,7 @@ impl ModuleRegistry {
             return Ok((resp, None));
         };
 
-        let raw_payload: &RawValue = payload.as_deref().unwrap_or(&NULL_RAW_PAYLOAD);
+        let raw_payload: &RawValue = payload.as_deref().unwrap_or(RawValue::NULL);
 
         if let Some(raw_fut) = module.handle_raw_held(&action, raw_payload) {
             let (result, hold) = raw_fut.await;
@@ -407,7 +410,7 @@ impl ModuleRegistry {
         self.execute_prepared_wire_dispatch(prepared).await
     }
 
-    fn health_response(&self, id: String) -> RpcResponse {
+    fn build_health_payload(&self) -> Value {
         let module_names: Vec<&str> = self.modules.keys().copied().collect();
         let actions: BTreeMap<&str, &[&str]> = self
             .modules
@@ -415,18 +418,29 @@ impl ModuleRegistry {
             .map(|(&name, module)| (name, module.actions()))
             .collect();
 
-        RpcResponse::ok(
-            id,
-            json!({
-                "status": "ok",
-                "protocol_version": PROTOCOL_VERSION,
-                "sidecar_version": env!("CARGO_PKG_VERSION"),
-                "auth_enabled": self.auth.is_enabled(),
-                "modules": module_names,
-                "actions": actions,
-                "security": self.security_summary,
-            }),
-        )
+        json!({
+            "status": "ok",
+            "protocol_version": PROTOCOL_VERSION,
+            "sidecar_version": env!("CARGO_PKG_VERSION"),
+            "auth_enabled": self.auth.is_enabled(),
+            "modules": module_names,
+            "actions": actions,
+            "security": self.security_summary,
+        })
+    }
+
+    fn health_raw_result(&self) -> &RawValue {
+        self.health_result
+            .get_or_init(|| {
+                let payload = self.build_health_payload();
+                serde_json::value::to_raw_value(&payload)
+                    .expect("static system.health payload must serialize to valid JSON")
+            })
+            .as_ref()
+    }
+
+    fn health_response(&self, id: String) -> RpcResponse {
+        RpcResponse::ok(id, self.build_health_payload())
     }
 
     /// Runs an authenticated request: the built-in health action, or the registered module.

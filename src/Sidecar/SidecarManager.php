@@ -152,7 +152,7 @@ final class SidecarManager
 
         if ($container !== $this->app) {
             if ($name === 'default') {
-                $sandboxOverride = $this->resolveDistinctSandboxTransport($container, SidecarTransportInterface::class);
+                $sandboxOverride = $this->resolveDistinctSandboxSharedTransport($container, SidecarTransportInterface::class);
                 if ($sandboxOverride !== null) {
                     return $sandboxOverride;
                 }
@@ -163,6 +163,18 @@ final class SidecarManager
                 return $sandboxMap[$name];
             }
 
+            if ($name === 'default' && ContainerInspector::hasDistinctBinding($container, $this->app, SidecarTransportInterface::class)) {
+                $resolved = $container->make(SidecarTransportInterface::class);
+                if ($resolved instanceof SidecarTransportInterface) {
+                    if (ContainerInspector::sharedInstance($container, SidecarTransportInterface::class) !== $resolved) {
+                        $sandboxMap[$name] = $resolved;
+                        $this->sandboxTransports[$container] = $sandboxMap;
+                    }
+
+                    return $resolved;
+                }
+            }
+
             $sandboxConfig = $this->resolveConfig($name, $container);
             if ($name === 'default') {
                 $concreteAbstract = $sandboxConfig->circuitBreakerEnabled
@@ -170,12 +182,18 @@ final class SidecarManager
                     : SidecarTransport::class;
                 $concreteOverride = $this->resolveDistinctSandboxTransport($container, $concreteAbstract);
                 if ($concreteOverride !== null) {
+                    if (ContainerInspector::sharedInstance($container, $concreteAbstract) !== $concreteOverride) {
+                        $sandboxMap[$name] = $concreteOverride;
+                        $this->sandboxTransports[$container] = $sandboxMap;
+                    }
+
                     return $concreteOverride;
                 }
 
                 // Decorator: when circuit_breaker.enabled = true and a sandbox overrides SidecarTransport::class
-                // directly without overriding CircuitBreakerTransport::class, wrap that sandbox inner transport in
-                // a sandbox-scoped CircuitBreakerTransport instead of delegating back to root.
+                // directly (via instance(), singleton(), bind(), or extend()) without overriding
+                // CircuitBreakerTransport::class, wrap that sandbox inner transport in a sandbox-scoped
+                // CircuitBreakerTransport instead of delegating back to root.
                 if ($sandboxConfig->circuitBreakerEnabled) {
                     $innerOverride = $this->resolveDistinctSandboxTransport($container, SidecarTransport::class);
                     if ($innerOverride !== null) {
@@ -261,7 +279,7 @@ final class SidecarManager
         return $active instanceof Application ? $active : $this->app;
     }
 
-    private function resolveDistinctSandboxTransport(Application $sandbox, string $abstract): ?SidecarTransportInterface
+    private function resolveDistinctSandboxSharedTransport(Application $sandbox, string $abstract): ?SidecarTransportInterface
     {
         $sandboxInstance = ContainerInspector::sharedInstance($sandbox, $abstract);
         if (! $sandboxInstance instanceof SidecarTransportInterface) {
@@ -271,6 +289,22 @@ final class SidecarManager
         $rootInstance = ContainerInspector::sharedInstance($this->app, $abstract);
 
         return $sandboxInstance !== $rootInstance ? $sandboxInstance : null;
+    }
+
+    private function resolveDistinctSandboxTransport(Application $sandbox, string $abstract): ?SidecarTransportInterface
+    {
+        $shared = $this->resolveDistinctSandboxSharedTransport($sandbox, $abstract);
+        if ($shared !== null) {
+            return $shared;
+        }
+
+        if (! ContainerInspector::hasDistinctBinding($sandbox, $this->app, $abstract)) {
+            return null;
+        }
+
+        $resolved = $sandbox->make($abstract);
+
+        return $resolved instanceof SidecarTransportInterface ? $resolved : null;
     }
 
     private function buildTransport(SidecarEndpointConfig $config): SidecarPipelineInterface
