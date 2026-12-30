@@ -20,8 +20,10 @@ final readonly class HttpBatchResponse
         public string $url,
         #[\SensitiveParameter]
         public array $headers,
+        #[\SensitiveParameter]
         public ?string $body,
         public ?string $errorKind,
+        #[\SensitiveParameter]
         public ?string $errorMessage,
         public float $durationMs,
         #[\SensitiveParameter]
@@ -104,7 +106,7 @@ final readonly class HttpBatchResponse
     }
 
     /**
-     * Redacts URL credentials and sensitive response header values in dumps, logs, and error trackers.
+     * Redacts URL credentials, sensitive response header values, and response bodies in dumps, logs, and error trackers.
      *
      * @return array<string, mixed>
      */
@@ -131,7 +133,7 @@ final readonly class HttpBatchResponse
             'url' => HttpBatchRequest::redactUrlCredentials($this->url),
             'headers' => $redactedHeaders,
             'headerValues' => $redactedHeaderValues,
-            'body' => $this->body,
+            'body' => $this->body !== null ? '[REDACTED]' : null,
             'errorKind' => $this->errorKind,
             'errorMessage' => $this->errorMessage !== null
                 ? HttpBatchRequest::redactUrlCredentials($this->errorMessage)

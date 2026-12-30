@@ -1514,3 +1514,96 @@ async fn v0150_single_pass_raw_dispatch_and_invalid_data_flushes_structured_erro
     assert_eq!(r3["ok"], true);
     assert_eq!(r3["result"]["echo"]["n"], 99);
 }
+
+#[test]
+fn v0160_wave48_write_buf_no_doubling_and_max_response_ceiling() {
+    use super::connection::append_wire_response;
+    use crate::protocol::{RawRpcResponse, RpcResponse, WireResponse};
+    use serde_json::value::RawValue;
+
+    // 1. effective_max_response_bytes enforces BOTH lower (512) and upper (256 MiB) ceilings.
+    assert_eq!(effective_max_response_bytes(0), MIN_MAX_RESPONSE_BYTES);
+    assert_eq!(
+        effective_max_response_bytes(MAX_ALLOWED_RESPONSE_BYTES),
+        MAX_ALLOWED_RESPONSE_BYTES
+    );
+    assert_eq!(
+        effective_max_response_bytes(MAX_ALLOWED_RESPONSE_BYTES + 1),
+        MAX_ALLOWED_RESPONSE_BYTES
+    );
+    assert_eq!(
+        effective_max_response_bytes(usize::MAX),
+        MAX_ALLOWED_RESPONSE_BYTES
+    );
+
+    // 2. next_write_buf_capacity never exceeds max_cap even when current_cap * 2 would double past it.
+    assert_eq!(next_write_buf_capacity(4096, 4097, 1_048_576), 8192);
+    assert_eq!(
+        next_write_buf_capacity(12 * 1024 * 1024, 16 * 1024 * 1024, 16 * 1024 * 1024),
+        16 * 1024 * 1024
+    );
+    assert_eq!(
+        next_write_buf_capacity(16 * 1024 * 1024 - 1, 16 * 1024 * 1024, 16 * 1024 * 1024),
+        16 * 1024 * 1024
+    );
+
+    // 3. WireResponse::Raw near max_frame_bytes pre-reserves exact upper bound without 2x doubling.
+    let limit = 1_048_576usize; // 1 MiB
+    let id = "r42".to_owned();
+    // Overhead `{"id":"r42","ok":true,"result":}\n` = 30 + 3 = 33 bytes.
+    // Raw JSON string `"aaaa..."` has 2 quotes + payload chars -> exact fit = limit bytes.
+    let payload_chars = limit - 33 - 2;
+    let raw_json = format!("\"{}\"", "a".repeat(payload_chars));
+    let raw_val = RawValue::from_string(raw_json).expect("valid raw json");
+    let wire = WireResponse::Raw(RawRpcResponse {
+        id,
+        ok: true,
+        result: raw_val,
+    });
+
+    let mut write_buf = Vec::with_capacity(4096);
+    let fallback = append_wire_response(&mut write_buf, &wire, limit).expect("exact-fit raw frame");
+    assert!(!fallback);
+    assert_eq!(write_buf.len(), limit);
+    assert_eq!(
+        write_buf.capacity(),
+        limit,
+        "write_buf must fit in exact capacity without 2x doubling (cap={})",
+        write_buf.capacity()
+    );
+
+    // 4. WireResponse::Value near max_frame_bytes also stays strictly <= start_len + max_frame_bytes.
+    let value_resp = WireResponse::Value(RpcResponse::ok(
+        "r43".to_owned(),
+        serde_json::json!({ "blob": "b".repeat(limit - 128) }),
+    ));
+    let mut val_buf = Vec::with_capacity(4096);
+    let start_len = 64usize;
+    val_buf.resize(start_len, b' ');
+    let fallback_val =
+        append_wire_response(&mut val_buf, &value_resp, limit).expect("value frame fits");
+    assert!(!fallback_val);
+    assert!(
+        val_buf.capacity() <= start_len + limit,
+        "value write_buf doubled past start_len + limit: cap={}, max={}",
+        val_buf.capacity(),
+        start_len + limit
+    );
+
+    // 5. Oversized WireResponse::Raw skips pre-reservation and emits RESPONSE_TOO_LARGE without growing to 2 MiB.
+    let oversized_raw = RawValue::from_string(format!("\"{}\"", "z".repeat(limit + 1024))).unwrap();
+    let oversized_wire = WireResponse::Raw(RawRpcResponse {
+        id: "r44".to_owned(),
+        ok: true,
+        result: oversized_raw,
+    });
+    let mut small_buf = Vec::with_capacity(4096);
+    let _ = append_wire_response(&mut small_buf, &oversized_wire, limit).expect("fallback ok");
+    assert_eq!(
+        small_buf.capacity(),
+        4096,
+        "oversized Raw response must not pre-allocate 1 MiB throwaway buffer"
+    );
+    let decoded: serde_json::Value = serde_json::from_slice(&small_buf).expect("valid error json");
+    assert_eq!(decoded["error"]["code"], "RESPONSE_TOO_LARGE");
+}

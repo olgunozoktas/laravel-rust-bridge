@@ -17,12 +17,12 @@ use crate::protocol::ModuleRegistry;
 mod connection;
 
 use connection::handle_connection_with_limit;
+pub use connection::{
+    MAX_ALLOWED_RESPONSE_BYTES, MIN_MAX_RESPONSE_BYTES, bounded_frame_remaining_capacity,
+    effective_max_response_bytes, effective_write_timeout_ms, next_write_buf_capacity,
+};
 #[cfg(test)]
 use connection::{MAX_CONSECUTIVE_BLANK_LINES, handle_connection};
-pub use connection::{
-    MIN_MAX_RESPONSE_BYTES, bounded_frame_remaining_capacity, effective_max_response_bytes,
-    effective_write_timeout_ms,
-};
 
 /// Process-wide lock serializing `libc::umask(0o177)` around `UnixListener::bind`.
 #[cfg(unix)]

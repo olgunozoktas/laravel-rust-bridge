@@ -9,6 +9,8 @@ use JsonException;
 
 final readonly class HttpBatchRequest
 {
+    private const CONTROL_OR_WHITESPACE = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F \x7F";
+
     /**
      * @param  array<string, string>  $headers
      */
@@ -103,7 +105,7 @@ final readonly class HttpBatchRequest
     }
 
     /**
-     * Redacts URL credentials and sensitive header values in dumps, logs, and error trackers.
+     * Redacts URL credentials, sensitive header values, and request bodies in dumps, logs, and error trackers.
      *
      * @return array<string, mixed>
      */
@@ -120,7 +122,7 @@ final readonly class HttpBatchRequest
             'url' => self::redactUrlCredentials($this->url),
             'method' => $this->method,
             'headers' => $redactedHeaders,
-            'body' => $this->body,
+            'body' => $this->body !== null ? '[REDACTED]' : null,
             'contentType' => $this->contentType,
             'timeoutMs' => $this->timeoutMs,
         ];
@@ -174,24 +176,49 @@ final readonly class HttpBatchRequest
             $segment = substr($result, $authStart, $segmentEnd - $authStart);
             $segmentLen = strlen($segment);
 
-            $delimRel = strcspn($segment, "/?# \t\r\n\0\x0B\x0C");
+            $tokenEndRel = strcspn($segment, self::CONTROL_OR_WHITESPACE);
+            $delimRel = strcspn($segment, '/?#'.self::CONTROL_OR_WHITESPACE);
             $authority = substr($segment, 0, $delimRel);
             $atRel = strrpos($authority, '@');
 
-            // Detect embedded CR/LF splitting userinfo (e.g. `https://alice:pa\r\nss@example.com/v1`,
-            // `https://alice:p@ss\r\nword@example.com/v1`, or `https://alice:8080\r\npw@example.com/v1`)
-            // without crossing into unrelated multiline prose like `\ncontact ops@example.com`.
-            $crlfAtRel = false;
-            if ($delimRel < $segmentLen && ($segment[$delimRel] === "\r" || $segment[$delimRel] === "\n")) {
-                $contEnd = self::crlfAuthorityContinuationEnd($segment, $delimRel, $segmentLen);
-                if ($contEnd !== null) {
-                    $crlfAtRel = strrpos(substr($segment, 0, $contEnd), '@');
+            // Mirror Rust `policy.rs`: before accepting `@parse_url()` or the first whitespace boundary
+            // as credential-free, detect whitespace/control-char/CRLF-split authority continuations
+            // containing `@` (e.g. `https://alice:8080 pw@example.com/v1`,
+            // `https://alice:8080 /secret@example.com/v1`, `https://alice:pa \r\nss@example.com/v1`,
+            // `https://alice:8080 \nss@example.com/v1`) without crossing into unrelated prose.
+            $tokenHasPathDelim = $delimRel < $tokenEndRel;
+            $trailingAuthorityEnd = null;
+            if (! $tokenHasPathDelim && $tokenEndRel < $segmentLen) {
+                $trailing = substr($segment, $tokenEndRel);
+                $trailingLen = strlen($trailing);
+                $nlRel = strcspn($trailing, "\r\n");
+                $sawAt = false;
+                $sameLineEnd = $nlRel;
+                for ($idx = 0; $idx < $nlRel; $idx++) {
+                    $ch = $trailing[$idx];
+                    if ($ch === '@') {
+                        $sawAt = true;
+                    } elseif (($ch === '/' || $ch === '?' || $ch === '#') && $sawAt) {
+                        $sameLineEnd = $idx;
+                        break;
+                    }
+                }
+                if ($sawAt) {
+                    $trailingAuthorityEnd = $tokenEndRel + $sameLineEnd;
+                } elseif ($nlRel < $trailingLen) {
+                    $trailingAuthorityEnd = self::crlfAuthorityContinuationEnd($segment, $tokenEndRel + $nlRel, $segmentLen);
                 }
             }
 
+            $trailingAtRel = $trailingAuthorityEnd !== null
+                ? strrpos(substr($segment, 0, $trailingAuthorityEnd), '@')
+                : false;
+
             if ($hasMalformedSepInUserinfo) {
-                $tokenEnd = strcspn($segment, " \t\r\n\v\f");
-                if ($tokenEnd < $segmentLen && ($segment[$tokenEnd] === "\r" || $segment[$tokenEnd] === "\n")) {
+                $tokenEnd = $tokenEndRel;
+                if ($trailingAuthorityEnd !== null && $trailingAuthorityEnd > $tokenEnd) {
+                    $tokenEnd = $trailingAuthorityEnd;
+                } elseif ($tokenEnd < $segmentLen && ($segment[$tokenEnd] === "\r" || $segment[$tokenEnd] === "\n")) {
                     $contEnd = self::crlfAuthorityContinuationEnd($segment, $tokenEnd, $segmentLen);
                     if ($contEnd !== null) {
                         $tokenEnd = $contEnd;
@@ -199,11 +226,18 @@ final readonly class HttpBatchRequest
                 }
                 $tokenAt = strrpos(substr($segment, 0, $tokenEnd), '@');
                 $atRel = $tokenAt !== false ? $tokenAt : strrpos($segment, '@');
-            } elseif ($crlfAtRel !== false) {
-                $atRel = $crlfAtRel;
+            } elseif ($trailingAtRel !== false) {
+                $atRel = $trailingAtRel;
             } elseif ($atRel === false) {
-                $lineSegment = substr($segment, 0, strcspn($segment, "\r\n"));
+                $lineEndRel = strcspn($segment, "\r\n");
+                $lineSegment = substr($segment, 0, $lineEndRel);
                 $rawAt = strrpos($lineSegment, '@');
+                if ($rawAt === false && $lineEndRel < $segmentLen) {
+                    $contEnd = self::crlfAuthorityContinuationEnd($segment, $lineEndRel, $segmentLen);
+                    if ($contEnd !== null) {
+                        $rawAt = strrpos(substr($segment, 0, $contEnd), '@');
+                    }
+                }
                 if ($rawAt !== false) {
                     // Locate the inner scheme immediately preceding `$sepPos` so `@parse_url()` inspects
                     // only this inner URL slice (never an outer chained URL).

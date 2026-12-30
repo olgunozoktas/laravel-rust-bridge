@@ -44,6 +44,8 @@ VARIABLES
     lastCode,
     \* Serialized frame byte length emitted by BoundedFrameWriter (0..6)
     lastFrameBytes,
+    \* Peak write_buf capacity observed during frame encoding (1..2*MAX_RESP)
+    writeBufCap,
     \* Whether the connection has been promoted to authenticated
     authenticated,
     \* Remaining ticks on PRE_AUTH_TIMEOUT (0..1)
@@ -52,6 +54,7 @@ VARIABLES
     partialBytesLost,
     wrongOversizedError,
     frameOverBudget,
+    writeBufDoubledOverBudget,
     drainExceededDeadline,
     rawNewlineInjected,
     validFirstRpcDropped
@@ -59,9 +62,9 @@ VARIABLES
 vars == <<
     step, heldPermits, serverState, drainRem, connPhase,
     lineLen, lineHasNl, bufHasNl, multibyteSplit, invalidUtf8InBound,
-    lastCode, lastFrameBytes, authenticated, preAuthRem,
-    partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline,
-    rawNewlineInjected, validFirstRpcDropped
+    lastCode, lastFrameBytes, writeBufCap, authenticated, preAuthRem,
+    partialBytesLost, wrongOversizedError, frameOverBudget, writeBufDoubledOverBudget,
+    drainExceededDeadline, rawNewlineInjected, validFirstRpcDropped
 >>
 
 TypeOK ==
@@ -77,11 +80,13 @@ TypeOK ==
     /\ invalidUtf8InBound \in BOOLEAN
     /\ lastCode \in {"none", "OK", "FRAME_TOO_LARGE", "MALFORMED_JSON", "RESPONSE_TOO_LARGE", "SERIALIZATION_ERROR"}
     /\ lastFrameBytes \in 0..(MAX_RESP + 2)
+    /\ writeBufCap \in 1..(2 * MAX_RESP)
     /\ authenticated \in BOOLEAN
     /\ preAuthRem \in 0..1
     /\ partialBytesLost \in BOOLEAN
     /\ wrongOversizedError \in BOOLEAN
     /\ frameOverBudget \in BOOLEAN
+    /\ writeBufDoubledOverBudget \in BOOLEAN
     /\ drainExceededDeadline \in BOOLEAN
     /\ rawNewlineInjected \in BOOLEAN
     /\ validFirstRpcDropped \in BOOLEAN
@@ -99,11 +104,13 @@ Init ==
     /\ invalidUtf8InBound = FALSE
     /\ lastCode = "none"
     /\ lastFrameBytes = 0
+    /\ writeBufCap = 1
     /\ authenticated = FALSE
     /\ preAuthRem = 1
     /\ partialBytesLost = FALSE
     /\ wrongOversizedError = FALSE
     /\ frameOverBudget = FALSE
+    /\ writeBufDoubledOverBudget = FALSE
     /\ drainExceededDeadline = FALSE
     /\ rawNewlineInjected = FALSE
     /\ validFirstRpcDropped = FALSE
@@ -119,10 +126,10 @@ ReadPartialChunk(hasBufferedNl) ==
     /\ bufHasNl' = (bufHasNl \/ hasBufferedNl)
     /\ UNCHANGED <<
         heldPermits, serverState, drainRem, connPhase, lineHasNl,
-        multibyteSplit, invalidUtf8InBound, lastCode, lastFrameBytes,
+        multibyteSplit, invalidUtf8InBound, lastCode, lastFrameBytes, writeBufCap,
         authenticated, preAuthRem,
-        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline,
-        rawNewlineInjected, validFirstRpcDropped
+        partialBytesLost, wrongOversizedError, frameOverBudget, writeBufDoubledOverBudget,
+        drainExceededDeadline, rawNewlineInjected, validFirstRpcDropped
         >>
 
 \* Client finishes a normal valid line, an oversized multi-byte UTF-8 line, or an in-bound invalid UTF-8 line.
@@ -152,10 +159,10 @@ ReadFrameComplete(kind) ==
             /\ invalidUtf8InBound' = TRUE
     /\ bufHasNl' = FALSE
     /\ UNCHANGED <<
-        heldPermits, serverState, drainRem, lastCode, lastFrameBytes,
+        heldPermits, serverState, drainRem, lastCode, lastFrameBytes, writeBufCap,
         authenticated, preAuthRem,
-        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline,
-        rawNewlineInjected, validFirstRpcDropped
+        partialBytesLost, wrongOversizedError, frameOverBudget, writeBufDoubledOverBudget,
+        drainExceededDeadline, rawNewlineInjected, validFirstRpcDropped
         >>
 
 \* Server receives SIGTERM and broadcasts global drain_deadline via watch channel while connection is in select!
@@ -183,9 +190,9 @@ ShutdownDuringSelect ==
             /\ UNCHANGED <<connPhase, heldPermits, lineLen, partialBytesLost>>
     /\ UNCHANGED <<
         drainRem, lineHasNl, bufHasNl, multibyteSplit, invalidUtf8InBound,
-        lastCode, lastFrameBytes, authenticated, preAuthRem,
-        wrongOversizedError, frameOverBudget, drainExceededDeadline,
-        rawNewlineInjected, validFirstRpcDropped
+        lastCode, lastFrameBytes, writeBufCap, authenticated, preAuthRem,
+        wrongOversizedError, frameOverBudget, writeBufDoubledOverBudget,
+        drainExceededDeadline, rawNewlineInjected, validFirstRpcDropped
         >>
 
 \* Validate frame size vs UTF-8 in connection loop.
@@ -230,9 +237,9 @@ CheckFrameAndRoute ==
             /\ UNCHANGED <<lastCode, lastFrameBytes, heldPermits, wrongOversizedError>>
     /\ UNCHANGED <<
         serverState, drainRem, bufHasNl, multibyteSplit, invalidUtf8InBound,
-        authenticated, preAuthRem,
-        partialBytesLost, frameOverBudget, drainExceededDeadline, rawNewlineInjected,
-        validFirstRpcDropped
+        writeBufCap, authenticated, preAuthRem,
+        partialBytesLost, frameOverBudget, writeBufDoubledOverBudget,
+        drainExceededDeadline, rawNewlineInjected, validFirstRpcDropped
         >>
 
 \* Valid first authenticated RPC runs longer than PRE_AUTH_TIMEOUT while executing in dispatch_frame_wire_held.
@@ -245,9 +252,9 @@ SlowDispatchTicksPreAuth ==
     /\ preAuthRem' = preAuthRem - 1
     /\ UNCHANGED <<
         heldPermits, serverState, drainRem, connPhase, lineLen, lineHasNl, bufHasNl,
-        multibyteSplit, invalidUtf8InBound, lastCode, lastFrameBytes, authenticated,
-        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline,
-        rawNewlineInjected, validFirstRpcDropped
+        multibyteSplit, invalidUtf8InBound, lastCode, lastFrameBytes, writeBufCap, authenticated,
+        partialBytesLost, wrongOversizedError, frameOverBudget, writeBufDoubledOverBudget,
+        drainExceededDeadline, rawNewlineInjected, validFirstRpcDropped
         >>
 
 \* Shutdown arrives while an RPC is executing inside dispatch_frame_wire_held.
@@ -259,10 +266,10 @@ ShutdownDuringDispatch ==
     /\ serverState' = "draining"
     /\ UNCHANGED <<
         heldPermits, drainRem, connPhase, lineLen, lineHasNl, bufHasNl,
-        multibyteSplit, invalidUtf8InBound, lastCode, lastFrameBytes,
+        multibyteSplit, invalidUtf8InBound, lastCode, lastFrameBytes, writeBufCap,
         authenticated, preAuthRem,
-        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline,
-        rawNewlineInjected, validFirstRpcDropped
+        partialBytesLost, wrongOversizedError, frameOverBudget, writeBufDoubledOverBudget,
+        drainExceededDeadline, rawNewlineInjected, validFirstRpcDropped
         >>
 
 \* Slow dispatch ticks during shutdown drain.
@@ -289,9 +296,9 @@ DispatchTickDuringDrain ==
             /\ UNCHANGED drainExceededDeadline
     /\ UNCHANGED <<
         serverState, lineLen, lineHasNl, bufHasNl, multibyteSplit,
-        invalidUtf8InBound, lastCode, lastFrameBytes, authenticated, preAuthRem,
-        partialBytesLost, wrongOversizedError, frameOverBudget, rawNewlineInjected,
-        validFirstRpcDropped
+        invalidUtf8InBound, lastCode, lastFrameBytes, writeBufCap, authenticated, preAuthRem,
+        partialBytesLost, wrongOversizedError, frameOverBudget, writeBufDoubledOverBudget,
+        rawNewlineInjected, validFirstRpcDropped
         >>
 
 \* Authenticated dispatch finishes normally and moves to BoundedFrameWriter encoding + write timeout.
@@ -310,12 +317,12 @@ DispatchComplete ==
             authenticated' = TRUE
     /\ UNCHANGED <<
         heldPermits, serverState, drainRem, lineLen, lineHasNl, bufHasNl,
-        multibyteSplit, invalidUtf8InBound, lastCode, lastFrameBytes, preAuthRem,
-        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline,
-        rawNewlineInjected, validFirstRpcDropped
+        multibyteSplit, invalidUtf8InBound, lastCode, lastFrameBytes, writeBufCap, preAuthRem,
+        partialBytesLost, wrongOversizedError, frameOverBudget, writeBufDoubledOverBudget,
+        drainExceededDeadline, rawNewlineInjected, validFirstRpcDropped
         >>
 
-\* BoundedFrameWriter 3-tier response encoding + P0-1 raw CR/LF NDJSON guard + compute_write_timeout.
+\* BoundedFrameWriter 3-tier response encoding + P0-1 raw CR/LF NDJSON guard + Wave 48 bounded write_buf + compute_write_timeout.
 EncodeAndFlush(tier) ==
     /\ step < MAX_STEPS
     /\ connPhase = "encoding"
@@ -326,7 +333,7 @@ EncodeAndFlush(tier) ==
             /\ validFirstRpcDropped' = TRUE
             /\ connPhase' = "closed"
             /\ heldPermits' = 0
-            /\ UNCHANGED <<lastCode, lastFrameBytes, authenticated, frameOverBudget, rawNewlineInjected>>
+            /\ UNCHANGED <<lastCode, lastFrameBytes, writeBufCap, authenticated, frameOverBudget, writeBufDoubledOverBudget, rawNewlineInjected>>
        ELSE
             /\ UNCHANGED validFirstRpcDropped
             /\ authenticated' = TRUE
@@ -334,6 +341,15 @@ EncodeAndFlush(tier) ==
                THEN
                     /\ lastCode' = "OK"
                     /\ lastFrameBytes' = MAX_RESP
+                    /\ IF MODEL_MODE = "buggy-write-buf-doubling"
+                       THEN
+                            \* Buggy: unguarded Vec::extend_from_slice / push(b'\n') near MAX_RESP doubles capacity to 2 * MAX_RESP!
+                            /\ writeBufCap' = 2 * MAX_RESP
+                            /\ writeBufDoubledOverBudget' = TRUE
+                       ELSE
+                            \* Fixed: next_write_buf_capacity + reserve_exact + WireResponse::Raw pre-reserve caps capacity at MAX_RESP!
+                            /\ writeBufCap' = MAX_RESP
+                            /\ UNCHANGED writeBufDoubledOverBudget
                     /\ UNCHANGED <<frameOverBudget, rawNewlineInjected>>
                ELSE IF tier = "raw_with_crlf"
                THEN
@@ -344,18 +360,18 @@ EncodeAndFlush(tier) ==
                         /\ lastCode' = "OK"
                         /\ lastFrameBytes' = 3
                         /\ rawNewlineInjected' = TRUE
-                        /\ UNCHANGED frameOverBudget
+                        /\ UNCHANGED <<frameOverBudget, writeBufCap, writeBufDoubledOverBudget>>
                     ELSE
                         \* Fixed: dispatch_frame_wire_held compacts or returns SERIALIZATION_ERROR AND
                         \* BoundedFrameWriter::write() rejects any raw '\n'/'\r' byte!
                         /\ lastCode' = "OK"
                         /\ lastFrameBytes' = 3
-                        /\ UNCHANGED <<frameOverBudget, rawNewlineInjected>>
+                        /\ UNCHANGED <<frameOverBudget, writeBufCap, writeBufDoubledOverBudget, rawNewlineInjected>>
                ELSE IF tier = "fallback_with_id"
                THEN
                     /\ lastCode' = "RESPONSE_TOO_LARGE"
                     /\ lastFrameBytes' = 3
-                    /\ UNCHANGED <<frameOverBudget, rawNewlineInjected>>
+                    /\ UNCHANGED <<frameOverBudget, writeBufCap, writeBufDoubledOverBudget, rawNewlineInjected>>
                ELSE
                     \* Tier 3: even id-carrying fallback exceeded MAX_RESP (e.g. 128-byte escaped control-char id).
                     IF MODEL_MODE = "buggy-unbounded-fallback"
@@ -363,12 +379,12 @@ EncodeAndFlush(tier) ==
                         /\ lastCode' = "RESPONSE_TOO_LARGE"
                         /\ lastFrameBytes' = MAX_RESP + 2
                         /\ frameOverBudget' = TRUE
-                        /\ UNCHANGED rawNewlineInjected
+                        /\ UNCHANGED <<writeBufCap, writeBufDoubledOverBudget, rawNewlineInjected>>
                     ELSE
                         \* Fixed: 3rd-tier minimal empty-id RESPONSE_TOO_LARGE fits strictly <= MAX_RESP!
                         /\ lastCode' = "RESPONSE_TOO_LARGE"
                         /\ lastFrameBytes' = 2
-                        /\ UNCHANGED <<frameOverBudget, rawNewlineInjected>>
+                        /\ UNCHANGED <<frameOverBudget, writeBufCap, writeBufDoubledOverBudget, rawNewlineInjected>>
             /\ IF (serverState = "draining" /\ ~bufHasNl) \/ (tier = "fallback_minimal" /\ MODEL_MODE /= "buggy-unbounded-fallback")
                THEN
                     \* Drain done OR Tier-3 empty-id fallback closes connection cleanly (matching PHP REQUEST_REJECTION_CODES).
@@ -392,10 +408,10 @@ CompleteServerDrain ==
     /\ serverState' = "drained"
     /\ UNCHANGED <<
         heldPermits, drainRem, connPhase, lineLen, lineHasNl, bufHasNl,
-        multibyteSplit, invalidUtf8InBound, lastCode, lastFrameBytes,
+        multibyteSplit, invalidUtf8InBound, lastCode, lastFrameBytes, writeBufCap,
         authenticated, preAuthRem,
-        partialBytesLost, wrongOversizedError, frameOverBudget, drainExceededDeadline,
-        rawNewlineInjected, validFirstRpcDropped
+        partialBytesLost, wrongOversizedError, frameOverBudget, writeBufDoubledOverBudget,
+        drainExceededDeadline, rawNewlineInjected, validFirstRpcDropped
         >>
 
 Done ==
@@ -436,6 +452,10 @@ EmittedFrameWithinBudget ==
 NoRawNewlineInEmittedFrame == ~rawNewlineInjected
 
 ValidFirstAuthRpcNeverDroppedByPreAuth == ~validFirstRpcDropped
+
+WriteBufCapacityBounded ==
+    /\ ~writeBufDoubledOverBudget
+    /\ writeBufCap <= MAX_RESP
 
 DrainCompletesWithinDeadline ==
     /\ ~drainExceededDeadline

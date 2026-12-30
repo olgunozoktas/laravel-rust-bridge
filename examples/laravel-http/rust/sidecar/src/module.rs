@@ -197,15 +197,15 @@ impl LaravelHttpModule {
                 code: "SERIALIZATION_ERROR".to_owned(),
                 message: format!("failed to serialize batch output: {error}"),
             })
-            .and_then(|()| {
-                let json_str = String::from_utf8(json_buf).map_err(|error| RpcError {
-                    code: "SERIALIZATION_ERROR".to_owned(),
-                    message: format!("serialized batch output was not valid UTF-8: {error}"),
-                })?;
-                RawValue::from_string(json_str).map_err(|error| RpcError {
-                    code: "SERIALIZATION_ERROR".to_owned(),
-                    message: format!("failed to wrap serialized batch output: {error}"),
-                })
+            .map(|()| {
+                // SAFETY: `serde_json::to_writer` on `HttpBatchOutput` only emits valid UTF-8
+                // bytes representing a single well-formed compact JSON object with no leading or
+                // trailing whitespace (matching `serde_json::to_string` and `to_raw_value`).
+                let json_str = unsafe { String::from_utf8_unchecked(json_buf) };
+                // SAFETY: `json_str` was just emitted by `serde_json::to_writer` as a single
+                // well-formed compact JSON value without surrounding whitespace, eliminating both
+                // the redundant full-payload UTF-8 scan and the second JSON lexing pass.
+                unsafe { RawValue::from_string_unchecked(json_str) }
             });
         (raw, Some(ReplyHold::new(hold)))
     }

@@ -26,6 +26,12 @@ final class PipelinedExchange
     /** Default aggregate byte cap across all response lines of one pipelined batch (64 MiB). */
     public const DEFAULT_MAX_BATCH_RESPONSE_BYTES = 64 * 1024 * 1024;
 
+    /** Hard upper ceiling on a single pipelined response line (256 MiB), matching SidecarTransport. */
+    public const MAX_ALLOWED_RESPONSE_BYTES = 256 * 1024 * 1024;
+
+    /** Hard upper ceiling on aggregate response bytes across one pipelined batch (512 MiB). */
+    public const MAX_ALLOWED_BATCH_RESPONSE_BYTES = 512 * 1024 * 1024;
+
     /** Bytes read per `fread()` call. */
     private const READ_CHUNK_BYTES = 65_536;
 
@@ -39,14 +45,18 @@ final class PipelinedExchange
     private static ?string $lastIoWarning = null;
 
     /**
-     * Floors the maximum response line length to at least 1 byte (formally verified by AnTT).
+     * Clamps the maximum response line length to `[1, MAX_ALLOWED_RESPONSE_BYTES]` (`256 MiB`, formally verified by AnTT).
      *
      * @antt requires: maxLineBytes >= 0
-     * @antt ensures: result >= 1 && result >= maxLineBytes
+     * @antt ensures: result >= 1 && result <= 268435456
      */
     public static function effectiveLineLimit(int $maxLineBytes): int
     {
-        return $maxLineBytes < 1 ? 1 : $maxLineBytes;
+        if ($maxLineBytes < 1) {
+            return 1;
+        }
+
+        return $maxLineBytes > 268_435_456 ? 268_435_456 : $maxLineBytes;
     }
 
     /**
@@ -181,8 +191,18 @@ final class PipelinedExchange
     ): array {
         self::validateTimeoutSeconds($timeoutSeconds, 'PipelinedExchange timeoutSeconds');
 
-        if ($maxBatchResponseBytes < 1) {
-            throw new InvalidArgumentException('PipelinedExchange maxBatchResponseBytes must be >= 1.');
+        if ($maxLineBytes > self::MAX_ALLOWED_RESPONSE_BYTES) {
+            throw new InvalidArgumentException(sprintf(
+                'PipelinedExchange maxLineBytes must be at most %d.',
+                self::MAX_ALLOWED_RESPONSE_BYTES,
+            ));
+        }
+
+        if ($maxBatchResponseBytes < 1 || $maxBatchResponseBytes > self::MAX_ALLOWED_BATCH_RESPONSE_BYTES) {
+            throw new InvalidArgumentException(sprintf(
+                'PipelinedExchange maxBatchResponseBytes must be between 1 and %d.',
+                self::MAX_ALLOWED_BATCH_RESPONSE_BYTES,
+            ));
         }
 
         $frameCount = count($frames);

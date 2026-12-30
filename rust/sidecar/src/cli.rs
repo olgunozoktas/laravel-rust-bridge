@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use crate::auth::{AuthGuard, zeroize_string};
 use crate::server::{
-    DEFAULT_MAX_RESPONSE_BYTES, MAX_CONNECTIONS, MIN_MAX_RESPONSE_BYTES, ServerConfig,
-    effective_max_connections, effective_max_response_bytes,
+    DEFAULT_MAX_RESPONSE_BYTES, MAX_ALLOWED_RESPONSE_BYTES, MAX_CONNECTIONS,
+    MIN_MAX_RESPONSE_BYTES, ServerConfig, effective_max_connections, effective_max_response_bytes,
 };
 
 /// Tokio worker threads when neither `--worker-threads` nor `TOKIO_WORKER_THREADS` names a count.
@@ -151,6 +151,11 @@ impl CommonOptions {
                         "--max-frame-response-bytes must be >= {MIN_MAX_RESPONSE_BYTES} (got {parsed})"
                     ));
                 }
+                if parsed > MAX_ALLOWED_RESPONSE_BYTES {
+                    return Err(format!(
+                        "--max-frame-response-bytes must be <= {MAX_ALLOWED_RESPONSE_BYTES} (got {parsed})"
+                    ));
+                }
                 self.max_response_bytes = parsed;
             }
             "--idle-timeout-ms" => {
@@ -170,7 +175,8 @@ impl CommonOptions {
     }
 
     /// The listener settings for [`crate::serve_with_config`]. The idle timeout is at least one second,
-    /// `max_connections` is clamped to `1..=MAX_CONNECTIONS`, and `max_response_bytes` is at least `512`.
+    /// `max_connections` is clamped to `1..=MAX_CONNECTIONS`, and `max_response_bytes` is clamped to
+    /// `MIN_MAX_RESPONSE_BYTES..=MAX_ALLOWED_RESPONSE_BYTES`.
     #[must_use]
     pub fn server_config(&self) -> ServerConfig {
         ServerConfig {

@@ -86,9 +86,9 @@ pub enum HttpBridgeError {
 
 /// A single outgoing HTTP request in a batch.
 ///
-/// Implements a manual [`fmt::Debug`] that redacts URL userinfo credentials and sensitive header
+/// Implements a manual [`fmt::Debug`] that redacts URL userinfo credentials, sensitive header
 /// values (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `*token*`,
-/// `*secret*`, `*key*`) as `"[REDACTED]"`.
+/// `*secret*`, `*key*`), and non-`None` request `body` payloads as `"[REDACTED]"`.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct HttpBatchItem {
     pub key: String,
@@ -133,13 +133,14 @@ impl fmt::Debug for HttpBatchItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let safe_url = policy::redact_url_credentials(&self.url);
         let redacted_headers = redact_headers_for_debug(&self.headers);
+        let redacted_body = self.body.as_ref().map(|_| "[REDACTED]");
 
         f.debug_struct("HttpBatchItem")
             .field("key", &self.key)
             .field("method", &self.method)
             .field("url", &safe_url)
             .field("headers", &redacted_headers)
-            .field("body", &self.body)
+            .field("body", &redacted_body)
             .field("content_type", &self.content_type)
             .field("timeout_ms", &self.timeout_ms)
             .finish()
@@ -169,8 +170,9 @@ fn redact_header_values_for_debug(
 /// Typed outcome for one request in the batch.
 ///
 /// Implements a manual [`fmt::Debug`] that redacts URL userinfo credentials in `url` and
-/// `error_message` and sensitive response header values (`authorization`, `proxy-authorization`,
-/// `cookie`, `set-cookie`, `x-api-key`, `*token*`, `*secret*`, `*key*`) as `"[REDACTED]"`.
+/// `error_message`, sensitive response header values (`authorization`, `proxy-authorization`,
+/// `cookie`, `set-cookie`, `x-api-key`, `*token*`, `*secret*`, `*key*`), and non-`None` response
+/// `body` payloads as `"[REDACTED]"`.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct HttpBatchItemResponse {
     pub key: String,
@@ -210,6 +212,7 @@ impl fmt::Debug for HttpBatchItemResponse {
         let safe_url = policy::redact_url_credentials(&self.url);
         let redacted_headers = redact_headers_for_debug(&self.headers);
         let redacted_header_values = redact_header_values_for_debug(&self.header_values);
+        let redacted_body = self.body.as_ref().map(|_| "[REDACTED]");
         let safe_error_message = self
             .error_message
             .as_deref()
@@ -222,7 +225,7 @@ impl fmt::Debug for HttpBatchItemResponse {
             .field("url", &safe_url)
             .field("headers", &redacted_headers)
             .field("header_values", &redacted_header_values)
-            .field("body", &self.body)
+            .field("body", &redacted_body)
             .field("error_kind", &self.error_kind)
             .field("error_message", &safe_error_message)
             .field("duration_ms", &self.duration_ms)
@@ -942,19 +945,26 @@ async fn read_single(
     }
 }
 
-/// Returns `true` when an HTTP response carries multiple `Content-Type` headers with conflicting values.
+/// Returns `true` when an HTTP response carries multiple `Content-Type` headers with conflicting
+/// (or non-ASCII/unparseable) values.
 fn has_conflicting_content_type(headers: &laravel::http::HeaderMap) -> bool {
-    let mut first: Option<String> = None;
-    let mut count = 0usize;
+    let mut first: Option<&str> = None;
+    let mut saw_non_ascii = false;
     for value in headers.get_all("content-type") {
-        count += 1;
         let Ok(text) = value.to_str() else {
-            return count > 1;
+            if first.is_some() || saw_non_ascii {
+                return true;
+            }
+            saw_non_ascii = true;
+            continue;
         };
-        let normalized = text.trim().to_ascii_lowercase();
-        match &first {
-            None => first = Some(normalized),
-            Some(prev) if *prev != normalized => return true,
+        if saw_non_ascii {
+            return true;
+        }
+        let trimmed = text.trim();
+        match first {
+            None => first = Some(trimmed),
+            Some(prev) if !prev.eq_ignore_ascii_case(trimmed) => return true,
             Some(_) => {}
         }
     }
@@ -1764,5 +1774,86 @@ mod tests {
                 .to_string()
                 .contains("conflicting Content-Type")
         );
+    }
+
+    #[test]
+    fn v0160_wave48_non_ascii_first_content_type_and_body_debug_redaction() {
+        use laravel::http::header::{HeaderMap, HeaderValue};
+
+        // 1. Non-ASCII first Content-Type followed by ASCII or non-ASCII Content-Type MUST be detected.
+        let mut non_ascii_then_ascii = HeaderMap::new();
+        non_ascii_then_ascii.append("content-type", HeaderValue::from_bytes(b"\xff").unwrap());
+        non_ascii_then_ascii.append("content-type", HeaderValue::from_static("application/json"));
+        assert!(has_conflicting_content_type(&non_ascii_then_ascii));
+
+        let mut non_ascii_then_non_ascii = HeaderMap::new();
+        non_ascii_then_non_ascii.append("content-type", HeaderValue::from_bytes(b"\xff").unwrap());
+        non_ascii_then_non_ascii.append("content-type", HeaderValue::from_bytes(b"\xfe").unwrap());
+        assert!(has_conflicting_content_type(&non_ascii_then_non_ascii));
+
+        let mut ascii_then_non_ascii = HeaderMap::new();
+        ascii_then_non_ascii.append("content-type", HeaderValue::from_static("application/json"));
+        ascii_then_non_ascii.append("content-type", HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(has_conflicting_content_type(&ascii_then_non_ascii));
+
+        // Single non-ASCII or duplicate case/whitespace-equivalent ASCII headers are not conflicting.
+        let mut single_non_ascii = HeaderMap::new();
+        single_non_ascii.append("content-type", HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(!has_conflicting_content_type(&single_non_ascii));
+
+        let mut matching_ascii = HeaderMap::new();
+        matching_ascii.append("content-type", HeaderValue::from_static("application/json"));
+        matching_ascii.append(
+            "content-type",
+            HeaderValue::from_static("  APPLICATION/JSON  "),
+        );
+        assert!(!has_conflicting_content_type(&matching_ascii));
+
+        let mut conflicting_ascii = HeaderMap::new();
+        conflicting_ascii.append("content-type", HeaderValue::from_static("application/json"));
+        conflicting_ascii.append("content-type", HeaderValue::from_static("text/html"));
+        assert!(has_conflicting_content_type(&conflicting_ascii));
+
+        // 2. HttpBatchItem and HttpBatchItemResponse Debug MUST redact non-None bodies as "[REDACTED]".
+        let item_with_body = HttpBatchItem {
+            key: "secret-req".to_owned(),
+            method: "POST".to_owned(),
+            url: "https://api.example.com/v1".to_owned(),
+            headers: BTreeMap::new(),
+            body: Some("{\"password\":\"hunter2-req-secret\"}".to_owned()),
+            content_type: Some("application/json".to_owned()),
+            timeout_ms: None,
+        };
+        let rendered_item = format!("{item_with_body:?}");
+        assert!(!rendered_item.contains("hunter2-req-secret"));
+        assert!(rendered_item.contains("body: Some(\"[REDACTED]\")"));
+
+        let item_without_body = HttpBatchItem {
+            body: None,
+            ..item_with_body
+        };
+        assert!(format!("{item_without_body:?}").contains("body: None"));
+
+        let resp_with_body = HttpBatchItemResponse {
+            key: "secret-resp".to_owned(),
+            ok: true,
+            status: Some(200),
+            url: "https://api.example.com/v1".to_owned(),
+            headers: BTreeMap::new(),
+            header_values: BTreeMap::new(),
+            body: Some("{\"access_token\":\"tok_live_987654\"}".to_owned()),
+            error_kind: None,
+            error_message: None,
+            duration_ms: 1.5,
+        };
+        let rendered_resp = format!("{resp_with_body:?}");
+        assert!(!rendered_resp.contains("tok_live_987654"));
+        assert!(rendered_resp.contains("body: Some(\"[REDACTED]\")"));
+
+        let resp_without_body = HttpBatchItemResponse {
+            body: None,
+            ..resp_with_body
+        };
+        assert!(format!("{resp_without_body:?}").contains("body: None"));
     }
 }

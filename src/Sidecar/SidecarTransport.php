@@ -20,14 +20,23 @@ final class SidecarTransport implements SidecarPipelineInterface
     /** Minimum allowed cap on one response line (512 bytes, matching Rust MIN_MAX_RESPONSE_BYTES). */
     public const MIN_MAX_RESPONSE_BYTES = 512;
 
+    /** Hard upper ceiling on one response line (256 MiB), preventing int->float overflow on `$limit + 1` and OOM. */
+    public const MAX_ALLOWED_RESPONSE_BYTES = 256 * 1024 * 1024;
+
     /** Maximum outgoing NDJSON request frame size (4 MiB, matching the Rust sidecar MAX_LINE_BYTES). */
     public const MAX_REQUEST_FRAME_BYTES = 4 * 1024 * 1024;
 
     /** Default maximum number of calls allowed in a single pipelined callMany() batch. */
     public const DEFAULT_MAX_BATCH_CALLS = 256;
 
+    /** Hard upper ceiling on calls in a single pipelined callMany() batch. */
+    public const MAX_ALLOWED_BATCH_CALLS = 10_000;
+
     /** Default aggregate response byte cap across a single pipelined callMany() batch (64 MiB). */
     public const DEFAULT_MAX_BATCH_RESPONSE_BYTES = PipelinedExchange::DEFAULT_MAX_BATCH_RESPONSE_BYTES;
+
+    /** Hard upper ceiling on aggregate response bytes across a single pipelined callMany() batch (512 MiB). */
+    public const MAX_ALLOWED_BATCH_RESPONSE_BYTES = PipelinedExchange::MAX_ALLOWED_BATCH_RESPONSE_BYTES;
 
     /** Bytes read per `fgets()` call while a response line is collected. */
     private const READ_CHUNK_BYTES = 65_536;
@@ -80,21 +89,26 @@ final class SidecarTransport implements SidecarPipelineInterface
         PipelinedExchange::validateTimeoutSeconds($this->connectTimeoutSeconds, 'SidecarTransport connectTimeoutSeconds');
         PipelinedExchange::validateTimeoutSeconds($this->readTimeoutSeconds, 'SidecarTransport readTimeoutSeconds');
 
-        if ($this->maxResponseBytes < self::MIN_MAX_RESPONSE_BYTES) {
+        if ($this->maxResponseBytes < self::MIN_MAX_RESPONSE_BYTES || $this->maxResponseBytes > self::MAX_ALLOWED_RESPONSE_BYTES) {
             throw new InvalidArgumentException(sprintf(
-                'SidecarTransport maxResponseBytes must be >= %d.',
+                'SidecarTransport maxResponseBytes must be between %d and %d.',
                 self::MIN_MAX_RESPONSE_BYTES,
+                self::MAX_ALLOWED_RESPONSE_BYTES,
             ));
         }
 
-        if ($this->maxBatchCalls < 1) {
-            throw new InvalidArgumentException('SidecarTransport maxBatchCalls must be >= 1.');
+        if ($this->maxBatchCalls < 1 || $this->maxBatchCalls > self::MAX_ALLOWED_BATCH_CALLS) {
+            throw new InvalidArgumentException(sprintf(
+                'SidecarTransport maxBatchCalls must be between 1 and %d.',
+                self::MAX_ALLOWED_BATCH_CALLS,
+            ));
         }
 
-        if ($this->maxBatchResponseBytes < self::MIN_MAX_RESPONSE_BYTES) {
+        if ($this->maxBatchResponseBytes < self::MIN_MAX_RESPONSE_BYTES || $this->maxBatchResponseBytes > self::MAX_ALLOWED_BATCH_RESPONSE_BYTES) {
             throw new InvalidArgumentException(sprintf(
-                'SidecarTransport maxBatchResponseBytes must be >= %d.',
+                'SidecarTransport maxBatchResponseBytes must be between %d and %d.',
                 self::MIN_MAX_RESPONSE_BYTES,
+                self::MAX_ALLOWED_BATCH_RESPONSE_BYTES,
             ));
         }
     }
@@ -442,14 +456,19 @@ final class SidecarTransport implements SidecarPipelineInterface
     }
 
     /**
-     * Floors max response line bytes to at least 1 byte (formally verified by AnTT).
+     * Clamps max response line bytes to `[1, MAX_ALLOWED_RESPONSE_BYTES]` (`256 MiB`, formally verified by AnTT)
+     * so `$limit + 1` can never overflow 64-bit PHP `int` into `float`.
      *
      * @antt requires: maxBytes >= 0
-     * @antt ensures: result >= 1 && result >= maxBytes
+     * @antt ensures: result >= 1 && result <= 268435456
      */
     public static function effectiveMaxResponseBytes(int $maxBytes): int
     {
-        return $maxBytes < 1 ? 1 : $maxBytes;
+        if ($maxBytes < 1) {
+            return 1;
+        }
+
+        return $maxBytes > 268_435_456 ? 268_435_456 : $maxBytes;
     }
 
     /**

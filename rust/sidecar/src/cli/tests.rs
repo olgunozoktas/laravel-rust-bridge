@@ -286,3 +286,41 @@ fn v090_auth_token_env_trims_surrounding_whitespace() {
     assert!(guard.verify(Some("my-secret-value")));
     assert!(!guard.verify(Some("  \tmy-secret-value\r\n ")));
 }
+
+#[test]
+fn v0160_wave48_max_frame_response_bytes_upper_bound() {
+    use crate::server::MAX_ALLOWED_RESPONSE_BYTES;
+
+    let mut options = CommonOptions::new("tcp://127.0.0.1:1", &no_env);
+    let too_large = (MAX_ALLOWED_RESPONSE_BYTES + 1).to_string();
+    let err = accept_all(
+        &mut options,
+        &["--max-frame-response-bytes", &too_large],
+        &no_env,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains(&format!("<= {MAX_ALLOWED_RESPONSE_BYTES}")),
+        "{err}"
+    );
+
+    let at_ceiling = MAX_ALLOWED_RESPONSE_BYTES.to_string();
+    accept_all(
+        &mut options,
+        &["--max-frame-response-bytes", &at_ceiling],
+        &no_env,
+    )
+    .unwrap();
+    assert_eq!(options.max_response_bytes, MAX_ALLOWED_RESPONSE_BYTES);
+    assert_eq!(
+        options.server_config().max_response_bytes,
+        MAX_ALLOWED_RESPONSE_BYTES
+    );
+
+    // Direct struct mutation above ceiling is still clamped by server_config().
+    options.max_response_bytes = usize::MAX;
+    assert_eq!(
+        options.server_config().max_response_bytes,
+        MAX_ALLOWED_RESPONSE_BYTES
+    );
+}
