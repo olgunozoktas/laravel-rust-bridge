@@ -1385,14 +1385,13 @@ async fn v0140_scrubs_raw_frame_auth_token_before_async_module_await() {
         line_buf.extend_from_slice(raw.as_bytes());
         let trimmed = std::str::from_utf8(&line_buf.inner).unwrap().trim();
         let prepared = registry
-            .prepare_wire_dispatch(trimmed, line_buf.inner.as_ptr() as usize)
+            .prepare_wire_dispatch(trimmed)
             .expect("prepare succeeds");
-        let crate::protocol::PreparedWireDispatch::Async { payload_range, .. } = &prepared else {
+        let crate::protocol::PreparedWireDispatch::Async { payload, .. } = &prepared else {
             panic!("expected Async dispatch");
         };
-        let (start, end) = payload_range.expect("payload range present");
-        crate::auth::zeroize_slice(&mut line_buf.inner[..start]);
-        crate::auth::zeroize_slice(&mut line_buf.inner[end..]);
+        assert!(payload.is_some(), "expected preserved RawValue payload");
+        line_buf.clear();
 
         // Secret bytes must be completely absent from line_buf BEFORE executing the module future.
         assert!(
@@ -1401,7 +1400,7 @@ async fn v0140_scrubs_raw_frame_auth_token_before_async_module_await() {
         );
 
         let (wire, _hold) = registry
-            .execute_prepared_wire_dispatch(prepared, &line_buf.inner)
+            .execute_prepared_wire_dispatch(prepared)
             .await
             .expect("dispatch succeeds");
         let serialized = serde_json::to_string(&wire).expect("serialize");
@@ -1409,4 +1408,109 @@ async fn v0140_scrubs_raw_frame_auth_token_before_async_module_await() {
         assert_eq!(decoded["ok"], true);
         assert!(decoded["result"]["k"].as_str().unwrap().starts_with('v'));
     }
+}
+
+#[tokio::test]
+async fn v0150_single_pass_raw_dispatch_and_invalid_data_flushes_structured_error_frame() {
+    use serde_json::value::RawValue;
+
+    struct DeepPrettyRawModule;
+
+    impl crate::module::SidecarModule for DeepPrettyRawModule {
+        fn name(&self) -> &'static str {
+            "raw_crlf"
+        }
+
+        fn actions(&self) -> &'static [&'static str] {
+            &["ok", "deep_crlf"]
+        }
+
+        fn handle<'a>(
+            &'a self,
+            _action: &'a str,
+            _payload: serde_json::Value,
+        ) -> crate::module::ModuleFuture<'a> {
+            Box::pin(async { unreachable!("handle_raw_held must run") })
+        }
+
+        fn handle_raw_held<'a>(
+            &'a self,
+            action: &'a str,
+            payload: &'a RawValue,
+        ) -> Option<crate::module::HeldRawModuleFuture<'a>> {
+            let action = action.to_owned();
+            let raw_in = payload.get().to_owned();
+            Some(Box::pin(async move {
+                if action == "ok" {
+                    let out = RawValue::from_string(format!(r#"{{"echo":{raw_in}}}"#))
+                        .expect("valid raw json");
+                    (Ok(out), None)
+                } else {
+                    // Valid JSON syntax containing raw `\n` AND >128 nested arrays so
+                    // BoundedFrameWriter hits InvalidData and serde_json::from_str::<Value>
+                    // compaction fails, triggering a structured SERIALIZATION_ERROR frame.
+                    let deep = format!("{}\n{}", "[".repeat(160), "]".repeat(160));
+                    let out = RawValue::from_string(deep).expect("valid raw json syntax");
+                    (Ok(out), None)
+                }
+            }))
+        }
+    }
+
+    let registry = Arc::new(
+        ModuleRegistry::new(AuthGuard::disabled(), serde_json::json!({}))
+            .register(DeepPrettyRawModule),
+    );
+
+    // 1. Duplicate top-level envelope keys are rejected during the single envelope lexing pass.
+    let dup_err = registry
+        .prepare_wire_dispatch(r#"{"id":"1","id":"2","module":"raw_crlf","action":"ok"}"#)
+        .err()
+        .expect("duplicate envelope key must be rejected");
+    assert!(
+        dup_err.to_string().contains("duplicate field"),
+        "expected duplicate field error, got {dup_err}"
+    );
+
+    // 2. Pipelined batch where frame 1 succeeds (buffered in write_buf) and frame 2 triggers
+    //    InvalidData -> SERIALIZATION_ERROR: BOTH frames MUST be flushed cleanly to the peer.
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+    let task = tokio::spawn(handle_connection(
+        server,
+        Arc::clone(&registry),
+        Duration::from_secs(2),
+        shutdown_rx,
+    ));
+
+    let batch = concat!(
+        "{\"id\":\"p1\",\"module\":\"raw_crlf\",\"action\":\"ok\",\"payload\":{\"n\":42}}\n",
+        "{\"id\":\"p2\",\"module\":\"raw_crlf\",\"action\":\"deep_crlf\",\"payload\":{}}\n",
+        "{\"id\":\"p3\",\"module\":\"raw_crlf\",\"action\":\"ok\",\"payload\":{\"n\":99}}\n"
+    );
+    client.write_all(batch.as_bytes()).await.unwrap();
+    client.shutdown().await.unwrap();
+
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    task.await.unwrap().unwrap();
+
+    let lines: Vec<&str> = reply.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "expected all 3 pipelined frames flushed (including InvalidData error frame), got {lines:?}"
+    );
+    let r1: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    let r2: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    let r3: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(r1["id"], "p1");
+    assert_eq!(r1["ok"], true);
+    assert_eq!(r1["result"]["echo"]["n"], 42);
+    assert_eq!(r2["id"], "p2");
+    assert_eq!(r2["ok"], false);
+    assert_eq!(r2["error"]["code"], "SERIALIZATION_ERROR");
+    assert_eq!(r3["id"], "p3");
+    assert_eq!(r3["ok"], true);
+    assert_eq!(r3["result"]["echo"]["n"], 99);
 }

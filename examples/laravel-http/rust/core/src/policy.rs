@@ -138,8 +138,10 @@ impl OutboundHttpPolicy {
         Ok(())
     }
 
-    /// Validates header names and values for CR/LF/NUL injection and strict `HeaderName`/`HeaderValue` syntax.
+    /// Validates header names and values for CR/LF/NUL injection, strict `HeaderName`/`HeaderValue` syntax,
+    /// and duplicate `Content-Type` header keys (HTTP request smuggling defense).
     pub(crate) fn validate_headers(headers: &BTreeMap<String, String>) -> Result<(), String> {
+        let mut content_type_count = 0usize;
         for (name, value) in headers {
             if name.trim().is_empty() || name.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
                 return Err(format!(
@@ -150,6 +152,12 @@ impl OutboundHttpPolicy {
                 return Err(format!("header `{name}` is not a valid HTTP header name"));
             }
             Self::validate_header_value(name, value)?;
+            if name.eq_ignore_ascii_case("content-type") {
+                content_type_count += 1;
+                if content_type_count > 1 {
+                    return Err("duplicate Content-Type headers are not permitted".to_owned());
+                }
+            }
         }
         Ok(())
     }
@@ -530,14 +538,20 @@ pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &s
 /// Returns `true` when `pattern` is a non-degenerate host allowlist entry (`example.com` or `*.example.com`).
 #[must_use]
 pub fn is_valid_host_pattern(pattern: &str) -> bool {
-    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
-    if p.is_empty() {
+    let trimmed = pattern.trim();
+    // Strip at most ONE trailing FQDN root dot so double-dot suffixes like `example.com..` are rejected.
+    let p = trimmed
+        .strip_suffix('.')
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if p.is_empty() || p.contains("..") {
         return false;
     }
     let host_part = p.strip_prefix("*.").unwrap_or(&p);
     if host_part.is_empty()
         || host_part.contains('*')
         || host_part.starts_with('.')
+        || host_part.ends_with('.')
         || host_part.split('.').any(str::is_empty)
     {
         return false;
@@ -550,20 +564,34 @@ pub fn is_valid_host_pattern(pattern: &str) -> bool {
 }
 
 fn host_matches_allowlist(host: &str, patterns: &[String]) -> bool {
-    // Strip trailing FQDN root dot(s) on both host and pattern so `api.example.com.` cannot bypass or desync rules.
-    let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower_host.is_empty() {
+    // Strip at most ONE trailing FQDN root dot so `api.example.com.` normalizes cleanly while
+    // malformed double-dot hostnames (`a..example.com`, `api.example.com..`, `.example.com`) are rejected.
+    let lower_host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    if lower_host.is_empty()
+        || lower_host.starts_with('.')
+        || lower_host.ends_with('.')
+        || lower_host.contains("..")
+    {
         return false;
     }
     patterns.iter().any(|pattern| {
-        let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
-        if p.is_empty() {
+        let trimmed = pattern.trim();
+        let p = trimmed
+            .strip_suffix('.')
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
+        if p.is_empty() || p.starts_with('.') || p.ends_with('.') || p.contains("..") {
             return false;
         }
         if let Some(suffix) = p.strip_prefix("*.") {
             !suffix.is_empty()
+                && !suffix.contains('*')
+                && !suffix.starts_with('.')
                 && lower_host.strip_suffix(suffix).is_some_and(|prefix| {
-                    prefix.len() >= 2 && prefix.ends_with('.') && !prefix.starts_with('.')
+                    prefix.len() >= 2
+                        && prefix.ends_with('.')
+                        && !prefix.starts_with('.')
+                        && !prefix.contains("..")
                 })
         } else {
             lower_host == p
@@ -572,8 +600,8 @@ fn host_matches_allowlist(host: &str, patterns: &[String]) -> bool {
 }
 
 /// Returns `true` for loopback, private, link-local (AWS/GCP/Azure metadata), CGNAT, multicast,
-/// unspecified, special-purpose RFC ranges, non-Global-Unicast IPv6 addresses, or IPv4-mapped/embedded
-/// private IPv6 addresses.
+/// unspecified, special-purpose RFC ranges, deprecated IPv4-compatible IPv6 (`::/96`),
+/// non-Global-Unicast IPv6 addresses, or IPv4-mapped/embedded private IPv6 addresses.
 #[must_use]
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
@@ -605,6 +633,14 @@ fn is_blocked_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_blocked_v6(ip: Ipv6Addr) -> bool {
+    let segments = ip.segments();
+
+    // Unconditionally block deprecated IPv4-compatible IPv6 (`::/96`, RFC 4291 §2.5.5.1),
+    // including `::`, `::1`, `::127.0.0.1`, `::169.254.169.254`, and `::8.8.8.8`.
+    if segments[0..6] == [0, 0, 0, 0, 0, 0] {
+        return true;
+    }
+
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_blocked_v4(v4);
     }
@@ -613,7 +649,6 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         return is_blocked_v4(v4);
     }
 
-    let segments = ip.segments();
     // Fail-closed IANA Global Unicast (`2000::/3`) allowlist: rejects loopback (`::1`), unspecified
     // (`::`), multicast (`ff00::/8`), ULA (`fc00::/7`), link-local (`fe80::/10`), site-local
     // (`fec0::/10`), reserved IETF (`fe00::/9`), Discard-Only (`100::/64`), Dummy Translator
@@ -636,9 +671,9 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0x0000)
 }
 
-/// Returns the IPv4 address that an IPv6 translation or tunnel prefix carries, so that the IPv4 rules also apply to
-/// it: NAT64 `64:ff9b::/96` (RFC 6052), SIIT IPv4-translated `::ffff:0:0:0/96` (RFC 2765), IPv4-compatible `::/96`,
-/// and 6to4 `2002::/16`.
+/// Returns the IPv4 address that an active IPv6 translation or tunnel prefix carries, so that the IPv4 rules also
+/// apply to it: NAT64 `64:ff9b::/96` (RFC 6052), SIIT IPv4-translated `::ffff:0:0:0/96` (RFC 2765), and 6to4
+/// `2002::/16`. Deprecated IPv4-compatible `::/96` addresses are blocked unconditionally in [`is_blocked_v6`].
 fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let s = ip.segments();
     let low =
@@ -648,10 +683,6 @@ fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     }
     if s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0 {
         // RFC 2765 SIIT IPv4-translated (::ffff:0:a.b.c.d)
-        return Some(low(s[6], s[7]));
-    }
-    if s[0..6] == [0, 0, 0, 0, 0, 0] && !(s[6] == 0 && s[7] <= 1) {
-        // IPv4-compatible (::a.b.c.d); `::` and `::1` keep their own rules.
         return Some(low(s[6], s[7]));
     }
     if s[0] == 0x2002 {
@@ -1459,6 +1490,89 @@ mod tests {
                 is_valid_host_pattern(valid),
                 "expected valid host pattern `{valid}` to be accepted"
             );
+        }
+    }
+
+    #[test]
+    fn v0150_rejects_double_dot_allowlist_and_blocks_ipv4_compatible_ipv6_unconditionally() {
+        // 1. Double-dot patterns (including trailing `..`) are rejected by `is_valid_host_pattern`.
+        for invalid in [
+            "example.com..",
+            "*.example.com..",
+            "a..example.com",
+            "*.a..example.com",
+            "..example.com",
+            ".example.com",
+        ] {
+            assert!(
+                !is_valid_host_pattern(invalid),
+                "expected invalid pattern `{invalid}` to be rejected"
+            );
+        }
+
+        // 2. Double-dot hostnames never match wildcard or exact allowlist rules.
+        let policy = OutboundHttpPolicy {
+            allowed_hosts: vec!["api.example.com".to_owned(), "*.trusted.test".to_owned()],
+            ..OutboundHttpPolicy::default()
+        };
+        for bad_url in [
+            "https://a..trusted.test/v1",
+            "https://a.b..trusted.test/v1",
+            "https://sub.trusted.test../v1",
+            "https://api.example.com../v1",
+            "https://.trusted.test/v1",
+        ] {
+            assert!(
+                policy.validate_url_preflight(bad_url).is_err(),
+                "expected double-dot host URL `{bad_url}` to be rejected"
+            );
+        }
+        for ok_url in [
+            "https://api.example.com./v1",
+            "https://sub.trusted.test./v1",
+            "https://a.b.trusted.test/v1",
+        ] {
+            assert!(
+                policy.validate_url_preflight(ok_url).is_ok(),
+                "expected valid FQDN URL `{ok_url}` to be allowed"
+            );
+        }
+
+        // 3. Unconditionally block deprecated RFC 4291 IPv4-compatible IPv6 (`::/96`),
+        //    including public-looking IPv4 embeddings like `::8.8.8.8` as well as loopback/metadata/private,
+        //    while enforcing IPv4 SSRF checks on `::ffff:0:0/96` and `64:ff9b::/96`.
+        for raw in [
+            "::",
+            "::1",
+            "::0.0.0.0",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "::10.0.0.1",
+            "::192.168.1.1",
+            "::8.8.8.8",
+            "::1.1.1.1",
+            "::ffff:0.0.0.0",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::0.0.0.0",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::169.254.169.254",
+        ] {
+            let ip: IpAddr = raw.parse().expect("valid IPv6 literal");
+            assert!(is_blocked_ip(ip), "expected `{raw}` to be blocked");
+        }
+
+        for allowed in [
+            "::ffff:8.8.8.8",
+            "64:ff9b::8.8.8.8",
+            "::ffff:0:8.8.8.8",
+            "2002:808:808::1",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: IpAddr = allowed.parse().expect("valid IPv6 literal");
+            assert!(!is_blocked_ip(ip), "expected `{allowed}` to be allowed");
         }
     }
 }

@@ -172,11 +172,20 @@ impl LaravelHttpModule {
                     .iter()
                     .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(8))
                     .sum();
+                let multi_header_bytes: usize = r
+                    .header_values
+                    .iter()
+                    .map(|(k, vals)| {
+                        let vals_len: usize = vals.iter().map(|v| v.len().saturating_add(4)).sum();
+                        k.len().saturating_add(vals_len).saturating_add(8)
+                    })
+                    .sum();
                 r.body
                     .as_deref()
                     .map_or(0, str::len)
                     .saturating_add(r.url.len())
                     .saturating_add(header_bytes)
+                    .saturating_add(multi_header_bytes)
                     .saturating_add(192)
             })
             .sum::<usize>()

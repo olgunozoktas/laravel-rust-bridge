@@ -150,6 +150,22 @@ fn default_method() -> String {
     "GET".to_owned()
 }
 
+fn redact_header_values_for_debug(
+    headers: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<&str, Vec<&str>> {
+    headers
+        .iter()
+        .map(|(name, values)| {
+            let display_values = if is_sensitive_header_name(name) {
+                vec!["[REDACTED]"; values.len()]
+            } else {
+                values.iter().map(String::as_str).collect()
+            };
+            (name.as_str(), display_values)
+        })
+        .collect()
+}
+
 /// Typed outcome for one request in the batch.
 ///
 /// Implements a manual [`fmt::Debug`] that redacts URL userinfo credentials in `url` and
@@ -162,16 +178,38 @@ pub struct HttpBatchItemResponse {
     pub status: Option<u16>,
     pub url: String,
     pub headers: BTreeMap<String, String>,
+    /// Lossless list of values for any response header that appeared more than once (e.g., `set-cookie`, `link`, `vary`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub header_values: BTreeMap<String, Vec<String>>,
     pub body: Option<String>,
     pub error_kind: Option<String>,
     pub error_message: Option<String>,
     pub duration_ms: f64,
 }
 
+impl HttpBatchItemResponse {
+    /// Returns all response header values for `name` (case-insensitive), preserving repeated headers.
+    #[must_use]
+    pub fn all_header_values(&self, name: &str) -> Vec<&str> {
+        for (key, values) in &self.header_values {
+            if key.eq_ignore_ascii_case(name) {
+                return values.iter().map(String::as_str).collect();
+            }
+        }
+        for (key, value) in &self.headers {
+            if key.eq_ignore_ascii_case(name) {
+                return vec![value.as_str()];
+            }
+        }
+        Vec::new()
+    }
+}
+
 impl fmt::Debug for HttpBatchItemResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let safe_url = policy::redact_url_credentials(&self.url);
         let redacted_headers = redact_headers_for_debug(&self.headers);
+        let redacted_header_values = redact_header_values_for_debug(&self.header_values);
         let safe_error_message = self
             .error_message
             .as_deref()
@@ -183,6 +221,7 @@ impl fmt::Debug for HttpBatchItemResponse {
             .field("status", &self.status)
             .field("url", &safe_url)
             .field("headers", &redacted_headers)
+            .field("header_values", &redacted_header_values)
             .field("body", &self.body)
             .field("error_kind", &self.error_kind)
             .field("error_message", &safe_error_message)
@@ -355,14 +394,26 @@ impl LaravelHttpBridge {
                     reason,
                 });
             }
-            if let Some(content_type) = item.content_type.as_deref()
-                && let Err(reason) =
+            if let Some(content_type) = item.content_type.as_deref() {
+                if let Err(reason) =
                     OutboundHttpPolicy::validate_header_value("content-type", content_type)
-            {
-                return Err(HttpBridgeError::InvalidHeaders {
-                    key: item.key,
-                    reason,
-                });
+                {
+                    return Err(HttpBridgeError::InvalidHeaders {
+                        key: item.key,
+                        reason,
+                    });
+                }
+                if let Some((_, header_ct)) = item
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    && !header_ct.trim().eq_ignore_ascii_case(content_type.trim())
+                {
+                    return Err(HttpBridgeError::InvalidHeaders {
+                        key: item.key,
+                        reason: "conflicting Content-Type between `content_type` field and request headers".to_owned(),
+                    });
+                }
             }
 
             let method_upper = item.method.trim().to_ascii_uppercase();
@@ -463,6 +514,7 @@ async fn read_single(
             status: None,
             url: safe_requested_url,
             headers: BTreeMap::new(),
+            header_values: BTreeMap::new(),
             body: None,
             error_kind: Some("timeout".to_owned()),
             error_message: Some(format!(
@@ -498,6 +550,7 @@ async fn read_single(
                 status: None,
                 url: safe_requested_url,
                 headers: BTreeMap::new(),
+                header_values: BTreeMap::new(),
                 body: None,
                 error_kind: Some("policy_blocked".to_owned()),
                 error_message: Some(scrubbed_reason),
@@ -515,6 +568,7 @@ async fn read_single(
             status: None,
             url: safe_requested_url,
             headers: BTreeMap::new(),
+            header_values: BTreeMap::new(),
             body: None,
             error_kind: Some("request_too_large".to_owned()),
             error_message: Some(format!(
@@ -530,7 +584,13 @@ async fn read_single(
     // HTTP transport parsers see the exact same scheme, authority, and host.
     let mut pending = client::request(method, parsed_url.as_str().to_owned());
 
+    let has_body = item.body.is_some();
     for (name, value) in &item.headers {
+        // When a body is present, `pending.body(..., content_type)` sets the single `Content-Type` header;
+        // skipping it here prevents duplicate `Content-Type` headers on the wire.
+        if has_body && name.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
         pending = pending.header(name, value);
     }
 
@@ -562,6 +622,7 @@ async fn read_single(
                 status: None,
                 url: safe_requested_url,
                 headers: BTreeMap::new(),
+                header_values: BTreeMap::new(),
                 body: None,
                 error_kind: Some("timeout".to_owned()),
                 error_message: Some(format!(
@@ -587,12 +648,31 @@ async fn read_single(
                     status: Some(status),
                     url: safe_response_url,
                     headers: BTreeMap::new(),
+                    header_values: BTreeMap::new(),
                     body: None,
                     error_kind: Some("response_headers_too_large".to_owned()),
                     error_message: Some(format!(
                         "response headers ({raw_header_bytes} bytes) exceed configured limit ({} bytes)",
                         policy.max_response_headers_bytes
                     )),
+                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+
+            // Reject responses with duplicate conflicting `Content-Type` headers (HTTP smuggling defense).
+            if has_conflicting_content_type(response.headers()) {
+                return HttpBatchItemResponse {
+                    key: item.key,
+                    ok: false,
+                    status: Some(status),
+                    url: safe_response_url,
+                    headers: BTreeMap::new(),
+                    header_values: BTreeMap::new(),
+                    body: None,
+                    error_kind: Some("invalid_response_headers".to_owned()),
+                    error_message: Some(
+                        "response contains duplicate conflicting Content-Type headers".to_owned(),
+                    ),
                     duration_ms: started.elapsed().as_secs_f64() * 1000.0,
                 };
             }
@@ -606,6 +686,7 @@ async fn read_single(
                     status: Some(status),
                     url: safe_response_url,
                     headers: BTreeMap::new(),
+                    header_values: BTreeMap::new(),
                     body: None,
                     error_kind: Some("response_budget_exceeded".to_owned()),
                     error_message: Some(format!(
@@ -637,6 +718,7 @@ async fn read_single(
                         status: Some(status),
                         url: safe_response_url,
                         headers: BTreeMap::new(),
+                        header_values: BTreeMap::new(),
                         body: None,
                         error_kind: Some("timeout".to_owned()),
                         error_message: Some(format!(
@@ -656,6 +738,7 @@ async fn read_single(
                             status: Some(status),
                             url: safe_response_url,
                             headers: BTreeMap::new(),
+                            header_values: BTreeMap::new(),
                             body: None,
                             error_kind: Some("timeout".to_owned()),
                             error_message: Some(format!(
@@ -680,6 +763,7 @@ async fn read_single(
                             status: Some(status),
                             url: safe_response_url,
                             headers: BTreeMap::new(),
+                            header_values: BTreeMap::new(),
                             body: None,
                             error_kind: Some(classify_error(&error).to_owned()),
                             error_message: Some(scrubbed),
@@ -694,6 +778,7 @@ async fn read_single(
                         status: Some(status),
                         url: safe_response_url,
                         headers: BTreeMap::new(),
+                        header_values: BTreeMap::new(),
                         body: None,
                         error_kind: Some("response_too_large".to_owned()),
                         error_message: Some(format!(
@@ -709,6 +794,7 @@ async fn read_single(
                         status: Some(status),
                         url: safe_response_url,
                         headers: BTreeMap::new(),
+                        header_values: BTreeMap::new(),
                         body: None,
                         error_kind: Some("response_budget_exceeded".to_owned()),
                         error_message: Some(format!(
@@ -736,6 +822,7 @@ async fn read_single(
                             status: Some(status),
                             url: safe_response_url,
                             headers: BTreeMap::new(),
+                            header_values: BTreeMap::new(),
                             body: None,
                             error_kind: Some("response_budget_exceeded".to_owned()),
                             error_message: Some(format!(
@@ -758,6 +845,7 @@ async fn read_single(
                             status: Some(status),
                             url: safe_response_url,
                             headers: BTreeMap::new(),
+                            header_values: BTreeMap::new(),
                             body: None,
                             error_kind: Some("response_too_large".to_owned()),
                             error_message: Some(format!(
@@ -776,6 +864,7 @@ async fn read_single(
                             status: Some(status),
                             url: safe_response_url,
                             headers: BTreeMap::new(),
+                            header_values: BTreeMap::new(),
                             body: None,
                             error_kind: Some("response_budget_exceeded".to_owned()),
                             error_message: Some(format!(
@@ -789,11 +878,33 @@ async fn read_single(
                 }
             };
 
-            // Extract response headers into owned strings only after body validation and budgeting succeed.
+            // Extract response headers into owned strings only after body validation and budgeting succeed,
+            // preserving multi-value headers (e.g., `set-cookie`, `link`, `vary`) without dropping duplicates.
             let mut headers = BTreeMap::new();
-            for (name, value) in &raw_headers {
-                if let Ok(text) = value.to_str() {
-                    headers.insert(name.as_str().to_owned(), text.to_owned());
+            let mut header_values = BTreeMap::new();
+            for name in raw_headers.keys() {
+                let key = name.as_str();
+                let values: Vec<String> = raw_headers
+                    .get_all(name)
+                    .iter()
+                    .filter_map(|value| value.to_str().ok().map(str::to_owned))
+                    .collect();
+                if values.is_empty() {
+                    continue;
+                }
+                if values.len() == 1 {
+                    if let Some(single) = values.into_iter().next() {
+                        headers.insert(key.to_owned(), single);
+                    }
+                } else {
+                    // RFC 9110 §5.3: `Set-Cookie` cannot be folded with `, ` because `Expires=` dates contain commas.
+                    let separator = if key.eq_ignore_ascii_case("set-cookie") {
+                        "\n"
+                    } else {
+                        ", "
+                    };
+                    headers.insert(key.to_owned(), values.join(separator));
+                    header_values.insert(key.to_owned(), values);
                 }
             }
 
@@ -803,6 +914,7 @@ async fn read_single(
                 status: Some(status),
                 url: safe_response_url,
                 headers,
+                header_values,
                 body: Some(body),
                 error_kind: None,
                 error_message: None,
@@ -820,6 +932,7 @@ async fn read_single(
                 status: error.response().map(|r| r.status().as_u16()),
                 url: safe_requested_url,
                 headers: BTreeMap::new(),
+                header_values: BTreeMap::new(),
                 body: None,
                 error_kind: Some(error_kind.to_owned()),
                 error_message: Some(scrubbed),
@@ -827,6 +940,25 @@ async fn read_single(
             }
         }
     }
+}
+
+/// Returns `true` when an HTTP response carries multiple `Content-Type` headers with conflicting values.
+fn has_conflicting_content_type(headers: &laravel::http::HeaderMap) -> bool {
+    let mut first: Option<String> = None;
+    let mut count = 0usize;
+    for value in headers.get_all("content-type") {
+        count += 1;
+        let Ok(text) = value.to_str() else {
+            return count > 1;
+        };
+        let normalized = text.trim().to_ascii_lowercase();
+        match &first {
+            None => first = Some(normalized),
+            Some(prev) if *prev != normalized => return true,
+            Some(_) => {}
+        }
+    }
+    false
 }
 
 /// Maps a client error to the batch item's `error_kind`.
@@ -1351,6 +1483,13 @@ mod tests {
                 ("x-idempotency-key".to_owned(), "idem_key_jkl".to_owned()),
                 ("x-request-id".to_owned(), "resp-visible-77".to_owned()),
             ]),
+            header_values: BTreeMap::from([(
+                "set-cookie".to_owned(),
+                vec![
+                    "sid=super_secret_cookie_999; HttpOnly".to_owned(),
+                    "csrf=second_secret_cookie_888; Path=/".to_owned(),
+                ],
+            )]),
             body: Some("{\"ok\":true}".to_owned()),
             error_kind: None,
             error_message: None,
@@ -1361,6 +1500,7 @@ mod tests {
         for secret in [
             "RESP_URL_SECRET_PW",
             "super_secret_cookie_999",
+            "second_secret_cookie_888",
             "resp_bearer_123",
             "resp_proxy_456",
             "secret_789",
@@ -1389,6 +1529,7 @@ mod tests {
             status: None,
             url: "https://api.example.com/v1".to_owned(),
             headers: BTreeMap::new(),
+            header_values: BTreeMap::new(),
             body: None,
             error_kind: Some("connect".to_owned()),
             error_message: Some(
@@ -1418,6 +1559,210 @@ mod tests {
         assert!(
             rendered.contains("https://internal.svc/v2"),
             "Debug dropped second sanitized URL: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn v0150_preserves_multi_value_response_headers_and_rejects_duplicate_conflicting_content_type()
+     {
+        use std::sync::{Arc, Mutex};
+
+        let captured_request = Arc::new(Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured_request);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let captured = Arc::clone(&captured_clone);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req_text.lines().next().unwrap_or("");
+                    if first_line.contains("/multi") {
+                        let resp = concat!(
+                            "HTTP/1.1 200 OK\r\n",
+                            "Content-Type: application/json\r\n",
+                            "Set-Cookie: sid=alpha_secret_1; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT\r\n",
+                            "Set-Cookie: csrf=beta_secret_2; Path=/\r\n",
+                            "Vary: Accept-Encoding\r\n",
+                            "Vary: Origin\r\n",
+                            "Link: <https://example.com/p2>; rel=\"next\"\r\n",
+                            "Link: <https://example.com/p1>; rel=\"prev\"\r\n",
+                            "Content-Length: 11\r\n",
+                            "Connection: close\r\n\r\n",
+                            "{\"ok\":true}"
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains("/smuggle") {
+                        let resp = concat!(
+                            "HTTP/1.1 200 OK\r\n",
+                            "Content-Type: text/plain\r\n",
+                            "Content-Type: text/html\r\n",
+                            "Content-Length: 4\r\n",
+                            "Connection: close\r\n\r\n",
+                            "evil"
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains("/post-check") {
+                        *captured.lock().unwrap() = req_text;
+                        let resp = concat!(
+                            "HTTP/1.1 200 OK\r\n",
+                            "Content-Type: application/json\r\n",
+                            "Content-Length: 2\r\n",
+                            "Connection: close\r\n\r\n",
+                            "{}"
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let bridge = LaravelHttpBridge::new(5_000, 1_000, "Wave47Test/0.15.0");
+
+        // 1. Multi-value response headers (Set-Cookie, Vary, Link) are preserved losslessly.
+        let out = bridge
+            .send_batch(
+                vec![
+                    HttpBatchItem {
+                        key: "multi".to_owned(),
+                        method: "GET".to_owned(),
+                        url: format!("http://{addr}/multi"),
+                        headers: BTreeMap::new(),
+                        body: None,
+                        content_type: None,
+                        timeout_ms: Some(3_000),
+                    },
+                    HttpBatchItem {
+                        key: "smuggle".to_owned(),
+                        method: "GET".to_owned(),
+                        url: format!("http://{addr}/smuggle"),
+                        headers: BTreeMap::new(),
+                        body: None,
+                        content_type: None,
+                        timeout_ms: Some(3_000),
+                    },
+                    HttpBatchItem {
+                        key: "post-check".to_owned(),
+                        method: "POST".to_owned(),
+                        url: format!("http://{addr}/post-check"),
+                        headers: BTreeMap::from([(
+                            "Content-Type".to_owned(),
+                            "application/json".to_owned(),
+                        )]),
+                        body: Some("{\"a\":1}".to_owned()),
+                        content_type: Some("application/json".to_owned()),
+                        timeout_ms: Some(3_000),
+                    },
+                ],
+                Some(3),
+            )
+            .await
+            .expect("batch runs");
+
+        let multi = &out.responses[0];
+        assert!(multi.ok, "multi response should succeed: {multi:?}");
+        assert_eq!(
+            multi.all_header_values("set-cookie"),
+            vec![
+                "sid=alpha_secret_1; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT",
+                "csrf=beta_secret_2; Path=/",
+            ]
+        );
+        assert_eq!(
+            multi.all_header_values("vary"),
+            vec!["Accept-Encoding", "Origin"]
+        );
+        assert_eq!(
+            multi.all_header_values("link"),
+            vec![
+                "<https://example.com/p2>; rel=\"next\"",
+                "<https://example.com/p1>; rel=\"prev\"",
+            ]
+        );
+        assert_eq!(
+            multi.headers.get("vary").map(String::as_str),
+            Some("Accept-Encoding, Origin")
+        );
+        assert!(
+            multi
+                .headers
+                .get("set-cookie")
+                .is_some_and(|v| v.contains("alpha_secret_1") && v.contains("beta_secret_2"))
+        );
+        // Debug redacts sensitive Set-Cookie in BOTH headers and header_values.
+        let debug_multi = format!("{multi:?}");
+        assert!(!debug_multi.contains("alpha_secret_1"));
+        assert!(!debug_multi.contains("beta_secret_2"));
+
+        // 2. Duplicate conflicting response Content-Type headers are rejected.
+        let smuggle = &out.responses[1];
+        assert!(!smuggle.ok);
+        assert_eq!(
+            smuggle.error_kind.as_deref(),
+            Some("invalid_response_headers")
+        );
+        assert!(
+            smuggle
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("conflicting Content-Type"))
+        );
+
+        // 3. Matching Content-Type header + body sends exactly ONE Content-Type on the wire.
+        assert!(out.responses[2].ok);
+        let raw_post = captured_request.lock().unwrap().clone();
+        let ct_lines = raw_post
+            .lines()
+            .filter(|line| line.to_ascii_lowercase().starts_with("content-type:"))
+            .count();
+        assert_eq!(
+            ct_lines, 1,
+            "expected exactly 1 Content-Type header on wire, got {ct_lines} in:\n{raw_post}"
+        );
+
+        // 4. Duplicate Content-Type keys in request headers and conflicting content_type are rejected.
+        let dup_headers_err = bridge
+            .send_batch(
+                vec![HttpBatchItem {
+                    key: "dup".to_owned(),
+                    method: "POST".to_owned(),
+                    url: format!("http://{addr}/post-check"),
+                    headers: BTreeMap::from([
+                        ("Content-Type".to_owned(), "text/plain".to_owned()),
+                        ("content-type".to_owned(), "application/json".to_owned()),
+                    ]),
+                    body: Some("hi".to_owned()),
+                    content_type: None,
+                    timeout_ms: None,
+                }],
+                None,
+            )
+            .await
+            .expect_err("duplicate request Content-Type headers must be rejected");
+        assert!(dup_headers_err.to_string().contains("Content-Type"));
+
+        let conflict_err = bridge
+            .send_batch(
+                vec![HttpBatchItem {
+                    key: "conflict".to_owned(),
+                    method: "POST".to_owned(),
+                    url: format!("http://{addr}/post-check"),
+                    headers: BTreeMap::from([("Content-Type".to_owned(), "text/plain".to_owned())]),
+                    body: Some("hi".to_owned()),
+                    content_type: Some("application/json".to_owned()),
+                    timeout_ms: None,
+                }],
+                None,
+            )
+            .await
+            .expect_err("conflicting content_type and header must be rejected");
+        assert!(
+            conflict_err
+                .to_string()
+                .contains("conflicting Content-Type")
         );
     }
 }

@@ -463,6 +463,18 @@ final class SidecarTransport implements SidecarPipelineInterface
         return $remaining > $maxChunk ? $maxChunk : $remaining;
     }
 
+    /**
+     * Bounds a single response read chunk to at most `$remaining` and `$maxChunk` bytes
+     * so `fgets()` never reads past `$maxResponseBytes + 1` bytes before newline (formally verified by AnTT).
+     *
+     * @antt requires: remaining >= 1 && maxChunk >= 1
+     * @antt ensures: result >= 1 && result <= remaining && result <= maxChunk
+     */
+    public static function effectiveReadChunkSize(int $remaining, int $maxChunk): int
+    {
+        return $remaining > $maxChunk ? $maxChunk : $remaining;
+    }
+
     private function exchange(
         #[\SensitiveParameter]
         string $frame,
@@ -530,7 +542,7 @@ final class SidecarTransport implements SidecarPipelineInterface
                 $writtenTotal += $chunkWritten;
             }
 
-            // Tighten socket timeout before the first fgets() ONLY if the write phase consumed meaningful time
+            // Tighten socket timeout before the first bounded read ONLY if the write phase consumed meaningful time
             // (>= 1 ms or >= 5% of budget) or required multiple chunks; fast single-chunk writes keep the
             // already-configured full socket timeout (dropping common-path setsockopt syscalls from 6 -> 0).
             $writeElapsedNs = hrtime(true) - $startNs;
@@ -546,7 +558,17 @@ final class SidecarTransport implements SidecarPipelineInterface
                     $this->applyRemainingDeadlineTimeout($stream, $deadlineNs, $module, $action);
                 }
 
-                $chunk = $this->readChunkWithEintrRetry($stream, self::READ_CHUNK_BYTES + 1, $deadlineNs, $module, $action);
+                // Strictly bound each fgets() read to at most min(READ_CHUNK_BYTES, ($limit + 1) - strlen($line))
+                // bytes so a peer omitting `\n` cannot read past `$limit + 1` bytes into PHP memory or stall.
+                $remainingAllowed = ($limit + 1) - strlen($line);
+                if ($remainingAllowed < 1) {
+                    throw $this->protocolFailure(sprintf(
+                        'Response line exceeds the %d byte limit (rust_bridge.sidecar.max_response_bytes).',
+                        $this->maxResponseBytes,
+                    ));
+                }
+                $readBytes = self::effectiveReadChunkSize($remainingAllowed, self::READ_CHUNK_BYTES);
+                $chunk = $this->readChunkWithEintrRetry($stream, $readBytes + 1, $deadlineNs, $module, $action);
                 if ($chunk === false) {
                     $meta = stream_get_meta_data($stream);
                     $this->disconnect();
@@ -638,7 +660,8 @@ final class SidecarTransport implements SidecarPipelineInterface
     }
 
     /**
-     * Reads one chunk with scoped `EINTR` handling bounded by `$deadlineNs` without clobbering `error_get_last()`.
+     * Reads one bounded chunk (`<= $maxLength - 1` bytes) with scoped `EINTR` handling bounded by `$deadlineNs`
+     * without clobbering `error_get_last()`.
      *
      * @param  resource  $stream
      *
@@ -655,7 +678,7 @@ final class SidecarTransport implements SidecarPipelineInterface
             self::$lastIoWarning = null;
             $chunk = fgets($stream, $maxLength);
 
-            if ($chunk !== false) {
+            if ($chunk !== false && $chunk !== '') {
                 return $chunk;
             }
 
@@ -742,15 +765,17 @@ final class SidecarTransport implements SidecarPipelineInterface
             return false;
         }
 
+        $reusable = false;
         try {
             $peek = @stream_socket_recvfrom($stream, 1, STREAM_PEEK);
-
-            return $peek === false && ! feof($stream);
+            $reusable = $peek === false && ! feof($stream);
         } finally {
-            if (is_resource($stream)) {
-                stream_set_blocking($stream, true);
+            if (! is_resource($stream) || ! stream_set_blocking($stream, true)) {
+                $reusable = false;
             }
         }
+
+        return $reusable;
     }
 
     /**
@@ -797,8 +822,9 @@ final class SidecarTransport implements SidecarPipelineInterface
         }
 
         stream_set_blocking($stream, true);
-        @stream_set_chunk_size($stream, 65_536);
-        @stream_set_read_buffer($stream, 65_536);
+        $streamBufSize = min(self::READ_CHUNK_BYTES, $this->maxResponseBytes + 1);
+        @stream_set_chunk_size($stream, $streamBufSize);
+        @stream_set_read_buffer($stream, $streamBufSize);
         @stream_set_write_buffer($stream, 0);
         $this->applyFullReadTimeout($stream);
         $this->timeoutDirty = false;

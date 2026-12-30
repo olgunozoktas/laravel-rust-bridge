@@ -8,10 +8,10 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use bridge_image_variants::{
-    DEFAULT_EFFORT, ImageLimits, ImageVariantError, MAX_ALLOWED_VARIANTS, MAX_DIMENSION,
-    MAX_SOURCE_PIXELS_LIMIT, MAX_TOTAL_OUTPUT_PIXELS_LIMIT, clamp_dimension_limit,
-    clamp_max_variants_limit, clamp_source_pixels_limit, clamp_total_output_pixels_limit,
-    generate_webp_variants_with_limits,
+    DEFAULT_EFFORT, ImageLimits, ImageVariantError, MAX_ALLOWED_INPUT_BYTES, MAX_ALLOWED_VARIANTS,
+    MAX_DIMENSION, MAX_SOURCE_PIXELS_LIMIT, MAX_TOTAL_OUTPUT_PIXELS_LIMIT, clamp_dimension_limit,
+    clamp_max_input_bytes_limit, clamp_max_variants_limit, clamp_source_pixels_limit,
+    clamp_total_output_pixels_limit, generate_webp_variants_with_limits,
 };
 use ext_php_rs::binary::Binary;
 use ext_php_rs::binary_slice::BinarySlice;
@@ -22,7 +22,7 @@ use ext_php_rs::types::{ZendHashTable, Zval};
 /// Increment whenever exported function signatures or return array shapes change incompatibly.
 pub const ABI_VERSION: i64 = 1;
 
-/// Returns the compiled extension crate version (e.g. `"0.14.0"`).
+/// Returns the compiled extension crate version (e.g. `"0.15.0"`).
 #[php_function]
 pub fn laravel_rust_image_variants_version() -> PhpResult<&'static str> {
     catch_unwind(|| env!("CARGO_PKG_VERSION")).map_err(|_| {
@@ -80,11 +80,20 @@ fn run_generate_webp_variants(
 ) -> PhpResult<ext_php_rs::boxed::ZBox<ZendHashTable>> {
     let limits = parse_limits(limits_table)?;
 
-    if widths.len() > limits.max_variants {
+    let effective_max_input_bytes = limits.effective_max_input_bytes();
+    if image_bytes.len() > effective_max_input_bytes {
+        return Err(PhpException::from_message(format!(
+            "INVALID_INPUT: image security limit exceeded: input size {} bytes exceeds maximum {} bytes",
+            image_bytes.len(),
+            effective_max_input_bytes
+        )));
+    }
+
+    if widths.len() > limits.effective_max_variants() {
         return Err(PhpException::from_message(format!(
             "INVALID_INPUT: image security limit exceeded: requested {} variants exceeds maximum {}",
             widths.len(),
-            limits.max_variants
+            limits.effective_max_variants()
         )));
     }
 
@@ -158,7 +167,8 @@ fn parse_limits(table: Option<&ZendHashTable>) -> PhpResult<ImageLimits> {
     };
 
     if let Some(value) = extract_positive_limit(table, "max_input_bytes")? {
-        limits.max_input_bytes = usize::try_from(value).unwrap_or(usize::MAX);
+        let requested = usize::try_from(value).unwrap_or(MAX_ALLOWED_INPUT_BYTES);
+        limits.max_input_bytes = clamp_max_input_bytes_limit(requested);
     }
     if let Some(value) = extract_positive_limit(table, "max_source_width")? {
         let requested = u32::try_from(value).unwrap_or(MAX_DIMENSION);
