@@ -123,7 +123,7 @@ final class RustBridgeServiceProvider extends ServiceProvider
             }
 
             $manager = $this->app->make(SidecarManager::class);
-            if ($manager->sandboxUsesRootDefaultBase($app)) {
+            if ($manager->consumePendingRootBackedResolution($app)) {
                 return;
             }
 

@@ -230,9 +230,18 @@ impl OutboundHttpPolicy {
 /// Skips ASCII `\t` (`0x09`) alongside `\r`/`\n` to match WHATWG `Url::parse` stripping while
 /// keeping ASCII space (`' '`) as a prose boundary.
 fn crlf_authority_continuation_end(rest: &str, nl_pos: usize) -> Option<usize> {
+    crlf_authority_continuation_end_ex(rest, nl_pos, false, None)
+}
+
+fn crlf_authority_continuation_end_ex(
+    rest: &str,
+    nl_pos: usize,
+    allow_spaces: bool,
+    token_for_prose_check: Option<&str>,
+) -> Option<usize> {
     let bytes = rest.as_bytes();
     let mut idx = nl_pos;
-    let mut saw_at = false;
+    let mut first_at: Option<usize> = None;
     let mut end = nl_pos;
 
     while idx < bytes.len() {
@@ -240,9 +249,15 @@ fn crlf_authority_continuation_end(rest: &str, nl_pos: usize) -> Option<usize> {
             b'\r' | b'\n' | b'\t' => {
                 idx += 1;
             }
-            b' ' => break,
+            b' ' => {
+                if !allow_spaces || first_at.is_some() {
+                    break;
+                }
+                idx += 1;
+                end = idx;
+            }
             b'/' | b'?' | b'#' => {
-                if saw_at {
+                if first_at.is_some() {
                     break;
                 }
                 idx += 1;
@@ -255,7 +270,7 @@ fn crlf_authority_continuation_end(rest: &str, nl_pos: usize) -> Option<usize> {
                     continue;
                 }
                 if bytes[idx] == b'@' {
-                    saw_at = true;
+                    first_at.get_or_insert(idx);
                 }
                 idx += 1;
                 end = idx;
@@ -263,7 +278,15 @@ fn crlf_authority_continuation_end(rest: &str, nl_pos: usize) -> Option<usize> {
         }
     }
 
-    saw_at.then_some(end)
+    let at_pos = first_at?;
+    if allow_spaces
+        && let Some(token) = token_for_prose_check
+        && !looks_like_trailing_userinfo(token, &rest[nl_pos..at_pos])
+    {
+        return None;
+    }
+
+    Some(end)
 }
 
 /// Returns `true` when `segment` ends with a non-empty valid RFC 3986 scheme token
@@ -446,7 +469,9 @@ pub(crate) fn redact_url_credentials(raw_url: &str) -> String {
         let rest = &raw_url[auth_start..];
         let (scan_end, malformed_sep) = malformed_authority_scan_end(rest);
         let at_idx = if let Some(nl_pos) = rest[..scan_end].find(['\r', '\n']) {
-            if let Some(cont_end) = crlf_authority_continuation_end(&rest[..scan_end], nl_pos) {
+            if let Some(cont_end) =
+                crlf_authority_continuation_end_ex(&rest[..scan_end], nl_pos, true, None)
+            {
                 rest[..cont_end].rfind('@')
             } else {
                 rest[..nl_pos].rfind('@')
@@ -523,6 +548,10 @@ pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &s
         // authority (same line up to the first `/`, `?`, `#` AFTER `@`, or embedded `\r`/`\n`
         // inside userinfo).
         let token_has_path_delim = token.contains(['/', '?', '#']);
+        let allow_crlf_spaces = !has_malformed_sep
+            && token.contains(':')
+            && !token.contains("://")
+            && Url::parse(full_token).is_err();
         let trailing_authority_end = if !token_has_path_delim && token_end_rel < scan_end {
             let trailing = &rest[token_end_rel..scan_end];
             let nl_rel = trailing.find(['\n', '\r']).unwrap_or(trailing.len());
@@ -541,7 +570,12 @@ pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &s
                 looks_like_trailing_userinfo(token, &same_line[..first_at_idx])
                     .then_some(token_end_rel + same_line_end)
             } else if nl_rel < trailing.len() {
-                crlf_authority_continuation_end(&rest[..scan_end], token_end_rel + nl_rel)
+                crlf_authority_continuation_end_ex(
+                    &rest[..scan_end],
+                    token_end_rel + nl_rel,
+                    allow_crlf_spaces,
+                    allow_crlf_spaces.then_some(token),
+                )
             } else {
                 None
             }
@@ -577,8 +611,12 @@ pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &s
                 cursor = auth_start + at_idx + 1;
             } else if token_end_rel < scan_end
                 && matches!(rest.as_bytes()[token_end_rel], b'\r' | b'\n')
-                && let Some(cont_end) =
-                    crlf_authority_continuation_end(&rest[..scan_end], token_end_rel)
+                && let Some(cont_end) = crlf_authority_continuation_end_ex(
+                    &rest[..scan_end],
+                    token_end_rel,
+                    allow_crlf_spaces,
+                    allow_crlf_spaces.then_some(token),
+                )
                 && let Some(at_idx) = rest[..cont_end].rfind('@')
             {
                 // Malformed userinfo containing `/` or `@` followed by `\r`/`\n` continuation.
@@ -595,7 +633,12 @@ pub(crate) fn scrub_error_credentials(message: &str, raw_url: &str, safe_url: &s
                 // so any later `://` URL is still scanned.
                 cursor = auth_start + at_idx + 1;
             } else if let Some(nl_pos) = rest[..scan_end].find(['\n', '\r'])
-                && let Some(cont_end) = crlf_authority_continuation_end(&rest[..scan_end], nl_pos)
+                && let Some(cont_end) = crlf_authority_continuation_end_ex(
+                    &rest[..scan_end],
+                    nl_pos,
+                    allow_crlf_spaces,
+                    allow_crlf_spaces.then_some(token),
+                )
                 && let Some(at_idx) = rest[..cont_end].rfind('@')
             {
                 // Malformed userinfo split by `\r`/`\n` after a malformed `://` or unparseable prefix.
@@ -730,6 +773,16 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         return is_blocked_v4(v4);
     }
 
+    // RFC 5214 ISATAP is only a lower-64-bit interface identifier, not an IPv6 prefix:
+    // block private embedded IPv4 tails, then ALWAYS fall through to the `2000::/3` Global
+    // Unicast and special-purpose IPv6 checks so `fe80::5efe:8.8.8.8`, `fd00::5efe:8.8.8.8`,
+    // `ff02::5efe:8.8.8.8`, `2001:db8::5efe:8.8.8.8`, etc. are never allowed.
+    if let Some(v4) = isatap_embedded_ipv4(ip)
+        && is_blocked_v4(v4)
+    {
+        return true;
+    }
+
     // Fail-closed IANA Global Unicast (`2000::/3`) allowlist: rejects loopback (`::1`), unspecified
     // (`::`), multicast (`ff00::/8`), ULA (`fc00::/7`), link-local (`fe80::/10`), site-local
     // (`fec0::/10`), reserved IETF (`fe00::/9`), Discard-Only (`100::/64`), Dummy Translator
@@ -752,6 +805,21 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0x0000)
 }
 
+/// Returns the IPv4 address carried by an RFC 5214 ISATAP interface identifier
+/// (`::[0|200]:5efe:a.b.c.d`), regardless of the upper 64-bit IPv6 prefix.
+fn isatap_embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = ip.segments();
+    if (s[4] == 0x0000 || s[4] == 0x0200) && s[5] == 0x5efe {
+        return Some(Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            s[6] as u8,
+            (s[7] >> 8) as u8,
+            s[7] as u8,
+        ));
+    }
+    None
+}
+
 /// Returns the IPv4 address that an active IPv6 translation or tunnel prefix carries, so that the IPv4 rules also
 /// apply to it: NAT64 `64:ff9b::/96` (RFC 6052), SIIT IPv4-translated `::ffff:0:0:0/96` (RFC 2765), and 6to4
 /// `2002::/16`. Deprecated IPv4-compatible `::/96` addresses are blocked unconditionally in [`is_blocked_v6`].
@@ -768,10 +836,6 @@ fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     }
     if s[0] == 0x2002 {
         return Some(low(s[1], s[2]));
-    }
-    if (s[4] == 0x0000 || s[4] == 0x0200) && s[5] == 0x5efe {
-        // RFC 5214 ISATAP IPv4-in-IPv6 interface identifier (::[0|200]:5efe:a.b.c.d)
-        return Some(low(s[6], s[7]));
     }
     None
 }
@@ -1836,5 +1900,52 @@ mod tests {
             !is_blocked_ip(public_isatap),
             "ISATAP public IPv4 should remain allowed when global prefix is public"
         );
+    }
+
+    #[test]
+    fn wave52_blocks_non_global_ipv6_with_isatap_public_tail_and_redacts_crlf_space_userinfo() {
+        for blocked in [
+            "fe80::5efe:8.8.8.8",
+            "fe80::200:5efe:1.1.1.1",
+            "fd00::5efe:8.8.8.8",
+            "fc00::200:5efe:93.184.216.34",
+            "ff02::5efe:8.8.8.8",
+            "fec0::5efe:8.8.8.8",
+            "64:ff9b:1::5efe:8.8.8.8",
+            "100::5efe:8.8.8.8",
+            "2001::5efe:8.8.8.8",
+            "2001:db8::5efe:8.8.8.8",
+            "3fff::5efe:8.8.8.8",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                is_blocked_ip(ip),
+                "Non-global IPv6 with ISATAP public IPv4 tail MUST be blocked: {blocked}"
+            );
+        }
+
+        for (raw, expected) in [
+            (
+                "https://alice:supersecret\r\npa ss@example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:supersecret\r\n @example.com/v1",
+                "https://example.com/v1",
+            ),
+            (
+                "https://alice:supersecret\n pa ss@example.com/v1",
+                "https://example.com/v1",
+            ),
+        ] {
+            assert_eq!(redact_url_credentials(raw), expected);
+            assert_eq!(scrub_error_credentials(raw, "", ""), expected);
+        }
+
+        // Preserve unrelated prose emails after CRLF
+        let prose = "failed on https://api.service.internal\r\n\tcontact ops@example.com";
+        assert_eq!(scrub_error_credentials(prose, "", ""), prose);
+        let prose_port = "failed on https://api.service.internal:8443\r\ncontact ops@example.com";
+        assert_eq!(scrub_error_credentials(prose_port, "", ""), prose_port);
     }
 }
