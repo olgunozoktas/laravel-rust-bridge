@@ -55,6 +55,9 @@ final class SidecarManager
     /** @var WeakMap<Application, SidecarTransportInterface> Per-sandbox cached decorated default transport backed by root's live base (dropped without disconnect on RequestTerminated). */
     private WeakMap $sandboxRootBackedWrappers;
 
+    /** @var WeakMap<Application, bool> Single-resolution flag set while resolving a root-backed default SidecarTransportInterface so unrelated sandbox transports are still tracked. */
+    private WeakMap $pendingRootBackedDefault;
+
     public function __construct(
         private readonly Application $app,
         private readonly ?\Closure $defaultInterfaceBinding = null,
@@ -65,6 +68,7 @@ final class SidecarManager
         $this->sandboxBaseTransports = new WeakMap();
         $this->sandboxBaseUsesRoot = new WeakMap();
         $this->sandboxRootBackedWrappers = new WeakMap();
+        $this->pendingRootBackedDefault = new WeakMap();
     }
 
     /**
@@ -76,6 +80,24 @@ final class SidecarManager
     public function sandboxUsesRootDefaultBase(Application $sandbox): bool
     {
         return $this->sandboxBaseUsesRoot[$sandbox] ?? false;
+    }
+
+    /**
+     * Consumes the one-shot root-backed resolution marker for the active `SidecarTransportInterface`
+     * resolution on `$sandbox`, ensuring unrelated sandbox transports resolved later in the same
+     * request are still tracked for `RequestTerminated` disconnect.
+     *
+     * @internal
+     */
+    public function consumePendingRootBackedResolution(Application $sandbox): bool
+    {
+        if (! ($this->pendingRootBackedDefault[$sandbox] ?? false)) {
+            return false;
+        }
+
+        unset($this->pendingRootBackedDefault[$sandbox]);
+
+        return true;
     }
 
     public function register(string $name, SidecarEndpointConfig $config): self
@@ -161,6 +183,7 @@ final class SidecarManager
             $this->sandboxBaseTransports[$sandbox],
             $this->sandboxBaseUsesRoot[$sandbox],
             $this->sandboxRootBackedWrappers[$sandbox],
+            $this->pendingRootBackedDefault[$sandbox],
         );
     }
 
@@ -177,6 +200,7 @@ final class SidecarManager
             $this->sandboxBaseTransports,
             $this->sandboxBaseUsesRoot,
             $this->sandboxRootBackedWrappers,
+            $this->pendingRootBackedDefault,
         ] as $map) {
             foreach ($map as $sandbox => $_value) {
                 if (! in_array($sandbox, $sandboxes, true)) {
@@ -254,7 +278,16 @@ final class SidecarManager
             }
 
             if ($name === 'default' && isset($this->sandboxRootBackedWrappers[$container])) {
-                return $this->sandboxRootBackedWrappers[$container];
+                if ($this->canReuseSandboxRootDefault($container)) {
+                    return $this->sandboxRootBackedWrappers[$container];
+                }
+
+                unset(
+                    $this->sandboxRootBackedWrappers[$container],
+                    $this->sandboxBaseTransports[$container],
+                    $this->sandboxBaseUsesRoot[$container],
+                    $this->pendingRootBackedDefault[$container],
+                );
             }
 
             $sandboxMap = $this->sandboxTransports[$container] ?? [];
@@ -270,7 +303,10 @@ final class SidecarManager
                 try {
                     $resolved = $container->make(SidecarTransportInterface::class);
                 } finally {
-                    unset($this->resolvingDefaultInterface[$container]);
+                    unset(
+                        $this->resolvingDefaultInterface[$container],
+                        $this->pendingRootBackedDefault[$container],
+                    );
                 }
 
                 if ($resolved instanceof SidecarTransportInterface) {
@@ -372,15 +408,32 @@ final class SidecarManager
      * sandbox config matches root's config, returns root's undecorated concrete base and marks
      * `$sandboxBaseUsesRoot[$sandbox] = true` so root's extenders wrap it exactly once and
      * `RequestTerminated` never disconnects root's live socket. When a sandbox adds its own distinct
-     * extenders or overrides tenant config, builds a sandbox-isolated base transport tracked for
-     * clean teardown on `RequestTerminated`.
+     * extenders or overrides tenant config (including mid-request tenant middleware), builds a
+     * sandbox-isolated base transport tracked for clean teardown on `RequestTerminated`.
      *
      * @internal
      */
     public function resolveSandboxDefaultBaseTransport(Application $sandbox): SidecarTransportInterface
     {
         if (isset($this->sandboxBaseTransports[$sandbox])) {
-            return $this->sandboxBaseTransports[$sandbox];
+            if (! ($this->sandboxBaseUsesRoot[$sandbox] ?? false)) {
+                unset($this->pendingRootBackedDefault[$sandbox]);
+
+                return $this->sandboxBaseTransports[$sandbox];
+            }
+
+            if ($this->canReuseSandboxRootDefault($sandbox)) {
+                $this->pendingRootBackedDefault[$sandbox] = true;
+
+                return $this->sandboxBaseTransports[$sandbox];
+            }
+
+            unset(
+                $this->sandboxRootBackedWrappers[$sandbox],
+                $this->sandboxBaseTransports[$sandbox],
+                $this->sandboxBaseUsesRoot[$sandbox],
+                $this->pendingRootBackedDefault[$sandbox],
+            );
         }
 
         $sandboxConfig = $this->resolveConfig('default', $sandbox);
@@ -391,6 +444,7 @@ final class SidecarManager
         $concreteOverride = $this->resolveDistinctSandboxTransport($sandbox, $concreteAbstract);
         if ($concreteOverride !== null) {
             $this->sandboxBaseUsesRoot[$sandbox] = false;
+            unset($this->pendingRootBackedDefault[$sandbox]);
             $this->sandboxBaseTransports[$sandbox] = $concreteOverride;
             $this->trackSandboxTransport($sandbox, $concreteOverride);
 
@@ -406,6 +460,7 @@ final class SidecarManager
                     cooldownSeconds: $sandboxConfig->circuitBreakerCooldownSeconds,
                 );
                 $this->sandboxBaseUsesRoot[$sandbox] = false;
+                unset($this->pendingRootBackedDefault[$sandbox]);
                 $this->sandboxBaseTransports[$sandbox] = $wrapped;
                 $this->trackSandboxTransport($sandbox, $wrapped);
 
@@ -419,6 +474,7 @@ final class SidecarManager
                 /** @var SidecarTransportInterface $rootBase */
                 $rootBase = $this->app->make($concreteAbstract);
                 $this->sandboxBaseUsesRoot[$sandbox] = true;
+                $this->pendingRootBackedDefault[$sandbox] = true;
                 $this->sandboxBaseTransports[$sandbox] = $rootBase;
 
                 return $rootBase;
@@ -427,10 +483,48 @@ final class SidecarManager
 
         $transport = $this->buildTransport($sandboxConfig);
         $this->sandboxBaseUsesRoot[$sandbox] = false;
+        unset($this->pendingRootBackedDefault[$sandbox]);
         $this->sandboxBaseTransports[$sandbox] = $transport;
         $this->trackSandboxTransport($sandbox, $transport);
 
         return $transport;
+    }
+
+    /**
+     * Returns `true` only when `$sandbox` still matches root's default sidecar config and has no
+     * sandbox-distinct binding, extender, or concrete transport override that invalidates a cached
+     * root-backed default transport (e.g., after tenant middleware mutates sandbox config).
+     */
+    private function canReuseSandboxRootDefault(Application $sandbox): bool
+    {
+        if (ContainerInspector::hasDistinctBinding($sandbox, $this->app, SidecarTransportInterface::class)) {
+            return false;
+        }
+
+        $sandboxConfig = $this->resolveConfig('default', $sandbox);
+        $concreteAbstract = $sandboxConfig->circuitBreakerEnabled
+            ? CircuitBreakerTransport::class
+            : SidecarTransport::class;
+
+        if ($this->hasDistinctSandboxTransportDefinition($sandbox, $concreteAbstract)
+            || ($sandboxConfig->circuitBreakerEnabled && $this->hasDistinctSandboxTransportDefinition($sandbox, SidecarTransport::class))) {
+            return false;
+        }
+
+        $rootConfig = $this->tryResolveRootConfig('default');
+
+        return $rootConfig !== null && $sandboxConfig->equals($rootConfig);
+    }
+
+    private function hasDistinctSandboxTransportDefinition(Application $sandbox, string $abstract): bool
+    {
+        $sandboxInstance = ContainerInspector::sharedInstance($sandbox, $abstract);
+        $rootInstance = ContainerInspector::sharedInstance($this->app, $abstract);
+        if ($sandboxInstance instanceof SidecarTransportInterface && $sandboxInstance !== $rootInstance) {
+            return true;
+        }
+
+        return ContainerInspector::hasDistinctBinding($sandbox, $this->app, $abstract);
     }
 
     /**

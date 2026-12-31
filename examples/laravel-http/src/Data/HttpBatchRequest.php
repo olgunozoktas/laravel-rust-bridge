@@ -188,6 +188,16 @@ final readonly class HttpBatchRequest
             // `https://alice:8080 \nss@example.com/v1`) without crossing into unrelated prose.
             $token = substr($segment, 0, $tokenEndRel);
             $tokenHasPathDelim = $delimRel < $tokenEndRel;
+            $allowCrlfSpaces = false;
+            if (! $hasMalformedSepInUserinfo && str_contains($token, ':') && ! str_contains($token, '://')) {
+                $schemeStartProbe = $sepPos;
+                while ($schemeStartProbe > $cursor && self::isAsciiSchemeChar($result[$schemeStartProbe - 1])) {
+                    $schemeStartProbe--;
+                }
+                $probeUrl = substr($result, $schemeStartProbe, ($authStart + $tokenEndRel) - $schemeStartProbe);
+                $probeParsed = @parse_url($probeUrl);
+                $allowCrlfSpaces = $probeParsed === false || ! isset($probeParsed['host']);
+            }
             $trailingAuthorityEnd = null;
             if (! $tokenHasPathDelim && $tokenEndRel < $segmentLen) {
                 $trailing = substr($segment, $tokenEndRel);
@@ -209,7 +219,13 @@ final readonly class HttpBatchRequest
                         $trailingAuthorityEnd = $tokenEndRel + $sameLineEnd;
                     }
                 } elseif ($nlRel < $trailingLen) {
-                    $trailingAuthorityEnd = self::crlfAuthorityContinuationEnd($segment, $tokenEndRel + $nlRel, $segmentLen);
+                    $trailingAuthorityEnd = self::crlfAuthorityContinuationEnd(
+                        $segment,
+                        $tokenEndRel + $nlRel,
+                        $segmentLen,
+                        $allowCrlfSpaces,
+                        $allowCrlfSpaces ? $token : null,
+                    );
                 }
             }
 
@@ -236,7 +252,13 @@ final readonly class HttpBatchRequest
                 $lineSegment = substr($segment, 0, $lineEndRel);
                 $rawAt = strrpos($lineSegment, '@');
                 if ($rawAt === false && $lineEndRel < $segmentLen) {
-                    $contEnd = self::crlfAuthorityContinuationEnd($segment, $lineEndRel, $segmentLen);
+                    $contEnd = self::crlfAuthorityContinuationEnd(
+                        $segment,
+                        $lineEndRel,
+                        $segmentLen,
+                        $allowCrlfSpaces,
+                        $allowCrlfSpaces ? $token : null,
+                    );
                     if ($contEnd !== null) {
                         $rawAt = strrpos(substr($segment, 0, $contEnd), '@');
                     }
@@ -283,12 +305,18 @@ final readonly class HttpBatchRequest
      * authority continuation containing `@`.
      *
      * Skips ASCII `\t` (`0x09`) alongside `\r`/`\n` to match WHATWG URL stripping while keeping
-     * ASCII space (`' '`) as a prose boundary.
+     * ASCII space (`' '`) as a prose boundary unless `$allowSpaces` is enabled for unparseable
+     * `user:pass` tokens confirmed by `looksLikeTrailingUserinfo()`.
      */
-    private static function crlfAuthorityContinuationEnd(string $text, int $nlPos, int $limit): ?int
-    {
+    private static function crlfAuthorityContinuationEnd(
+        string $text,
+        int $nlPos,
+        int $limit,
+        bool $allowSpaces = false,
+        ?string $tokenForProseCheck = null,
+    ): ?int {
         $idx = $nlPos;
-        $sawAt = false;
+        $firstAt = null;
         $end = $nlPos;
 
         while ($idx < $limit) {
@@ -300,11 +328,17 @@ final readonly class HttpBatchRequest
             }
 
             if ($ch === ' ') {
-                break;
+                if (! $allowSpaces || $firstAt !== null) {
+                    break;
+                }
+                $idx++;
+                $end = $idx;
+
+                continue;
             }
 
             if ($ch === '/' || $ch === '?' || $ch === '#') {
-                if ($sawAt) {
+                if ($firstAt !== null) {
                     break;
                 }
                 $idx++;
@@ -321,14 +355,24 @@ final readonly class HttpBatchRequest
             }
 
             if ($ch === '@') {
-                $sawAt = true;
+                $firstAt ??= $idx;
             }
 
             $idx++;
             $end = $idx;
         }
 
-        return $sawAt ? $end : null;
+        if ($firstAt === null) {
+            return null;
+        }
+
+        if ($allowSpaces
+            && $tokenForProseCheck !== null
+            && ! self::looksLikeTrailingUserinfo($tokenForProseCheck, substr($text, $nlPos, $firstAt - $nlPos))) {
+            return null;
+        }
+
+        return $end;
     }
 
     /**

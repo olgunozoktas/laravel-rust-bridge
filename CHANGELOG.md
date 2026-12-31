@@ -4,6 +4,16 @@ All notable changes to `olgunozoktas/laravel-rust-bridge` are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.0] - 2026-12-30
+
+### Zero-Trust Red-Team Hardening: IPv6 ISATAP SSRF Allowlist, Octane Mid-Request Tenant Isolation & CRLF+Space Redaction (Wave 52)
+
+- **IPv6 ISATAP SSRF early-return fix (`examples/laravel-http/rust/core/src/policy.rs`):** Separated RFC 5214 ISATAP checking (`isatap_embedded_ipv4`) from `embedded_ipv4()` so private embedded IPv4 tails are rejected while **always** falling through to the `2000::/3` Global Unicast allowlist and special-purpose IPv6 blocks (blocking `fe80::5efe:8.8.8.8`, `fd00::5efe:8.8.8.8`, `ff02::5efe:8.8.8.8`, `2001:db8::5efe:8.8.8.8`, `3fff::5efe:8.8.8.8`, etc.).
+- **Octane mid-request tenant config override revalidation (`src/Sidecar/SidecarManager.php`):** Added `canReuseSandboxRootDefault()` to revalidate cached `$sandboxRootBackedWrappers` and root-backed `$sandboxBaseTransports` against live sandbox config and bindings, invalidating root-backed caches when tenant middleware overrides endpoint/auth config mid-request.
+- **Octane custom sandbox transport tracking (`src/Sidecar/SidecarManager.php`, `src/RustBridgeServiceProvider.php`):** Replaced the coarse `sandboxUsesRootDefaultBase()` skip in `resolving(SidecarTransportInterface::class)` with a one-shot `consumePendingRootBackedResolution()` marker so unrelated custom/non-shared sandbox transports are deterministically disconnected on `RequestTerminated`.
+- **CRLF + space URL credential redaction parity (`examples/laravel-http/rust/core/src/policy.rs`, `examples/laravel-http/src/Data/HttpBatchRequest.php`):** Enabled space-aware CRLF authority continuation redaction for malformed `user:pass\r\npa ss@host` URLs across Rust and PHP while preserving unrelated prose emails.
+- **Formal verification & tests:** Added `docs/formal/wave52-bridge-hardening/Wave52BridgeHardening.tla` (`Fixed.cfg` `0` errors, `3/3` buggy cfgs exit `12`), **74 AnTT Polyglot `v2.7.0` proofs** (`20` contracts, `54` guards, `0` refused, `0` errors), full Rust release workspace tests, and full PHP Pest suite.
+
 ## [0.19.0] - 2026-12-30
 
 ### Zero-Trust Red-Team Hardening, Bounded Batch Deserialization, Octane Extender/WeakMap Safety & ISATAP SSRF (Wave 51)
